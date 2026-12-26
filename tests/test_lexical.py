@@ -393,6 +393,24 @@ def test_phrase_search_looks_past_many_near_misses() -> None:
     assert c.ids('"blue red"', limit=1) == [2000]
 
 
+def test_phrase_checks_are_bounded_and_say_when_they_stopped_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "MAX_PHRASE_CHECKS", 100)
+    c = Corpus()
+    c.add(*[c.chunk(i, "s:a", "red blue") for i in range(1, 100)], c.chunk(200, "s:b", "red blue"))
+
+    def search(query: str, limit: int, *containers: str) -> tuple[int, bool]:
+        hits = c.index.search(c.db, scope(*containers), query, limit)
+        return len(hits), hits.complete
+
+    assert search('"red blue"', 1000, "s:a") == (99, True)
+    c.add(c.chunk(300, "s:a", "blue red"), c.chunk(301, "s:a", "blue red"))
+    assert search('"red blue"', 1000, "s:a") == (99, False)
+    assert search('"red blue"', 1000, "s:b") == (1, True)       # what others can read has no effect
+    assert search('"red blue"', 5, "s:a") == (5, True)          # the limit was reached first
+    assert search("red blue", 1000, "s:a") == (101, True)
+    assert search('"absent words"', 5, "s:a") == (0, True)
+
+
 # --- updates ------------------------------------------------------------------------------------
 
 
@@ -420,7 +438,8 @@ def test_removing_everything_leaves_no_index_rows() -> None:
     for i in range(1, 60):
         c.add(c.chunk(i, f"s:{i % 3}", f"alpha word{i}"))
     c.remove(*list(c.live))
-    for table in ("lexical_postings", "lexical_segments", "lexical_segment_data", "lexical_chunks"):
+    for table in ("lexical_postings", "lexical_segments", "lexical_lengths", "lexical_segment_data",
+                  "lexical_chunks"):
         assert c.db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
 
 
