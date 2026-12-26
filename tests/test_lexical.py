@@ -1,0 +1,446 @@
+"""Tests for the scoped BM25 index. The reference scorer here shares only the tokeniser with the product."""
+from __future__ import annotations
+
+import math
+import random
+import sqlite3
+from collections import Counter
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from indexer import lexical
+from indexer.lexical import ScopedBM25, stem, tokenize
+from indexer.models import Caller, Chunk, Filters, Scope
+
+# --- tokenising ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("word", "want"), [pair.split(":") for pair in """
+caresses:caress ponies:poni ties:ti cats:cat feed:feed agreed:agre plastered:plaster motoring:motor sing:sing
+conflated:conflat troubled:troubl sized:size hopping:hop tanned:tan falling:fall hissing:hiss fizzed:fizz
+failing:fail filing:file happy:happi sky:sky relational:relat conditional:condit rational:ration
+digitizer:digit vietnamization:vietnam predication:predic operator:oper feudalism:feudal
+decisiveness:decis hopefulness:hope callousness:callous sensitiviti:sensit sensibiliti:sensibl
+triplicate:triplic formative:form formalize:formal electriciti:electr electrical:electr hopeful:hope
+goodness:good revival:reviv allowance:allow inference:infer airliner:airlin gyroscopic:gyroscop
+adjustable:adjust defensible:defens irritant:irrit replacement:replac adjustment:adjust dependent:depend
+adoption:adopt communism:commun activate:activ effective:effect bowdlerize:bowdler probate:probat
+rate:rate cease:ceas controll:control roll:roll is:is
+""".split()])
+def test_stem_matches_the_examples_in_porters_paper(word: str, want: str) -> None:
+    assert stem(word) == want
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("Deploying the Services", ["deploi", "the", "servic"]),
+    ("getUserById", ["getuserbyid", "get", "user", "by", "id"]),
+    ("HTTPServerError", ["httpservererror", "http", "server", "error"]),
+    ("snake_case_name", ["snake_case_name", "snake", "case", "name"]),
+    ("ENG-1423", ["eng-1423", "eng", "1423"]),
+    ("#1423", ["1423"]),
+    ("v1.2.3", ["v1.2.3", "v1", "2", "3"]),
+    ("sha256", ["sha256", "sha", "256"]),
+    ("a3f9c2e1b7", ["a3f9c2e1b7"]),
+    ("ERR_CONN_RESET", ["err_conn_reset", "err", "conn", "reset"]),
+    ("0x80070005", ["0x80070005", "80070005"]),
+    ("src/app/user_store.py",
+     ["src/app/user_store.py", "src", "app", "user_store.py", "user", "store", "py"]),
+    ("C:\\tmp\\a.txt", ["c:\\tmp\\a.txt", "c", "tmp", "a.txt", "a", "txt"]),
+    ("C++ and C#", ["c++", "c", "and", "c#", "c"]),
+    ("the user's don’t", ["the", "user", "dont"]),
+    ("end. Next, (one)", ["end", "next", "on"]),
+    ("café Ünïon", ["cafe", "union"]),
+    ("ＡＢＣ１２", ["abc12", "abc", "12"]),
+    ("Москва", ["москва"]),
+    ("हिन्दी में", ["हिन्दी", "में"]),
+    ("東京都 京", ["東京", "京都", "京"]),
+    ("v2東京", ["v2", "東京"]),
+    ("", []),
+    ("—!? 🙂", []),
+])
+def test_tokenize(text: str, want: list[str]) -> None:
+    assert tokenize(text) == want
+
+
+@pytest.mark.parametrize("text", [
+    "\ud800 lone surrogate", "\x00\x01", "a" * 100_000, "aB" * 5_000, "x_" * 5_000, "a/" * 5_000,
+    "مرحبا بالعالم", "ภาษาไทย", "한국어 문서", "e\u0301" * 50, "\u0301", "İstanbul ß ﬁ",
+])
+def test_odd_text_does_not_crash_or_explode(text: str) -> None:
+    assert len(tokenize(text)) <= len(text) + 1
+    assert tokenize(text) == tokenize(text)
+
+
+# --- helpers ------------------------------------------------------------------------------------
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class Corpus:
+    """A tiny stand-in for the store: the two guaranteed tables plus the index."""
+
+    def __init__(self, index: ScopedBM25 | None = None) -> None:
+        self.db = sqlite3.connect(":memory:")
+        self.db.executescript("""
+            CREATE TABLE items(id TEXT PRIMARY KEY, source, container_id, kind, updated_at REAL);
+            CREATE TABLE chunks(id INTEGER PRIMARY KEY, item_id, container_id, ord, start, prefix, text);
+        """)
+        self.index = index or ScopedBM25()
+        self.index.create(self.db)
+        self.live: dict[int, Chunk] = {}
+
+    def chunk(self, id: int, container: str, text: str, prefix: str = "", kind: str = "message",
+              at: datetime = T0) -> Chunk:
+        chunk = Chunk(id, f"item{id}", container, 0, 0, prefix, text)
+        self.db.execute("INSERT OR REPLACE INTO items VALUES(?,?,?,?,?)",
+                        (chunk.item_id, container.split(":")[0], container, kind, at.timestamp()))
+        self.db.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?)",
+                        (id, chunk.item_id, container, 0, 0, prefix, text))
+        return chunk
+
+    def add(self, *chunks: Chunk) -> None:
+        self.index.add(self.db, chunks)
+        self.live.update((c.id, c) for c in chunks)
+
+    def remove(self, *ids: int) -> None:
+        self.index.remove(self.db, [self.live[i] for i in ids])
+        for i in ids:
+            chunk = self.live.pop(i)
+            self.db.execute("DELETE FROM chunks WHERE id=?", (i,))
+            self.db.execute("DELETE FROM items WHERE id=?", (chunk.item_id,))
+
+    def search(self, query: str, containers: Iterable[str] = ("s:a",), limit: int = 10,
+               filters: Filters = Filters()) -> list[tuple[int, float]]:
+        hits = self.index.search(self.db, scope(*containers), query, limit, filters)
+        assert all(h.item_id == f"item{h.chunk_id}" for h in hits)
+        return [(h.chunk_id, h.score) for h in hits]
+
+    def ids(self, *args, **kwargs) -> list[int]:
+        return [i for i, _ in self.search(*args, **kwargs)]
+
+
+def scope(*containers: str) -> Scope:
+    return Scope(Caller("p"), frozenset(containers), 1)
+
+
+def reference(chunks: Iterable[Chunk], readable: set[str], query: str, limit: int,
+              k1: float = 0.9, b: float = 0.4) -> list[tuple[int, float]]:
+    """Textbook BM25 with Lucene's idf, over the readable chunks only."""
+    docs = {c.id: Counter(tokenize(c.prefix) + tokenize(c.text))
+            for c in chunks if c.container_id in readable}
+    if not docs:
+        return []
+    average = sum(d.total() for d in docs.values()) / len(docs)
+    scores: Counter[int] = Counter()
+    for term, weight in Counter(tokenize(query)).items():
+        if term in ("a", "by"):     # the only stopwords in WORDS
+            continue
+        df = sum(term in d for d in docs.values())
+        idf = math.log(1 + (len(docs) - df + 0.5) / (df + 0.5))
+        for id, d in docs.items():
+            if term in d:
+                scores[id] += weight * idf * d[term] / (d[term] + k1 * (1 - b + b * d.total() / average))
+    return sorted(scores.items(), key=lambda s: (-s[1], s[0]))[:limit]
+
+
+def assert_same_ranking(got: list[tuple[int, float]], want: list[tuple[int, float]]) -> None:
+    """Scores must agree closely; ids may swap only where the reference scores tie to rounding."""
+    assert [s for _, s in got] == pytest.approx([s for _, s in want], rel=1e-12)
+    want_scores = dict(want)
+    for id, score in got:
+        if id in want_scores:
+            assert score == pytest.approx(want_scores[id], rel=1e-12)
+        else:
+            assert score == pytest.approx(want[-1][1], rel=1e-12)
+
+
+# --- ranking ------------------------------------------------------------------------------------
+
+
+def test_finds_chunks_by_text_and_prefix() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "retry the payment", prefix="Billing runbook"), c.chunk(2, "s:a", "lunch menu"))
+    assert c.ids("payments") == [1]
+    assert c.ids("billing") == [1]
+    assert c.ids("absent") == []
+
+
+def test_ties_are_broken_by_chunk_id_even_across_segments() -> None:
+    c = Corpus()
+    for i in (5, 3, 9, 1):
+        c.add(c.chunk(i, "s:a" if i % 3 else "s:b", "same words"))
+    assert c.ids("words", ("s:a", "s:b")) == [1, 3, 5, 9]
+    assert c.ids("words", ("s:a", "s:b"), limit=2) == [1, 3]
+
+
+@pytest.mark.parametrize("query", ["", "   ", "!?", '""', '"', '"--"'])
+def test_queries_without_terms_return_nothing(query: str) -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "words"))
+    assert c.ids(query) == []
+
+
+def test_empty_scope_unknown_container_and_zero_limit_return_nothing() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "words"))
+    assert c.ids("words", ()) == []
+    assert c.ids("words", ("s:nope",)) == []
+    assert c.ids("words", limit=0) == []
+
+
+def test_stopwords_count_only_when_the_query_has_nothing_else() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "the the the"), c.chunk(2, "s:a", "the deploy"))
+    assert c.ids("the deploy") == [2]
+    assert c.ids("the") == [1, 2]
+
+
+WORDS = [f"w{chr(97 + i)}x" for i in range(26)] + ["getUserById", "ENG-1423", "user_id", "a/b.py"]
+
+
+def random_text(rng: random.Random) -> str:
+    return " ".join(WORDS[min(int(rng.paretovariate(0.6)) - 1, len(WORDS) - 1)]
+                    for _ in range(rng.randint(0, 30)))
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_matches_reference_bm25_through_adds_removes_and_compaction(seed: int) -> None:
+    rng = random.Random(seed)
+    k1, b = rng.choice([(0.9, 0.4), (1.2, 0.75), (2.0, 0.0)])
+    c = Corpus(ScopedBM25(k1=k1, b=b))
+    containers = [f"s:{i}" for i in range(6)]
+    next_id = 1
+    for _ in range(rng.randint(3, 25)):
+        batch = []
+        for _ in range(rng.randint(1, 12)):
+            batch.append(c.chunk(next_id, rng.choice(containers), random_text(rng), prefix=rng.choice(WORDS)))
+            next_id += rng.randint(1, 3)
+        c.add(*batch)
+        if rng.random() < 0.6:
+            c.remove(*rng.sample(sorted(c.live), rng.randint(1, len(c.live))))
+
+    def check() -> None:
+        for _ in range(6):
+            readable = set(rng.sample(containers, rng.randint(1, 6)))
+            query = " ".join(rng.choices(WORDS, k=rng.randint(1, 5)))
+            limit = rng.choice([1, 3, 10, 1000])
+            got = c.search(query, readable, limit)
+            assert_same_ranking(got, reference(c.live.values(), readable, query, limit, k1, b))
+
+    check()
+    c.index.compact(c.db)
+    check()
+
+
+# --- access -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(15))
+def test_noninterference_with_forbidden_containers(seed: int) -> None:
+    """Two databases differ only in forbidden content. The caller must not be able to tell them apart."""
+    rng = random.Random(seed)
+    plain, mixed = Corpus(), Corpus()
+    readable, forbidden = ["s:r1", "s:r2", "g:r3"], ["s:f1", "g:f2"]
+    next_id = 1
+    for _ in range(20):
+        shared, extra = [], []
+        for _ in range(rng.randint(1, 8)):
+            hidden = rng.random() < 0.5
+            args = (next_id, rng.choice(forbidden if hidden else readable), random_text(rng))
+            kwargs = {"kind": rng.choice(["message", "issue"]), "at": T0 + timedelta(days=rng.randint(0, 9))}
+            next_id += 1
+            extra.append(mixed.chunk(*args, **kwargs))
+            if not hidden:
+                shared.append(plain.chunk(*args, **kwargs))
+        plain.add(*shared)
+        mixed.add(*extra)
+        if rng.random() < 0.5:
+            gone = rng.sample(sorted(mixed.live), rng.randint(1, max(1, len(mixed.live) // 3)))
+            plain.remove(*[i for i in gone if i in plain.live])
+            mixed.remove(*gone)
+
+    queries = [*rng.sample(WORDS, 6), "wax",
+               "wax wbx getUserById", "wax wax wzx", '"wax wax"', '"user_id" wax', "nothing"]
+    filters = [Filters(), Filters(sources=frozenset({"g"})), Filters(kinds=frozenset({"issue"})),
+               Filters(after=T0 + timedelta(days=3), before=T0 + timedelta(days=7))]
+
+    def results(c: Corpus) -> list[list[tuple[int, float]]]:
+        # Naming a container that does not exist must look the same as well.
+        return [c.search(q, names, limit, f) for q in queries for f in filters for limit in (2, 1000)
+                for names in (readable, readable[:1], [*readable, "s:ghost"])]
+
+    before = results(plain)
+    assert any(before)
+    assert results(mixed) == before
+    mixed.index.compact(mixed.db)
+    assert results(mixed) == before
+    plain.index.compact(plain.db)
+    assert results(plain) == before
+
+
+def test_search_reads_no_forbidden_index_rows() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "secret plan"), c.chunk(2, "s:b", "secret plan"))
+    c.db.execute("DELETE FROM chunks WHERE id=2")  # touching the forbidden chunk would now fail
+    c.db.execute("UPDATE lexical_postings SET data=x'00' WHERE segment IN "
+                 "(SELECT segment FROM lexical_segments WHERE container='s:b')")
+    assert c.ids("secret plan") == [1]
+
+
+# --- filters ------------------------------------------------------------------------------------
+
+
+def test_filters_apply_before_the_limit_and_leave_scores_alone() -> None:
+    c = Corpus()
+    c.add(*[c.chunk(i, "s:a", "deploy deploy deploy") for i in range(1, 30)])
+    c.add(c.chunk(40, "g:a", "deploy with several other words", kind="issue", at=T0 + timedelta(days=5)))
+    both = ("s:a", "g:a")
+    unfiltered = dict(c.search("deploy", both, limit=100))
+    for f in (Filters(sources=frozenset({"g"})), Filters(kinds=frozenset({"issue", "x"})),
+              Filters(after=T0 + timedelta(days=1))):
+        assert c.search("deploy", both, limit=1, filters=f) == [(40, unfiltered[40])]
+    assert c.ids("deploy", both, filters=Filters(sources=frozenset())) == []
+    assert c.ids("deploy", both, filters=Filters(kinds=frozenset())) == []
+
+
+def test_date_bounds_include_after_and_exclude_before() -> None:
+    c = Corpus()
+    days = [T0 + timedelta(days=d, microseconds=1) for d in range(4)]
+    c.add(*[c.chunk(i, "s:a", "deploy", at=at) for i, at in enumerate(days)])
+    assert c.ids("deploy", filters=Filters(after=days[1], before=days[3])) == [1, 2]
+
+
+# --- phrases ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("query", "want"), [
+    ('"connection reset by peer"', [1]),
+    ('"Connection   RESET"', [1, 2]),
+    ("“connection reset”", [1, 2]),
+    ('"reset connection"', []),
+    ('"connection res"', []),
+    ('peer "user_store.py"', [3]),
+    ('"app/user_store.py"', [3]),
+    ('"to be"', [4]),
+    ('"connection reset" "by peer"', [1]),
+    ('"title words"', [2]),
+    ('"words connection"', []),
+    ('"10%"', [5]),
+])
+def test_quoted_phrases_must_appear_exactly(query: str, want: list[int]) -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "Connection reset\n by peer"),
+          c.chunk(2, "s:a", "connection reset; peer, by the way", prefix="Title words"),
+          c.chunk(3, "s:a", "see src/app/user_store.py and reset the connection"),
+          c.chunk(4, "s:a", "to be or not"),
+          c.chunk(5, "s:a", "10% of 100"),
+          c.chunk(6, "s:a", "10 of 100 title of words"))
+    assert sorted(c.ids(query)) == want
+
+
+def test_phrase_search_looks_past_many_near_misses() -> None:
+    c = Corpus()
+    c.add(*[c.chunk(i, "s:a", "red blue") for i in range(1, 1500)])
+    c.add(c.chunk(2000, "s:a", "blue red " + "filler " * 50))
+    assert c.ids('"blue red"', limit=1) == [2000]
+
+
+# --- updates ------------------------------------------------------------------------------------
+
+
+def test_removed_chunks_disappear_and_removal_can_repeat() -> None:
+    c = Corpus()
+    a, b = c.chunk(1, "s:a", "alpha"), c.chunk(2, "s:a", "alpha beta")
+    c.add(a, b)
+    c.remove(2)
+    c.index.remove(c.db, [b])
+    assert c.ids("alpha") == [1]
+    assert c.ids("beta") == []
+
+
+def test_adding_the_same_chunk_twice_keeps_one_copy() -> None:
+    c = Corpus()
+    chunk = c.chunk(1, "s:a", "alpha")
+    c.add(chunk)
+    once = c.search("alpha")
+    c.add(chunk)
+    assert c.search("alpha") == once
+
+
+def test_removing_everything_leaves_no_index_rows() -> None:
+    c = Corpus()
+    for i in range(1, 60):
+        c.add(c.chunk(i, f"s:{i % 3}", f"alpha word{i}"))
+    c.remove(*list(c.live))
+    for table in ("lexical_postings", "lexical_segments", "lexical_segment_data", "lexical_chunks"):
+        assert c.db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+
+def test_small_updates_keep_the_number_of_segments_low() -> None:
+    c = Corpus()
+    for i in range(1, 600):
+        c.add(c.chunk(i, "s:a", "alpha beta"))
+    assert c.db.execute("SELECT count(*) FROM lexical_segments").fetchone()[0] <= 32
+    assert len(c.ids("alpha", limit=1000)) == 599
+
+
+def test_compacting_one_container_leaves_the_others_alone() -> None:
+    c = Corpus()
+    for i in range(4):
+        c.add(c.chunk(2 * i, "s:a", "alpha"), c.chunk(2 * i + 1, "s:b", "alpha"))
+    c.index.compact(c.db, "s:a")
+    assert c.db.execute("SELECT container, count(*) FROM lexical_segments GROUP BY 1 ORDER BY 1").fetchall() \
+        == [("s:a", 1), ("s:b", 4)]
+
+
+def test_large_containers_split_into_bounded_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "MAX_SEGMENT", 50)
+    c = Corpus()
+    for start in range(0, 400, 80):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 80)])
+    for start in range(400, 480, 20):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 20)])
+    c.index.compact(c.db)
+    count, largest = c.db.execute("SELECT count(*), max(docs) FROM lexical_segments").fetchone()
+    assert (count, largest) == (10, 50)
+    assert c.ids("alpha", limit=1000) == list(range(480))
+
+
+def test_updates_roll_back_with_the_transaction() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "alpha"))
+    c.db.commit()
+    c.add(c.chunk(2, "s:a", "alpha"))
+    c.index.remove(c.db, [c.live[1]])
+    c.db.rollback()
+    assert c.ids("alpha") == [1]
+
+
+def test_create_can_run_twice_and_keeps_the_transaction_open() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "alpha"))
+    assert c.db.in_transaction
+    c.index.create(c.db)
+    assert c.db.in_transaction
+    assert c.ids("alpha") == [1]
+
+
+def test_search_works_on_a_read_only_connection(tmp_path) -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "alpha beta"))
+    c.db.commit()
+    path = tmp_path / "x.db"
+    with sqlite3.connect(path) as disk:
+        c.db.backup(disk)
+    disk.close()
+    reader = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    assert [h.chunk_id for h in c.index.search(reader, scope("s:a"), '"alpha beta"', 5)] == [1]
+    reader.close()
+
+
+def test_very_long_queries_are_cut_to_a_fixed_number_of_terms() -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", "zebra"), c.chunk(2, "s:a", "apple"))
+    assert c.ids("apple " + " ".join(f"n{i}" for i in range(500)) + " zebra") == [2]
