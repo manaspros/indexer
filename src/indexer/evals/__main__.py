@@ -12,6 +12,7 @@ from .access import SHARES, build_overlay, cases_for
 from .arms import ARMS
 from .claude import ClaudeCode
 from .datasets import DatasetError, data_root, load
+from .judge import Judge, check_judge
 from .report import markdown, summarise
 from .runner import RunError, Runner, Settings, choose_questions
 
@@ -57,6 +58,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--workers", type=int, default=2)
     run.add_argument("--max-cost", type=float, help="stop starting cases after this many dollars")
+    check = commands.add_parser(
+        "check-judge", parents=[shared], help="does the judge reject answers that are wrong on purpose?"
+    )
+    check.add_argument("--judge", default="claude-sonnet-5-6")
+    check.add_argument("--questions", type=int, default=5, help="development questions, three calls each")
     report.add_argument("--id", required=True, help="name of the run, such as 2026-12-28-erb-dev")
     report.add_argument("--to", type=Path, default=Path("docs/benchmarks/runs"))
     return parser
@@ -74,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
         dataset = load(args.dataset, data_root(args.data), options)
         if args.command == "report":
             return _report(args, summarise(args.out, dataset, args.id))
+        if args.command == "check-judge":
+            judge = Judge(ClaudeCode(), args.judge, dataset.prompts)
+            print(json.dumps(check_judge(judge, choose_questions(dataset, "dev", args.questions)), indent=1))
+            return 0
         overlay = build_overlay(dataset.docs, dataset.questions, args.seed)
         arms = [ARMS[name] for name in args.arms]
         from .product import Index

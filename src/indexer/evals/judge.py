@@ -117,6 +117,10 @@ class Judge:
             sum(cost),
         )
 
+    def correct(self, question: Question, answer: str) -> bool:
+        prompt, system = self._correctness(question, answer)
+        return self._model.ask(prompt, system, ALIGNED, self.name).output["aligned"] == "yes"
+
     def _correctness(self, question: Question, answer: str) -> tuple[str, str]:
         prompt = self._prompts["correctness"]
         if "{candidate_answer}" in prompt:
@@ -159,3 +163,30 @@ def _exactly(output: Mapping[str, Any], name: str, count: int) -> list[bool]:
     if len(values) != count:
         raise CallFailure(f"the judge returned {len(values)} verdicts for {count} items")
     return values
+
+
+def change_number(text: str) -> str | None:
+    """The text with its first number made wrong. None if it has none."""
+    found = re.search(r"\d+", text)
+    return found and f"{text[: found.start()]}{int(found[0]) * 2 + 7}{text[found.end() :]}"
+
+
+def check_judge(judge: Judge, questions: Sequence[Question]) -> dict[str, dict[str, int]]:
+    """How often the judge accepts the reference answer, and answers that are wrong on purpose.
+
+    A judge that accepts many wrong ones cannot rank arms, however narrow the intervals look.
+    """
+    counts = {kind: {"cases": 0, "accepted": 0} for kind in ("right_answers", "changed_number", "no_answer")}
+    for question in questions:
+        if not question.answerable:
+            continue
+        answers = {
+            "right_answers": question.answer,
+            "changed_number": change_number(question.answer),
+            "no_answer": "The sources discuss this topic, but the details asked for could not be confirmed.",
+        }
+        for kind, answer in answers.items():
+            if answer is not None:
+                counts[kind]["cases"] += 1
+                counts[kind]["accepted"] += judge.correct(question, answer)
+    return counts

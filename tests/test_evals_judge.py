@@ -4,7 +4,7 @@ import pytest
 from evals_fakes import question
 
 from indexer.evals.claude import CallFailure, Reply
-from indexer.evals.judge import Claim, Judge, cited_claims, strip_citations
+from indexer.evals.judge import Claim, Judge, change_number, check_judge, cited_claims, strip_citations
 from indexer.evals.prompts import ERB_CORRECTNESS, ERB_FACT
 
 A, B = "slack:d" + "a" * 14, "github:d" + "b" * 14
@@ -85,3 +85,23 @@ def test_payload_text_cannot_break_the_prompt_format():
     )
     assert "braces {query} and {0}" in model.asked[0][0]
     assert json.dumps(model.asked)
+
+
+def test_the_judge_check_counts_wrong_answers_it_accepts():
+    class Lenient:
+        def ask(self, prompt, system, schema, model, server=None):
+            data = json.loads(prompt)
+            same = data["candidate_answer"] == data["reference_answer"]
+            changed = data["candidate_answer"].startswith("The limit") and not same
+            return Reply({"reason": "", "aligned": "yes" if same or changed else "no"}, cost_usd=0.01)
+
+    qs = [question(n, (f"doc{n}",)) for n in range(4)] + [question(9, (), answerable=False)]
+    found = check_judge(Judge(Lenient(), "j", {"correctness": "c", "fact": "f"}), qs)
+    assert found["right_answers"] == {"cases": 4, "accepted": 4}
+    assert found["changed_number"] == {"cases": 4, "accepted": 4}
+    assert found["no_answer"] == {"cases": 4, "accepted": 0}
+
+
+def test_changing_a_number_changes_only_the_first_one():
+    assert change_number("From 10 MiB to 50 MiB") == "From 27 MiB to 50 MiB"
+    assert change_number("no numbers") is None
