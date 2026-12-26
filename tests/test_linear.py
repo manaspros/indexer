@@ -233,7 +233,8 @@ def test_containers_lost_and_returned_between_syncs_get_their_old_content_again(
     assert not [i for b in quiet for i in b.items]
 
 
-def test_access_finishes_while_a_sync_waits_for_its_budget(ws, clock):
+@pytest.mark.parametrize("waits", ["sync", "sweep"])
+def test_the_light_check_finishes_while_something_else_waits_for_its_budget(ws, clock, waits):
     waiting, go_on = threading.Event(), threading.Event()
 
     def sleep(seconds: float) -> None:
@@ -249,12 +250,13 @@ def test_access_finishes_while_a_sync_waits_for_its_budget(ws, clock):
                   "X-RateLimit-Requests-Reset": str(int((clock.now + 900) * 1000))}
     clock.later(5)
     done: list = []
-    thread = threading.Thread(target=lambda: done.extend(linear.sync(s.cursor, s.incarnation)), daemon=True)
+    slow = linear.sync(s.cursor, s.incarnation) if waits == "sync" else linear.access()
+    thread = threading.Thread(target=lambda: done.extend(slow), daemon=True)
     thread.start()
     try:
         assert waiting.wait(20)
         ws.team("sec", "private", [])
-        s.run(linear.access())
+        s.run(linear.access(sweep=False))
         assert iid("i2") not in s.visible(user("bob")) and thread.is_alive()
     finally:
         go_on.set()

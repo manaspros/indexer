@@ -213,15 +213,16 @@ class LinearConnector:
             return {"Authorization": key if key.startswith("lin_api_") else f"Bearer {key}"}
 
         client = client or httpx.Client(timeout=30)
-        self._content, self._checks = (
+        # A sweep reads many pages, so it must not hold up the light check either.
+        self._content, self._sweeps, self._checks = (
             Api("https://api.linear.app", auth, client=client, now=now, sleep=sleep, limited=_limited,
-                reserve=reserve) for reserve in (0.1, 0.0))
+                reserve=reserve) for reserve in (0.1, 0.1, 0.0))
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
         return _Run(self._content).sync(cursor, incarnation)
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
-        return _Run(self._checks).access(sweep)
+        return _Run(self._sweeps if sweep else self._checks).access(sweep)
 
 
 class _Run:
