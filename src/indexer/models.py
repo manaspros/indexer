@@ -65,7 +65,8 @@ class Item:
     thread_id: str | None = None    # id of the thread's first item
     status: str | None = None
     # Known names: key ("ENG-1423", "owner/repo#12"), assignee and lead (one principal id each),
-    # code_owners (principal ids), due_date, priority, labels, project. Change.field uses the same names.
+    # code_owners (principal ids), due_date, priority, labels, project, linked_urls (URLs the source
+    # attaches to the item). Change.field uses the same names.
     properties: dict[str, Any] = field(default_factory=dict)
 
 
@@ -90,6 +91,7 @@ class Ref:
     """A reference found in an item's text. The store resolves it to a Link when read, within the scope."""
     rel: str
     key: str                    # matched, ignoring case, against Item.url and properties["key"]
+    basis: Literal["recorded", "stated"] = "stated"     # "recorded" for properties["linked_urls"]
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,23 @@ class Change:
     new: str | None
     at: datetime
     actor_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Scan:
+    """A complete listing of one container over a time window. Stored items it lacks were deleted.
+
+    Send one only when every page was read. Applies to items with after <= created_at < before that were
+    observed no later than the batch. With thread_id, only that thread's items count. With include_replies,
+    every item in the window counts. With neither, only thread roots and unthreaded items count, and
+    removing a root this way keeps its replies.
+    """
+    container_id: str
+    ids: frozenset[str]
+    after: datetime | None = None
+    before: datetime | None = None
+    thread_id: str | None = None
+    include_replies: bool = False
 
 
 @dataclass
@@ -124,6 +143,10 @@ class SyncBatch:
     changes: list[Change] = field(default_factory=list)
     deleted_items: list[str] = field(default_factory=list)
     deleted_containers: list[str] = field(default_factory=list)
+    scans: list[Scan] = field(default_factory=list)
+    # Every container of this source that exists. The store deletes the others. None unless the full list was
+    # read. A container that comes back later must be backfilled again by the connector.
+    all_containers: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
