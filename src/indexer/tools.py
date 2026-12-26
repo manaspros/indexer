@@ -65,7 +65,7 @@ class Described(TypedDict):
     author: NotRequired[str]
     assignees: NotRequired[list[str]]
     created: str
-    updated: str
+    updated: NotRequired[str]           # left out when never updated
     status: NotRequired[str]
     superseded_by: NotRequired[list[str]]
     supersedes: NotRequired[list[str]]
@@ -79,8 +79,8 @@ class SearchResult(Described):
     source: str
     container: NotRequired[str]
     kind: str
-    line: int
-    complete: bool
+    line: NotRequired[int]              # where the passage starts, if not on line 1
+    complete: NotRequired[Literal[False]]
 
 
 class Matches(TypedDict):
@@ -378,11 +378,12 @@ class ContextTools:
             if item.id not in around.allowed:
                 continue
             text = show.text(item, _passage(item.body, chunk.start, len(chunk.text)))
+            line = len(_lines(show.text(item, item.body[:chunk.start])))
+            whole = chunk.start == 0 and len(chunk.text.strip()) >= len(item.body.strip())
             results.append(cast(SearchResult, {
                 **self._described(item, show, around, text),
                 **_filled(source=item.source, container=show.container(item), kind=item.kind,
-                          line=len(_lines(show.text(item, item.body[:chunk.start])))),
-                "complete": chunk.start == 0 and len(chunk.text.strip()) >= len(item.body.strip()),
+                          line=line if line > 1 else None, complete=None if whole else False),
                 "text": text,
             }))
 
@@ -479,7 +480,7 @@ class ContextTools:
     def _described(self, item: Item, show: _Shower, around: _Surroundings, text: str) -> dict[str, Any]:
         """`text` is the shown part of the item, to tell whether its title adds anything."""
         author, title = around.names.get(item.author_id or ""), show.title(item)
-        root = around.roots.get(item.thread_id or "")
+        root = around.roots.get(item.thread_id or "") if _is_reply(item) else None
         return _filled(
             ref=item.id,
             key=show.line(item, item.properties.get("key")),
@@ -488,7 +489,7 @@ class ContextTools:
             author=author,
             assignees=[around.names.get(p, _one_line(p)) for p in _assignees(item)],
             created=_time(item.created_at),
-            updated=_time(item.updated_at),
+            updated=_time(item.updated_at) if item.updated_at != item.created_at else None,
             status=show.line(item, item.status),
             **around.related.get(item.id, {}),
             in_thread=True if _is_reply(item) or item.id in around.replied else None,
@@ -557,9 +558,8 @@ class ContextTools:
             if any(e.item_id not in sources for e in view.events):
                 continue
 
-            def value(value: str | None) -> str | None:     # of a field, which only the item asked about has
-                return _one_line(names[value]) if value in names else show.line(found[0], value)
-
+            values = {v: _one_line(names[v]) if v in names else show.line(found[0], v)
+                      for e in view.events for v in (e.old, e.new)}
             events: list[EventOut] = []
             for e in view.events:
                 # Shown by the rules of the event's own source, not of the item asked about.
@@ -568,8 +568,8 @@ class ContextTools:
                     "at": _time(e.at), "kind": e.kind, "ref": e.item_id,
                     "actor": _one_line(names[e.actor_id]) if e.actor_id in names else None,
                     "field": e.field,
-                    "old": value(e.old),
-                    "new": value(e.new),
+                    "old": values[e.old],
+                    "new": values[e.new],
                     "text": None if text is None else text[:EVENT_TEXT],
                     "complete": text is None or len(text) <= EVENT_TEXT,
                     "basis": "stated" if e.kind == "discussion" else "recorded",

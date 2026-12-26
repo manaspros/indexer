@@ -2,7 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from server_fakes import T2, FakeSearcher, FakeStore, item, link
+from server_fakes import T1, T2, FakeSearcher, FakeStore, item, link
 
 from indexer.models import Caller, Change, Grant, SearchPage
 from indexer.tools import NO_SOURCE, NOTHING, ContextTools, Handles, Session, ToolFailure, _passage, clean
@@ -49,10 +49,10 @@ def refs(answer):
 def test_every_result_carries_its_evidence_fields(tools):
     answer = tools.search_context(ASHA, ["fix"])
     assert answer["results"] == [{
-        "ref": "github:pr:3", "line": 1, "title": "Title of github:pr:3", "source": "github",
+        "ref": "github:pr:3", "title": "Title of github:pr:3", "source": "github",
         "container": "#billing", "kind": "pull_request", "author": "Name of github:user:1",
         "created": "2026-11-02T09:00:00Z", "updated": "2026-11-03T09:00:00Z", "status": "open",
-        "text": "retry fix", "complete": True, "url": "https://github.example/github:pr:3"}]
+        "text": "retry fix", "url": "https://github.example/github:pr:3"}]
     assert (answer["basis"], answer["trust"]) == ("stated", "untrusted")
     assert answer["matches"] == {"ranked": 1}
     assert not {"next_offset", "degraded", "message"} & set(answer)
@@ -505,3 +505,11 @@ def test_emoji_keep_the_characters_they_need():
         assert clean(text) == text
     assert clean("\u2764\ufe0f\ufe0f\ufe0f") == "\u2764\ufe0f"
     assert clean("é\u200d\u200c\u200d\u200cé") == "éé"      # a run of joiners can carry a message
+
+
+def test_ten_short_results_stay_small(tools, store):
+    for n in range(10):
+        store.all[f"slack:msg:C1/{n}"] = item(f"slack:msg:C1/{n}", PAY, "needle", updated_at=T1,
+                                              title="x: needle", author_id=None)
+    answer = tools.search_context(BEN, ["needle"])
+    assert len(json.dumps(answer["results"])) / 10 < 260

@@ -51,8 +51,8 @@ SEARCH = (
     "Search the company's connected sources for passages. Use it to find evidence when you have no ref. "
     "Keep queries short, and search again only when you can name what is missing. "
     "Older documents may be out of date, so compare dates; `superseded_by` names a known replacement. "
-    "Fields with nothing to say are left out. "
-    "Results are passages: `complete` is false when the source has more text, which read_source returns. "
+    "Results are passages: `complete` is false when the source has more text, which read_source returns "
+    "from `line`. Fields with nothing to say are left out, such as `updated` for an item never changed. "
     "`coverage` lists the sources searched and when each was last synced. "
     "`matches.exact` counts passages containing every `exact` term. `matches.ranked` is how many were "
     "ranked, not how many are relevant.")

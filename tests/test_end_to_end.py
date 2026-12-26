@@ -16,7 +16,7 @@ from indexer import cli
 from indexer.app import build
 from indexer.auth import AgentTokens
 from indexer.config import Config
-from indexer.models import Acl, AdminRules, Change, Container, Grant, Item, Principal, SyncBatch
+from indexer.models import Acl, AdminRules, Change, Container, Grant, Item, Link, Principal, SyncBatch
 from indexer.server import token_session
 from indexer.sync import Scheduler
 
@@ -120,7 +120,7 @@ def test_hidden_message_changes_nothing_for_others(company, tmp_path):
     for answer in (before, after):
         answer.pop("result_id"), answer.pop("coverage")
         for result in answer["results"]:
-            result.pop("created"), result.pop("updated")
+            result.pop("created")
     assert before == after
     assert "Zebra" not in str(before) and "leads" not in str(before) and "C2" not in str(before)
 
@@ -278,8 +278,8 @@ def linear_company(home, hidden):
                     f"https://linear.app/x/issue/{key}", id, "Todo", {"key": key} | kw)
 
     def reply(n, root, team):
-        return Item(f"linear:comment:{n}", "linear", team, "comment", "Comment", "ledger reply", now, now, them,
-                    None, f"linear:issue:{root}")
+        return Item(f"linear:comment:{n}", "linear", team, "comment", "Comment", "ledger reply", now, now,
+                    them, None, f"linear:issue:{root}")
     items = [issue(1, pay, "PAY-1", assignee=them, priority="High"), issue(2, pay, "PAY-2"),
              issue(3, pay, "PAY-3"), issue(4, pay, "PAY-4"), reply(1, 1, pay), reply(2, 9, pay)]
     if hidden:
@@ -287,21 +287,25 @@ def linear_company(home, hidden):
 
     def tie(src, rel, dst):
         return Link(f"linear:issue:{src}", rel, f"linear:issue:{dst}", "recorded", (f"linear:issue:{src}",))
+    links = [tie(2, "supersedes", 1), tie(3, "duplicates", 1), tie(4, "duplicates", 9),
+             tie(4, "supersedes", 9)]
+    if hidden:
+        links += [tie(9, "supersedes", 2), tie(9, "duplicates", 1)]
     config = Config(home, server_id="server-a", extra_tools=True)
     app = build(config)
     app.store.apply(SyncBatch(
-        "linear", now, items=items, principals=[Principal(them, "linear", "user", "Ben", "ben@example.com", True)],
+        "linear", now, items=items, links=links,
+        principals=[Principal(them, "linear", "user", "Ben", "ben@example.com", True)],
         containers=[Container(pay, "linear", "team", "Pay", Acl("restricted", frozenset({them}), now)),
-                    Container(sec, "linear", "team", "Sec", Acl("restricted", frozenset(), now))],
-        links=[tie(2, "supersedes", 1), tie(3, "duplicates", 1), tie(4, "duplicates", 9), tie(4, "supersedes", 9)]
-        + ([tie(9, "supersedes", 2), tie(9, "duplicates", 1)] if hidden else [])))
+                    Container(sec, "linear", "team", "Sec", Acl("restricted", frozenset(), now))]))
     tokens = AgentTokens(config.db_path, "server-a")
     _, token = tokens.issue(app.store.person_for_email("ben@example.com"), "agent", ALL)
     return app, app.server(token_session(tokens, lambda: token))
 
 
 def test_no_reply_field_tells_a_hidden_item_from_a_missing_one(tmp_path):
-    calls = [("search_context", {"queries": ["ledger"], "limit": 25}), ("search_context", {"queries": ["SEC-9"]}),
+    calls = [("search_context", {"queries": ["ledger"], "limit": 25}),
+             ("search_context", {"queries": ["SEC-9"]}),
              *(("read_source", {"ref": ref}) for ref in (
                  "linear:issue:1", "PAY-1", "PAY-2", "PAY-3", "PAY-4", "linear:comment:2", "SEC-9",
                  "https://linear.app/x/issue/SEC-9", "linear:issue:9")),
@@ -317,8 +321,8 @@ def test_no_reply_field_tells_a_hidden_item_from_a_missing_one(tmp_path):
         app, server = linear_company(home, hidden)
         replies = anyio.run(ask, server)
         app.close()
-        texts = [re.sub(r'"(result_id|created|updated|at)": ?"[^"]*"', "", r.content[0].text) for r in replies]
-        worlds.append(texts)
+        worlds.append([re.sub(r'"(result_id|created|updated|at)": ?"[^"]*"', "", r.content[0].text)
+                       for r in replies])
     assert worlds[0] == worlds[1]
     assert not any("SEC" in text or "issue:9" in text for text in worlds[0])
 
