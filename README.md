@@ -118,6 +118,7 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
 | `indexer serve [--stdio]` | Runs the MCP server and the syncing |
 | `indexer reset-vectors` | Embeds everything again after changing the embedding model |
+| `indexer estimate [PROFILE] [--people N]` | Estimated costs per profile. Quality is shown only where a recorded benchmark run measured it |
 | `indexer doctor` | Checks the local setup, without contacting any source |
 
 Tokens are never accepted as command-line arguments, where other programs could see them. You can type them, pipe them in, or set `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN` or `INDEXER_SLACK_TOKEN`. All settings are explained in [docs/setup/settings.md](docs/setup/settings.md).
