@@ -32,7 +32,10 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS dense_blocks(
         id INTEGER PRIMARY KEY, container_id TEXT NOT NULL, source TEXT NOT NULL, count INTEGER NOT NULL,
         chunk_ids BLOB, kinds BLOB, updated BLOB, vectors BLOB)""",
-    "CREATE INDEX IF NOT EXISTS dense_blocks_container ON dense_blocks(container_id, count)",
+    # Must stay on container_id alone: with another column, a scan in id order sorts all the vectors first.
+    "CREATE INDEX IF NOT EXISTS dense_blocks_container ON dense_blocks(container_id)",
+    f"""CREATE INDEX IF NOT EXISTS dense_blocks_open ON dense_blocks(container_id)
+        WHERE count < {_BLOCK_ROWS}""",
     """CREATE TABLE IF NOT EXISTS dense_chunks(
         chunk_id INTEGER PRIMARY KEY, item_id TEXT NOT NULL, block_id INTEGER NOT NULL, vector BLOB)""",
     # seq identifies one add(): a vector is stored only if its row was not replaced while the model ran.
@@ -322,9 +325,9 @@ def _append(db: sqlite3.Connection, container_id: str, source: str, new: _Rows) 
     block_of: dict[int, int] = {}
     while len(new.chunk_ids):
         row = db.execute(
-            """SELECT id, chunk_ids, kinds, updated, vectors FROM dense_blocks
-               WHERE container_id = ? AND count < ? AND source = ? ORDER BY id LIMIT 1""",
-            (container_id, _BLOCK_ROWS, source)).fetchone()
+            f"""SELECT id, chunk_ids, kinds, updated, vectors FROM dense_blocks
+                WHERE container_id = ? AND count < {_BLOCK_ROWS} AND source = ? ORDER BY id LIMIT 1""",
+            (container_id, source)).fetchone()
         old = _Rows.load(row[1:]) if row else new.take(slice(0))
         added = new.take(slice(_BLOCK_ROWS - len(old.chunk_ids)))
         new = new.take(slice(len(added.chunk_ids), None))

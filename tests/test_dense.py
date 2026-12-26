@@ -357,3 +357,16 @@ def test_random_updates_match_brute_force(db):
     found = {h.chunk_id: h.score for h in dense.search(db, scope("c1", "c2"), "w1 w2", 10_000)}
     assert found == pytest.approx(truth, abs=2e-3)
     assert db.execute("SELECT max(count) FROM dense_blocks").fetchone()[0] <= 128
+
+
+def test_a_scan_does_not_sort_the_vectors(db, dense):
+    """Sorting copies every vector and made searches six times slower."""
+    put(db, dense, [(1, "a", "x")])
+    dense.embed(db)
+    statements = []
+    db.set_trace_callback(statements.append)
+    dense.search(db, scope("a"), "x", 5)
+    db.set_trace_callback(None)
+    [scan] = [s for s in statements if "FROM dense_blocks" in s]
+    plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + scan))
+    assert "dense_blocks_container" in plan and "TEMP B-TREE" not in plan
