@@ -14,8 +14,15 @@ import httpx
 import pytest
 from connector_store import MiniStore
 
-from indexer.connectors.github import GitHubConnector, effective_rules, is_document, parse_codeowners
+from indexer.connectors.github import (
+    GitHubConnector,
+    add_number,
+    effective_rules,
+    is_document,
+    parse_codeowners,
+)
 from indexer.connectors.http import HttpError
+from indexer.ports import Unfinished
 
 SHAPES = {p.stem: json.loads(p.read_text(encoding="utf-8"))
           for p in (Path(__file__).parent / "fixtures" / "github").glob("*.json")}
@@ -41,6 +48,8 @@ class GitHub:
         self.next_id = 5_000_000_000
         self.replies: list[tuple[str, object]] = []     # (path pattern, response, exception or function)
         self.log: list[str] = []
+        self.counted: list[str] = []        # requests that use up the hourly limit
+        self.uncounted_issues = 0       # GitHub counts these too, but never lists them
         self.token = "github_pat_x"
         self.review_page = 100
         self.truncate = False       # GitHub cuts long recursive trees
@@ -59,9 +68,9 @@ class GitHub:
 
     def repo(self, rid: int, name: str, private: bool, readers: list[str]) -> dict:
         full = f"acme/{name}"
-        r = {"json": shape("repository", id=rid, name=name, full_name=full, private=private,
-                           visibility="private" if private else "public", default_branch="main",
-                           html_url=f"https://github.com/{full}",
+        r = {"json": shape("repository", id=rid, node_id=f"R_{rid}", name=name, full_name=full,
+                           private=private, visibility="private" if private else "public",
+                           default_branch="main", html_url=f"https://github.com/{full}",
                            owner=self.user("asha") | {"login": "acme", "type": "Organization"}),
              "readers": readers, "issues": {}, "comments": {}, "review_comments": {}, "files": {},
              "trees": {}, "teams": [], "more": {}}
@@ -125,8 +134,22 @@ class GitHub:
         self.time += seconds
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        for repo in self.repos.values():        # somebody pushed since the last request
+            if (files := json.dumps(repo["files"])) != repo.get("pushed"):
+                repo["pushed"], repo["json"]["pushed_at"] = files, self.stamp()
+        self.log.append(request.url.path)
+        response = self.answer(request)
+        tag = f'"{sha(response.text + response.headers.get("link", ""))}"'
+        if response.status_code == 200 and request.method == "GET":
+            response.headers["ETag"] = tag
+            if request.headers.get("if-none-match") == tag:
+                return httpx.Response(304)
+        if request.url.path != "/rate_limit":
+            self.counted.append(request.url.path)
+        return response
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        self.log.append(path)
         for i, (pattern, reply) in enumerate(self.replies):
             if re.search(pattern, path):
                 if callable(reply):
@@ -143,6 +166,8 @@ class GitHub:
         if path == "/graphql":
             return self.graphql(json.loads(request.content))
         q = request.url.params
+        if path == "/rate_limit":
+            return httpx.Response(200, json={})
         if path == "/user/repos":
             return self.page(request, [r["json"] for r in self.repos.values()])
         if path == "/installation/repositories":
@@ -227,6 +252,16 @@ class GitHub:
             names = [i.removeprefix("U_") for i in v["ids"]]
             nodes = [{"databaseId": self.ids[n], "organizationVerifiedDomainEmails": self.emails.get(n, [])}
                      for n in names]
+            return httpx.Response(200, json={"data": {"nodes": nodes}})
+        if name == "Alive":
+            return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 4000}}})
+        if name == "Counts":
+            nodes = []
+            for repo in (self.repos.get(int(i.removeprefix("R_"))) for i in v["ids"]):
+                pulls = repo and sum("pull_request" in x for x in repo["issues"].values())
+                nodes.append(repo and {
+                    "databaseId": repo["json"]["id"], "pullRequests": {"totalCount": pulls},
+                    "issues": {"totalCount": len(repo["issues"]) - pulls + self.uncounted_issues}})
             return httpx.Response(200, json={"data": {"nodes": nodes}})
         if name == "Details":
             return httpx.Response(200, json={"data": {"nodes": [self.details(i) for i in v["ids"]]}})
@@ -405,6 +440,20 @@ def test_codeowners_and_document_rules():
         assert not is_document(path), path
 
 
+def test_comments_nobody_sees_at_github_are_not_stored(hub):
+    hidden = "<!-- HIDDEN acme/site#1 -->"
+    hub.issue(10, 5, f"Title {hidden}", f"Body {hidden}\n```\n<!-- shown in code -->\n```\n<!-- HIDDEN too")
+    hub.comment(10, 5, f"Said {hidden}")
+    hub.comment(10, 2, f"Reviewed {hidden}", review=True)
+    hub.review(10, 2, f"Approved {hidden}")
+    hub.repos[10]["files"] = {"README.md": f"Docs {hidden}", "docs/a.txt": "Plain <!-- shown as text -->"}
+    store, _ = synced(hub)
+    text = store.visible_text(ASHA)
+    assert "HIDDEN" not in text and all(w in text for w in ("Title", "Body", "Said", "Reviewed", "Approved"))
+    assert "<!-- shown in code -->" in text and "<!-- shown as text -->" in text
+    assert not store.real.links(store.scope(ASHA), "github:issue:10/5")
+
+
 # Access
 
 def test_private_repositories_follow_the_collaborator_list(hub):
@@ -444,6 +493,9 @@ def test_a_partial_reader_list_gives_nobody_access(hub):
     store, c = synced(hub)
     assert store.containers[API_REPO].acl.complete is False
     assert not store.can_open(ASHA, API_REPO) and store.visible(ASHA) == store.visible(BEN)
+    with pytest.raises(Unfinished, match="readers of github:repo:10"):
+        store.run(c.access(sweep=False))
+    assert not store.can_open(ASHA, API_REPO)
     hub.replies.clear()
     store.run(c.access(sweep=False))
     assert store.can_open(ASHA, API_REPO) and store.can_open("github:user:1149", API_REPO)
@@ -459,7 +511,8 @@ def test_an_unreadable_member_list_makes_nobody_a_member(hub):
     store, c = synced(hub)
     assert store.can_open(BEN, SITE)
     hub.replies.append(("orgs/acme/members", lambda r: httpx.Response(403, json={})))
-    store.run(c.access(sweep=False))
+    with pytest.raises(Unfinished, match="members of github:org:"):
+        store.run(c.access(sweep=False))
     assert not store.can_open(BEN, SITE) and store.can_open(ASHA, SITE)
 
 
@@ -623,7 +676,7 @@ def test_access_finishes_while_something_else_waits_for_its_rate_limit(hub, wait
     finally:
         resume.set()
         thread.join(20)
-    assert not thread.is_alive() and any(b.items or b.scans for b in batches)
+    assert not thread.is_alive() and batches
 
 
 def test_a_repository_that_disappears_during_the_sync(hub):
@@ -667,7 +720,7 @@ def test_an_incomplete_list_deletes_nothing_of_its_own_and_does_not_block_the_ot
     hub.repos[10]["review_comments"].clear()
     hub.replies.append(("api/issues/comments", lambda r: httpx.Response(500)))
     hub.tick()
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished):
         store.run(c.access())
     assert comments and comments <= set(store.items)
     assert not any(i.startswith("github:review_comment:") for i in store.items)
@@ -730,7 +783,7 @@ def test_the_next_sync_reads_only_what_changed(hub):
     assert {i.properties["path"]: i.body for i in store.items.values() if i.kind == "document"} == {
         "README.md": "# API v2"}
     sent = {i.id for b in batches for i in b.items}
-    assert "github:issue:10/1" in sent and "github:issue:20/1" in sent      # the overlap rereads the newest
+    assert "github:issue:10/1" in sent and "github:issue:20/1" not in sent  # reread, but nothing in it moved
     assert not any(i.startswith("github:doc:") and "README" not in i for i in sent)
 
 
@@ -867,8 +920,12 @@ def test_a_failed_page_is_read_again_later_not_skipped(hub):
         if json.loads(request.content)["query"].startswith("query Details"):
             return httpx.Response(200, json={"data": None, "errors": [{"type": "INTERNAL"}]})
 
+    for n in range(100, 120):
+        hub.issue(10, n, f"Bulk {n}")
     hub.replies.append(("graphql", broken_details))
-    store, c = synced(hub)
+    store, c = MiniStore(), hub.connector()
+    with pytest.raises(Unfinished, match="issues of github:repo:10"):
+        store.run(c.sync(None, store.incarnation))
     assert "github:issue:10/1" not in store.items and "github:doc:10/README.md" in store.items
     hub.replies.clear()
     store.run(c.sync(store.cursor, store.incarnation))
@@ -884,7 +941,9 @@ def test_missing_details_are_asked_for_again(hub):
     hub.time += 7200
     hub.issue(10, 9, "Much newer, so the overlap does not reach the pull request")
     hub.replies.append(("graphql", details_missing))
-    store, c = synced(hub)
+    store, c = MiniStore(), hub.connector()
+    with pytest.raises(Unfinished, match="issues/2 of github:repo:10"):
+        store.run(c.sync(None, store.incarnation))
     assert "github:issue:10/2" in store.items and not any(x.rel == "closes" for x in store.links)
     hub.replies.clear()
     hub.time += 7200
@@ -897,12 +956,8 @@ def test_missing_details_are_asked_for_again(hub):
 def test_one_broken_repository_does_not_stop_the_others(hub, status):
     hub.replies.append((r"acme/api(/issues)?$", lambda r: httpx.Response(status, json={})))
     store = MiniStore()
-    batches = hub.connector().sync(None, store.incarnation)
-    if status == 500:
-        with pytest.raises(HttpError):      # the caller learns that the sync was not whole
-            store.run(batches)
-    else:
-        store.run(batches)
+    with pytest.raises(Unfinished, match=rf"github:repo:10.* \({status}\)"):  # the caller learns of it
+        store.run(hub.connector().sync(None, store.incarnation))
     assert "github:issue:20/1" in store.items and "github:issue:10/1" not in store.items
 
 
@@ -934,3 +989,223 @@ def test_an_app_token_lists_its_installation_and_include_narrows_it(hub):
     store.run(hub.connector(include=["acme/site"]).sync(None, store.incarnation))
     assert set(store.containers) == {SITE} and "/installation/repositories" in hub.log
     assert "/repos/acme/api/issues" not in hub.log
+
+
+@pytest.mark.parametrize("answer", [
+    httpx.Response(200, json={"data": None, "errors": [{"message": "Something went wrong"}]}),
+    httpx.Response(502)])
+def test_one_issue_whose_details_fail_is_stored_without_them_and_tried_again(hub, answer):
+    for n in range(100, 350):
+        hub.issue(10, n, f"Bulk {n}")
+
+    def one_fails(request):
+        return answer if b'"I_10_220"' in request.content else None
+
+    hub.replies.append(("graphql", one_fails))
+    store, c = MiniStore(), hub.connector()
+    for _ in range(3):      # it stays on the list, and nobody is told that all is well
+        with pytest.raises(Unfinished) as e:
+            store.run(c.sync(store.cursor, store.incarnation))
+        assert str(e.value).split(" (")[0] == "could not read issues/220 of github:repo:10"
+        assert sum(i.title.startswith("Bulk") for i in store.items.values()) == 250
+        assert any(x.rel == "closes" for x in store.links)
+        hub.tick(3600)
+    hub.replies.clear()
+    hub.repos[10]["more"][220]["parent"] = (10, 1)
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "part_of" in {x.rel for x in store.links}
+    assert not json.loads(store.cursor)["repos"]["10"]["retry"]
+
+
+def test_a_failing_record_survives_a_crash_on_the_retry_list(hub):
+    hub.replies.append(("graphql", lambda r: httpx.Response(502) if b'"I_10_2"' in r.content else None))
+    store, c = MiniStore(), hub.connector()
+    with pytest.raises(Unfinished):
+        store.run(c.sync(None, store.incarnation))
+    hub.replies.clear()
+    hub.tick(7200)
+    hub.replies.append(("graphql", lambda r: hub.tick(400) and None))    # so the readers are read again first
+    for batch in hub.connector().sync(store.cursor, store.incarnation):
+        if batch.items:
+            break           # the worker dies before this batch is stored
+        store.apply(batch)
+        refreshed = bool(batch.containers)
+    assert refreshed
+    assert "issues/2" in json.loads(store.cursor)["repos"]["10"]["retry"]
+
+
+def test_a_comment_we_cannot_make_sense_of_does_not_stop_the_others(hub):
+    cid = hub.comment(10, 1, "odd one")
+    hub.comment(10, 1, "last one")
+    del hub.repos[10]["comments"][cid]["issue_url"]
+    store, c = MiniStore(), hub.connector()
+    with pytest.raises(Unfinished, match=f"issues/comments/{cid}"):
+        store.run(c.sync(None, store.incarnation))
+    assert "last one" in store.visible_text(ASHA) and "github:doc:10/README.md" in store.items
+
+
+def test_one_unreadable_document_is_tried_again_without_a_push(hub):
+    hub.repos[10]["files"] = {f"docs/{n:02}.md": f"page {n}" for n in range(25)}
+    bad = sha("page 7")
+    hub.replies.append(("graphql", lambda r: httpx.Response(502) if bad.encode() in r.content else None))
+    store, c = MiniStore(), hub.connector()
+    for _ in range(2):
+        with pytest.raises(Unfinished) as e:
+            store.run(c.sync(store.cursor, store.incarnation))
+        assert str(e.value) == "could not read 1 documents of github:repo:10"
+        hub.tick(3600)
+    assert sum(i.kind == "document" for i in store.items.values()) == 24
+    hub.replies.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "github:doc:10/docs/07.md" in store.items
+
+
+def test_repositories_after_several_broken_ones_are_still_read(hub):
+    for i in range(8):
+        hub.repo(30 + i, f"r{i}", True, ["asha"])
+        hub.issue(30 + i, 1, "t")
+    hub.replies.append((r"/repos/acme/r[0123]/issues$", lambda r: httpx.Response(502)))
+    store = MiniStore()
+    with pytest.raises(Unfinished, match=r"issues of github:repo:30 \(502\), issues of github:repo:31"):
+        store.run(hub.connector().sync(None, store.incarnation))
+    assert {f"github:issue:{30 + i}/1" for i in range(4, 8)} <= set(store.items)
+
+
+def test_when_github_is_down_the_run_ends_at_once(hub):
+    for i in range(8):
+        hub.repo(30 + i, f"r{i}", True, ["asha"])
+    store, c = synced(hub)
+    before = set(store.items)
+    hub.replies.append((r"/repos/|rate_limit|graphql", lambda r: httpx.Response(502)))
+    hub.log.clear()
+    with pytest.raises(HttpError):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert len(hub.log) < 20 and set(store.items) == before
+
+
+# Issues that leave
+
+def test_known_numbers_are_kept_as_ranges():
+    ranges: list = []
+    order = [5, 1, 3, 2, 9, 4, 8, 3]
+    assert [add_number(ranges, n) for n in order] == [True] * 7 + [False]
+    assert ranges == [[1, 5], [8, 9]]
+
+
+@pytest.mark.parametrize("opened", [0, 1])
+def test_a_transferred_issue_leaves_with_its_comments_at_the_next_sync(hub, opened):
+    hub.issue(20, 2, "Settlement with Initech")
+    hub.issue(20, 3, "Another")
+    hub.comment(20, 2, "Offer them a million")
+    store, c = synced(hub)
+    store.run(c.access(sweep=False))
+    assert "Initech" in store.visible_text(BEN)
+    hub.tick(600)
+    # Transferred to the private acme/api. What people opened in the meantime must not hide that.
+    del hub.repos[20]["issues"][2]
+    hub.repos[20]["comments"].clear()
+    hub.issue(10, 3, "Settlement with Initech")
+    hub.tick()
+    for n in range(opened):
+        hub.issue(20, 4 + n, "New")
+    store.run(c.sync(store.cursor, store.incarnation))
+    text = store.visible_text(BEN)
+    assert "Initech" not in text and "million" not in text and "Another" in text
+    assert "Initech" in store.visible_text(ASHA)
+
+
+def test_an_issue_opened_while_the_sync_runs_does_not_hide_one_that_left(hub):
+    hub.issue(20, 2, "Secret after all")
+    store, c = synced(hub)
+    hub.tick(600)
+    del hub.repos[20]["issues"][2]
+    hub.replies.append(("site/issues$", lambda r: hub.issue(20, 3, "New") and None
+                        if 3 not in hub.repos[20]["issues"] else None))
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "Secret" not in store.visible_text(BEN) and "github:issue:20/3" in store.items
+
+
+def test_an_issue_opened_while_the_sync_runs_is_no_reason_to_list_them_all(hub):
+    store, c = synced(hub)
+    hub.tick(600)
+    hub.replies.append(("site/issues$", lambda r: hub.issue(20, 3, "New") and None
+                        if 3 not in hub.repos[20]["issues"] else None))
+    hub.log.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "github:issue:20/3" in store.items and hub.log.count("/repos/acme/site/issues") == 1
+
+
+@pytest.mark.parametrize("extra", [5, -1])
+def test_a_count_that_never_matches_costs_one_listing_not_one_each_time(hub, extra):
+    hub.uncounted_issues = extra
+    store, c = synced(hub)
+    for _ in range(2):
+        hub.tick(600)
+        store.run(c.sync(store.cursor, store.incarnation))
+    hub.log.clear()
+    before = set(store.items)
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert hub.log.count("/repos/acme/site/issues") == 1 and set(store.items) == before
+    del hub.repos[20]["issues"][1]
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "github:issue:20/1" not in store.items
+
+
+# Cost
+
+def test_a_sync_after_an_access_check_costs_nothing_when_nothing_happened(hub):
+    store, c = synced(hub)
+    for _ in range(3):
+        hub.tick(300)
+        store.run(c.access(sweep=False))
+        store.run(c.sync(store.cursor, store.incarnation))
+    hub.tick(300)
+    hub.log.clear()
+    hub.counted.clear()
+    batches = list(c.sync(store.cursor, store.incarnation))
+    assert hub.counted == ["/graphql"]                              # the count of issues
+    assert not any("collaborators" in p or "trees" in p for p in hub.log)
+    assert not any(b.items or b.containers for b in batches)
+    hub.counted.clear()
+    store.run(c.access(sweep=False))
+    assert hub.counted == ["/graphql"]                              # verified emails
+
+
+def test_a_sync_that_builds_on_an_access_check_keeps_emails_and_reads_old_lists_again(hub):
+    store, c = synced(hub)
+    store.run(c.access(sweep=False))
+    hub.repos[10]["readers"] = ["asha"]
+    hub.tick(600)
+    hub.issue(10, 9, "Plan without the contractor")
+    for batch in c.sync(store.cursor, store.incarnation):
+        store.apply(batch)
+        assert "Plan without" not in store.visible_text(CLEO)
+    assert "Plan without" in store.visible_text(ASHA)
+    assert store.principals[ASHA].email == "asha@acme.test" and store.principals[ASHA].email_verified
+
+
+def test_a_sync_does_not_build_on_an_access_check_the_store_did_not_finish(hub):
+    store, c = synced(hub)
+    c = hub.connector()
+    hub.tick()
+    hub.repos[20]["json"] |= {"private": True, "visibility": "private"}
+    check = c.access(sweep=False)
+    for _ in range(3):
+        next(check)                         # read, but never stored
+    hub.issue(20, 9, "Now secret")
+    for batch in c.sync(store.cursor, store.incarnation):
+        store.apply(batch)
+        assert "Now secret" not in store.visible_text(BEN)
+    assert "Now secret" in store.visible_text(ASHA)
+
+
+def test_the_operator_hears_of_a_check_that_takes_too_long(hub, caplog):
+    store, c = synced(hub)
+
+    def slow(request):
+        hub.time += 1500
+
+    hub.replies.append(("collaborators", slow))
+    with pytest.raises(Unfinished, match="reader lists in time"):
+        store.run(c.access(sweep=False))
+    assert "2 of 2 repositories were checked" in caplog.text and store.can_open(ASHA, API_REPO)
