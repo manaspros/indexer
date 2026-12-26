@@ -120,9 +120,9 @@ def test_urls_the_source_attached_are_recorded_and_win_over_text():
 
 @pytest.mark.parametrize("unit", [" ", "a", "A", "a/", "-", "this ", "#1 ", "http://", "A-1 ", "&", "is "])
 def test_hostile_text_does_not_stall_the_sync(unit):
-    start = time.perf_counter()
+    start = time.process_time()
     extract_refs(ticket("ENG-1", unit * 50_000))
-    assert time.perf_counter() - start < 2
+    assert time.process_time() - start < 2
 
 
 # Exact resolution
