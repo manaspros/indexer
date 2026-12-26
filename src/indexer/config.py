@@ -56,6 +56,9 @@ class Config:
     max_age_members_minutes: int = 1440
     excluded_sources: frozenset[str] = frozenset()
     excluded_containers: frozenset[str] = frozenset()
+    semantic_search: bool = False               # needs the local-models extra
+    github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
+    slack_direct_messages: bool = False
     sources: dict[str, bool] = field(default_factory=dict)
 
     @property

@@ -44,10 +44,6 @@ CREATE TABLE IF NOT EXISTS sync_jobs (
 """
 
 
-# A long-running stream of events. It returns soon after the event is set.
-Listener = Callable[[threading.Event], Iterator[SyncBatch]]
-
-
 @dataclass(frozen=True)
 class JobStatus:
     source: str
@@ -61,7 +57,7 @@ class JobStatus:
 
 class Scheduler:
     def __init__(self, path: Path, store: Store, connectors: Mapping[str, Callable[[], Connector]], *,
-                 listeners: Mapping[str, Listener] | None = None,
+                 listen: Iterable[str] = (),
                  embed_pending: Callable[[int], int] | None = None,
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
@@ -74,7 +70,8 @@ class Scheduler:
         self._path = path
         self._store = store
         self._connectors = dict(connectors)
-        self._listeners = dict(listeners or {})
+        self._built: dict[str, Connector] = {}
+        self._build_lock = threading.Lock()
         self._embed_pending = embed_pending
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
                        "listen": timedelta(0), "sweep": sweep_every}
@@ -88,7 +85,7 @@ class Scheduler:
         # Access before content, so a first run can show what it fetches.
         self._jobs = [(source, kind) for kind in ("access", "content") for source in self._connectors]
         self._jobs += [(source, "sweep") for source in self._connectors]
-        self._jobs += [(source, "listen") for source in self._listeners]
+        self._jobs += [(source, "listen") for source in listen]
         if embed_pending is not None:
             self._jobs.append(("local", "embed"))
         with self._db() as db:
@@ -131,7 +128,7 @@ class Scheduler:
             try:
                 self._run(source, kind)
             except Exception as error:      # such as a locked database: the thread must outlive it
-                log.error("scheduler %s %s: %s", source, kind, _describe(error))
+                log.error("scheduler %s %s: %s", source, kind, describe_error(error))
             self._stop.wait(self._tick)
 
     def _run(self, source: str, kind: str, force: bool = False) -> bool | None:
@@ -149,7 +146,7 @@ class Scheduler:
         except Exception as error:
             wait = self._record_failure(source, kind, error)
             log.warning("%s %s failed: %s; next try in %ds",
-                        source, kind, _describe(error), wait.total_seconds())
+                        source, kind, describe_error(error), wait.total_seconds())
             return False
         self._record_success(source, kind)
         return True
@@ -164,11 +161,13 @@ class Scheduler:
                 raise _Stopped
 
     def _batches(self, source: str, kind: str) -> Iterable[SyncBatch]:
-        if kind == "listen":
-            return self._listeners[source](self._stop)
-        connector = self._connectors[source]()
+        with self._build_lock:
+            # One instance per source: connectors remember what they saw between calls.
+            connector = self._built.get(source) or self._built.setdefault(source, self._connectors[source]())
         if kind == "content":
-            return connector.sync(self._store.cursor(source))
+            return connector.sync(self._store.cursor(source), self._store.incarnation)
+        if kind == "listen":
+            return connector.listen(self._stop)
         return connector.access(sweep=kind == "sweep")
 
     def _embed(self, source: str, kind: str) -> None:
@@ -250,7 +249,7 @@ class Scheduler:
             db.execute(
                 """UPDATE sync_jobs SET failures = ?, last_error = ?, next_due = ?,
                    lease_owner = NULL, lease_until = 0 WHERE source = ? AND kind = ? AND lease_owner = ?""",
-                (failures, _describe(error), (now + wait).timestamp(), source, kind, self._owner))
+                (failures, describe_error(error), (now + wait).timestamp(), source, kind, self._owner))
         return wait
 
     def _retry_in(self, kind: str, failures: int, error: Exception) -> timedelta:
@@ -259,6 +258,8 @@ class Scheduler:
         wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
         wait = min(wait * (1 + 0.2 * self._jitter()), longest)
         asked = getattr(error, "retry_after", None)
+        if isinstance(retry_at := getattr(error, "retry_at", None), int | float):
+            asked = retry_at - self._clock().timestamp()
         if isinstance(asked, int | float) and 0 < asked <= 86_400:
             wait = max(wait, timedelta(seconds=asked))
         return wait
@@ -268,9 +269,9 @@ class _Stopped(Exception):
     """The scheduler was asked to stop part-way through a job. Not a failure."""
 
 
-def _describe(error: Exception) -> str:
+def describe_error(error: Exception) -> str:
     """Messages can hold tokens, URLs and private names, so keep only the type and HTTP status."""
-    status = getattr(getattr(error, "response", None), "status_code", None)
+    status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
 
 

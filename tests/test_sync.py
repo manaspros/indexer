@@ -31,6 +31,9 @@ class FakeStore:
         if batch.cursor:
             self.cursors[batch.source] = batch.cursor
 
+    def incarnation(self, container_id):
+        return 1
+
     def cursor(self, source):
         return self.cursors.get(source)
 
@@ -42,7 +45,7 @@ class FakeConnector:
         self.fail = set()
         self.error = RuntimeError(f"bad token {SECRET}")
 
-    def sync(self, cursor):
+    def sync(self, cursor, incarnation):
         self.calls.append(("content", cursor))
         yield SyncBatch(self.source, self.clock(), cursor="c1")
         if "content" in self.fail:
@@ -141,11 +144,13 @@ def test_access_retries_stay_well_inside_the_published_limit(tmp_path, store, cl
     assert status.next_due - status.last_attempt <= timedelta(minutes=15)
 
 
-def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack):
+@pytest.mark.parametrize("hint", [
+    ("retry_after", 900), ("retry_at", (START + timedelta(minutes=20)).timestamp())])
+def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack, hint):
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due()
     slack.fail = {"content"}
-    slack.error.retry_after = 900
+    setattr(slack.error, *hint)
     clock.advance(minutes=5)
     scheduler.run_due()
     assert row(scheduler, "slack", "content").next_due == clock() + timedelta(seconds=900)
@@ -275,7 +280,7 @@ def test_a_slow_backfill_does_not_block_access_sync(tmp_path, store, clock, slac
     """The published limit depends on this: a first Slack import can take hours."""
     release, started, access_again = threading.Event(), threading.Event(), threading.Event()
 
-    def slow(cursor):
+    def slow(cursor, incarnation):
         started.set()
         release.wait(10)
         yield SyncBatch("slack", clock(), cursor="done")
@@ -308,7 +313,8 @@ def test_events_are_applied_as_they_arrive_and_a_dropped_stream_is_reopened(tmp_
             raise ConnectionError
         second.set()
         stop.wait(10)
-    scheduler = make(tmp_path, store, clock, slack, listeners={"slack": listen}, tick=0.01)
+    slack.listen = listen
+    scheduler = make(tmp_path, store, clock, slack, listen=["slack"], tick=0.01)
     scheduler.run_due(["access"])
     scheduler.start()
     try:
@@ -326,7 +332,7 @@ def test_stopping_is_not_a_failure(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due(["access"])
 
-    def sync(cursor):
+    def sync(cursor, incarnation):
         scheduler._stop.set()
         yield SyncBatch("slack", clock())
     slack.sync = sync
@@ -339,7 +345,8 @@ def test_a_one_off_sync_does_not_wait_on_the_event_stream(tmp_path, store, clock
     def listen(stop):
         raise AssertionError("must not be opened")
         yield
-    assert make(tmp_path, store, clock, slack, listeners={"slack": listen}).run_once() is True
+    slack.listen = listen
+    assert make(tmp_path, store, clock, slack, listen=["slack"]).run_once() is True
 
 
 def test_the_full_sweep_runs_daily_and_on_request(tmp_path, store, clock, slack):
@@ -353,3 +360,12 @@ def test_the_full_sweep_runs_daily_and_on_request(tmp_path, store, clock, slack)
     clock.advance(days=1)
     scheduler.run_due()
     assert [kind for kind, _ in slack.calls].count("sweep") == 2
+
+
+def test_each_source_keeps_one_connector_between_runs(tmp_path, store, clock, slack):
+    built = []
+    scheduler = Scheduler(tmp_path / "index.db", store, {"slack": lambda: built.append(1) or slack},
+                          clock=clock)
+    scheduler.run_once()
+    scheduler.run_once()
+    assert built == [1]

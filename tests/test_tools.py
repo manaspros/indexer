@@ -2,9 +2,9 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from server_fakes import FakeSearcher, FakeStore, item
+from server_fakes import T2, FakeSearcher, FakeStore, item, link
 
-from indexer.models import Caller, Grant
+from indexer.models import Caller, Change, Grant
 from indexer.tools import ContextTools, Handles, Session, ToolFailure, clean
 
 ASHA = Session("agent_a", Caller("asha"))
@@ -250,3 +250,54 @@ def test_channel_references_show_names_only_to_people_who_can_open_them(store, c
 def test_channel_references_are_hidden_when_nothing_can_resolve_them(tools, store):
     store.all["slack:msg:9"] = item("slack:msg:9", "slack:channel:payments", "needle <#C0LEADS> <#C0")
     assert "C0" not in tools.search_context(BEN, ["needle"])["results"][0]["text"]
+
+
+# get_entity and get_history
+
+@pytest.fixture
+def issue(store):
+    store.all["github:pr:3"] = item(
+        "github:pr:3", "github:repo:billing", "body", kind="pull_request", status="open",
+        properties={"key": "acme/billing#3", "assignee": "github:user:7"})
+    store.link_list = [link("github:pr:3", "mentions", "slack:msg:1", "stated"),
+                       link("github:pr:3", "mentions", "slack:msg:2", "stated")]
+    store.change_list = [Change("github:pr:3", "status", "draft", "open", T2, "github:user:1")]
+
+
+def test_entity_shows_recorded_fields_people_and_readable_links(tools, issue):
+    entity = tools.get_entity(ASHA, "acme/billing#3")["entity"]
+    assert entity["ref"] == "github:pr:3"
+    assert entity["fields"]["status"] == {
+        "value": "open", "basis": "recorded", "since": "2026-11-03T09:00:00Z", "refs": ["github:pr:3"]}
+    assert [f["value"] for f in entity["assignees"]] == ["Name of github:user:7"]
+    assert [k["ref"] for k in entity["links"]] == ["slack:msg:1"]
+    assert "slack:msg:2" not in json.dumps(entity)
+
+
+def test_history_lists_changes_and_discussion(tools, issue):
+    events = tools.get_history(ASHA, "github:pr:3")["events"]
+    change = next(e for e in events if e["kind"] == "change")
+    assert (change["field"], change["old"], change["new"]) == ("status", "draft", "open")
+    assert change["actor"] == "Name of github:user:1"
+    assert {e["ref"] for e in events} == {"github:pr:3", "slack:msg:1"}
+
+
+def test_forbidden_entities_answer_like_unknown_ones(tools, issue):
+    answers = set()
+    for call in (tools.get_entity, tools.get_history):
+        for name in ("github:pr:3", "acme/billing#3", "acme/billing#404", "slack:msg:2"):
+            with pytest.raises(ToolFailure) as error:
+                call(BEN, name)
+            answers.add(str(error.value))
+    assert len(answers) == 1
+
+
+def test_an_entity_is_not_shown_when_part_of_its_evidence_goes_away(tools, store, issue):
+    calls = []
+
+    def revoke():
+        calls.append(1)
+        store.readers["slack:channel:payments"].clear()
+    store.before_recheck = revoke
+    entity = tools.get_entity(ASHA, "github:pr:3")["entity"]
+    assert entity["links"] == [] and len(calls) == 2

@@ -1,7 +1,7 @@
 """An in-memory store and searcher that follow ports.py, for testing the server on its own."""
 from datetime import UTC, datetime
 
-from indexer.models import Chunk, Hit, Item, Scope, SearchPage
+from indexer.models import Chunk, Hit, Item, Link, Scope, SearchPage
 
 T1 = datetime(2026, 11, 2, 9, tzinfo=UTC)
 T2 = datetime(2026, 11, 3, 9, tzinfo=UTC)
@@ -19,6 +19,7 @@ class FakeStore:
         self.readers = {c: set(people) for c, people in readers.items()}
         self.private = set(private)
         self.all = {i.id: i for i in items}
+        self.link_list, self.change_list = [], []
         self.chunk_size = None          # cut bodies into chunks of this many characters
         self.before_recheck = lambda: None
 
@@ -61,8 +62,27 @@ class FakeStore:
         found = [i for i in self.all.values() if thread_id in (i.id, i.thread_id) and self._can(scope, i.id)]
         return sorted(found, key=lambda i: (i.created_at, i.id))
 
+    def links(self, scope, item_id):
+        return [k for k in self.link_list if item_id in (k.src, k.dst)
+                and all(self._can(scope, i) for i in (k.src, k.dst, *k.evidence))]
+
+    def changes(self, scope, item_id):
+        return [c for c in self.change_list if c.item_id == item_id and self._can(scope, item_id)]
+
+    def find(self, scope, keys):
+        found = {}
+        for i in self.all.values():
+            for key in keys:
+                if self._can(scope, i.id) and key.lower() in (i.properties.get("key", "").lower(), i.url):
+                    found.setdefault(key, []).append(i.id)
+        return found
+
+    def person_of(self, principal_id):
+        return None
+
     def names(self, scope, principal_ids):
-        seen = {i.author_id for i in self.all.values() if self._can(scope, i.id)}
+        seen = {p for i in self.all.values() if self._can(scope, i.id)
+                for p in (i.author_id, i.properties.get("assignee"))}
         return {p: f"Name of {p}" for p in principal_ids if p in seen}
 
     def container_names(self, scope):
@@ -93,3 +113,7 @@ class FakeSearcher:
         cut = found[request.offset:request.offset + request.limit]
         return SearchPage([Hit(c.id, c.item_id, 1.0) for c in cut], len(found),
                           len(found) if request.exact else None, self.degraded)
+
+
+def link(src, rel, dst, basis="recorded"):
+    return Link(src, rel, dst, basis, (src,))

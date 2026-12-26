@@ -1,0 +1,272 @@
+import io
+import json
+from datetime import UTC, datetime
+
+import pytest
+from server_fakes import FakeSearcher, FakeStore, item
+
+from indexer import cli, config
+from indexer.auth import AgentTokens
+from indexer.config import Config
+from indexer.models import Person, SyncBatch
+
+SECRET = "ghp_verysecret"
+
+
+class AdminStore(FakeStore):
+    """Adds the administrator's side and accepts batches."""
+
+    def __init__(self):
+        super().__init__({"slack:channel:payments": ["p1"]}, [item("slack:msg:1", "slack:channel:payments")])
+        self.persons = {}
+        self.batches = []
+
+    def add_person(self, name, email):
+        person = f"p{len(self.persons) + 1}"
+        self.persons[person] = [name, email, set()]
+        return person
+
+    def link_person(self, person_id, principal_id):
+        self.persons[person_id][2].add(principal_id)
+
+    def unlink_person(self, person_id, principal_id):
+        self.persons[person_id][2].discard(principal_id)
+
+    def people(self):
+        return [Person(i, p[0], frozenset(p[2])) for i, p in self.persons.items()]
+
+    def person_for_email(self, email):
+        return next((i for i, p in self.persons.items() if p[1] == email), None)
+
+    def incarnation(self, container_id):
+        return 1
+
+    def apply(self, batch):
+        self.batches.append(batch)
+
+    def close(self):
+        pass
+
+
+class Connector:
+    def __init__(self, source, fail=False):
+        self.source, self.fail = source, fail
+
+    def access(self, sweep=True):
+        if self.fail:
+            raise RuntimeError(f"401 for {SECRET}")
+        yield SyncBatch(self.source, datetime.now(UTC))
+
+    def sync(self, cursor, incarnation):
+        yield SyncBatch(self.source, datetime.now(UTC), cursor="c")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """One home folder, a fake store and fake connectors. Returns a function that runs a command."""
+    store, broken = AdminStore(), set()
+    monkeypatch.setenv("INDEXER_HOME", str(tmp_path / "home"))
+    for source in config.SOURCES:
+        monkeypatch.delenv(Config.secret_variable(source), raising=False)
+    monkeypatch.setattr(config, "restrict", lambda path: None)
+    monkeypatch.setattr(config, "readable_by_others", lambda path: False)
+    monkeypatch.setattr(cli, "open_store", lambda c: store)
+    monkeypatch.setattr(cli, "open_searcher", lambda c, s: (FakeSearcher(s), None))
+    monkeypatch.setattr(cli, "make_connector", lambda c, source, secret: Connector(source, source in broken))
+
+    class World:
+        home = tmp_path / "home"
+
+        def __call__(self, *argv, stdin=""):
+            monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+            return cli.main(list(argv))
+    world = World()
+    world.store, world.broken = store, broken
+    return world
+
+
+@pytest.fixture
+def ready(world):
+    assert world("init", "--name", "Asha", "--email", "asha@example.com") == 0
+    return world
+
+
+def test_commands_before_init_say_what_to_run(world, capsys):
+    assert world("status") == 1
+    assert "indexer init" in capsys.readouterr().err
+
+
+def test_init_creates_settings_and_the_first_person_once(ready):
+    before = Config.load(ready.home)
+    assert ready("init", "--name", "Asha", "--email", "asha@example.com") == 0
+    assert Config.load(ready.home) == before
+    assert len(ready.store.persons) == 1
+
+
+def test_connect_reads_the_token_from_stdin_checks_it_and_never_prints_it(ready, capsys):
+    assert ready("connect", "github", "--include", "acme/api", stdin=SECRET + "\n") == 0
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err
+    saved = Config.load(ready.home)
+    assert saved.enabled_sources() == ["github"]
+    assert saved.github_include == {"acme/api"}
+    assert saved.secret("github").reveal() == SECRET
+
+
+def test_connect_uses_the_environment_without_saving_it(ready, monkeypatch):
+    monkeypatch.setenv("INDEXER_LINEAR_TOKEN", SECRET)
+    assert ready("connect", "linear") == 0
+    assert not Config.load(ready.home).secret_path("linear").exists()
+
+
+def test_a_token_that_fails_its_check_is_neither_saved_nor_enabled(ready, capsys):
+    ready.broken.add("github")
+    assert ready("connect", "github", stdin=SECRET) == 1
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err and "RuntimeError" in out.err
+    assert Config.load(ready.home).enabled_sources() == []
+    assert not Config.load(ready.home).secret_path("github").exists()
+
+
+def test_a_token_on_the_command_line_is_not_accepted(ready):
+    with pytest.raises(SystemExit):
+        ready("connect", "github", "--token", SECRET)
+
+
+def test_sync_runs_now_and_its_exit_code_tells_the_truth(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    assert ready("sync") == 0
+    assert [b.cursor for b in ready.store.batches] == [None, "c"]
+    ready.broken.add("github")
+    assert ready("sync", "github") == 1
+    assert SECRET not in capsys.readouterr().out
+
+
+def test_sync_without_sources_says_so(ready, capsys):
+    assert ready("sync") == 1
+    assert "indexer connect" in capsys.readouterr().err
+
+
+def test_status_publishes_limits_and_what_is_hidden(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    capsys.readouterr()
+    assert ready("status", "--json") == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["limits_minutes"] == {"restricted": 60, "members": 1440}
+    assert status["sources"]["github"]["hidden"] == {"restricted": True, "members": True}
+    ready("sync")
+    capsys.readouterr()
+    ready("status", "--json")
+    status = json.loads(capsys.readouterr().out)
+    assert status["sources"]["github"]["hidden"] == {"restricted": False, "members": False}
+    assert ready("status") == 0
+    assert "github" in capsys.readouterr().out
+
+
+def test_people_can_be_linked_and_unlinked_by_email(ready, capsys):
+    assert ready("people", "link", "asha@example.com", "github:user:7") == 0
+    assert ready.store.people()[0].principals == {"github:user:7"}
+    ready("people", "list")
+    assert "github:user:7" in capsys.readouterr().out
+    assert ready("people", "unlink", "asha@example.com", "github:user:7") == 0
+    assert ready.store.people()[0].principals == frozenset()
+    assert ready("people", "link", "nobody@example.com", "github:user:7") == 1
+
+
+def test_agent_token_goes_to_a_private_file_and_is_not_printed(ready, capsys):
+    assert ready("agent", "add", "Claude Code", "--person", "asha@example.com") == 0
+    out = capsys.readouterr()
+    tokens = AgentTokens(ready.home / "index.db", Config.load(ready.home).server_id)
+    agent = tokens.list()[0]
+    saved = Config.load(ready.home).secret(agent.id).reveal()
+    assert tokens.verify(saved).person_id == "p1"
+    assert saved not in out.out + out.err
+    assert agent.id in out.out
+    assert agent.grant.private is False
+
+
+def test_agent_token_is_shown_only_on_request_and_then_not_kept(ready, capsys):
+    ready("agent", "add", "Remote", "--person", "asha@example.com", "--show", "--source", "github",
+          "--container", "github:repo:1", "--days", "7")
+    out = capsys.readouterr().out
+    token = next(word for word in out.split() if word.startswith("idx_"))
+    config_ = Config.load(ready.home)
+    agent = AgentTokens(ready.home / "index.db", config_.server_id).verify(token)
+    assert agent.grant.sources == {"github"} and agent.grant.containers == {"github:repo:1"}
+    assert (agent.expires_at - agent.created_at).days == 7
+    assert config_.secret(agent.id) is None
+
+
+def test_agent_list_and_revoke(ready, capsys):
+    ready("agent", "add", "Claude Code", "--person", "asha@example.com")
+    config_ = Config.load(ready.home)
+    agent = AgentTokens(ready.home / "index.db", config_.server_id).list()[0]
+    capsys.readouterr()
+    ready("agent", "list")
+    assert "active" in capsys.readouterr().out
+    assert ready("agent", "revoke", agent.id) == 0
+    assert not config_.secret_path(agent.id).exists()
+    assert ready("agent", "revoke", agent.id) == 1
+    ready("agent", "list")
+    assert "revoked" in capsys.readouterr().out
+
+
+def test_agents_need_a_known_person_and_a_real_source(ready):
+    assert ready("agent", "add", "x", "--person", "nobody@example.com") == 1
+    with pytest.raises(SystemExit):
+        ready("agent", "add", "x", "--person", "asha@example.com", "--source", "hr")
+
+
+def test_serve_local_uses_the_agents_saved_token(ready, monkeypatch):
+    ready("agent", "add", "Claude Code", "--person", "asha@example.com")
+    agent = AgentTokens(ready.home / "index.db", Config.load(ready.home).server_id).list()[0]
+    served = {}
+    monkeypatch.setattr(cli, "run_stdio", lambda server: served.update(server=server))
+    real = cli.build_server
+    monkeypatch.setattr(cli, "build_server",
+                        lambda *a, **k: served.update(session=a[3]()) or real(*a, **k))
+    assert ready("serve", "--stdio", "--agent", agent.id, "--only", "slack", "--no-sync") == 0
+    assert served["session"].agent_id == agent.id
+    assert served["session"].caller.session_sources == {"slack"}
+
+
+def test_serve_local_without_a_valid_token_refuses_to_start(ready, capsys):
+    assert ready("serve", "--stdio", "--agent", "agent_none", "--no-sync") == 1
+    assert "agent add" in capsys.readouterr().err
+
+
+def test_an_agent_id_cannot_point_at_another_secret(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    for name in ("github", "../config.toml"):
+        assert ready("serve", "--stdio", "--agent", name, "--no-sync") == 1
+
+
+def test_serve_http_binds_to_this_machine(ready, monkeypatch):
+    bound = {}
+    monkeypatch.setattr(cli, "run_http", lambda app, host, port: bound.update(host=host, port=port))
+    assert ready("serve", "--no-sync") == 0
+    assert bound == {"host": "127.0.0.1", "port": 8765}
+
+
+def test_doctor_lists_problems_and_fails_on_serious_ones(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    capsys.readouterr()
+    assert ready("doctor") == 1
+    out = capsys.readouterr().out
+    assert "no access sync" in out and SECRET not in out
+    ready("sync")
+    ready("people", "link", "asha@example.com", "github:user:7")
+    ready("agent", "add", "Claude Code", "--person", "asha@example.com")
+    capsys.readouterr()
+    assert ready("doctor") == 0
+    Config.load(ready.home).secret_path("github").unlink()
+    assert ready("doctor") == 1
+
+
+def test_unexpected_errors_do_not_print_their_message(ready, monkeypatch, capsys):
+    def explode(c):
+        raise RuntimeError(SECRET)
+    monkeypatch.setattr(cli, "open_store", explode)
+    assert ready("status") == 1
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err and "RuntimeError" in out.err
