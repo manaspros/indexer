@@ -243,7 +243,7 @@ def _place_container(place: Place, at: datetime) -> Container:
 def _issue_container(world: World, issue: Record, at: datetime) -> Container:
     place = world.places[issue.place]
     acl, own_id = _acl(place, at, issue.shared_with), _issue_container_id(issue.item.id)
-    return Container(own_id, "linear", "issue", "Shared issue", acl, issue.item.url)
+    return Container(own_id, "linear", "issue", "Shared issue", acl, issue.item.url, frozenset({place.id}))
 
 
 def _principal(entry: Account | Team) -> Principal:

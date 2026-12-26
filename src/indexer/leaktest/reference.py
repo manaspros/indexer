@@ -38,6 +38,8 @@ BUGS = {
     "hidden_next_page": "a next page is offered when hidden matches would fill one",
     "keeps_unknown_teams": "a team whose members cannot be read keeps its old members",
     "open_until_checked": "items of a container that no access check has reported yet are open",
+    "exclusion_by_id": "an exclusion misses containers split from the excluded one, or renamed",
+    "reconnect_rejoins": "disconnecting a source forgets which accounts an administrator took away",
     "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
@@ -88,6 +90,8 @@ class ReferenceTarget:
         self.links_by_item: dict[str, tuple[Link, ...]] = {}    # keyed by evidence item
         self.changes: dict[str, set[Change]] = defaultdict(set)
         self.seen: dict[tuple[str, str], datetime] = {}     # last observation, deletions included
+        self.separated: set[str] = set()
+        self.former: dict[str, str] = {}        # container id to the id it had before
         self.sync_stopped = False
         self.sweeps: list[tuple[datetime, Scan]] = []
         self.last_batch: dict[str, datetime] = {}
@@ -123,6 +127,22 @@ class ReferenceTarget:
                                 deleted_containers=[], all_containers=None, scans=[]))
         raise Killed()
 
+    def separate(self, identity: Identity, account_id: str) -> bool:
+        self.version += 1
+        self.separated.add(account_id)
+        return True
+
+    def disconnect(self, source: str) -> None:
+        self.version += 1
+        for item_id in [i.id for i in self.items.values() if i.source == source]:
+            self._unindex(item_id)
+            del self.items[item_id]
+        self.containers = {i: c for i, c in self.containers.items() if c.source != source}
+        self.principals = {i: p for i, p in self.principals.items() if p.source != source}
+        self.seen = {k: at for k, at in self.seen.items() if not k[1].startswith(f"{source}:")}
+        if "reconnect_rejoins" in self.bugs:
+            self.separated.clear()
+
     def _current(self, kind: str, thing: str, at: datetime) -> bool:
         """Record an observation. False if something newer is already known about it."""
         seen = self.seen.get((kind, thing))
@@ -150,6 +170,8 @@ class ReferenceTarget:
         for container in batch.containers:
             if self._current("container", container.id, container.acl.observed_at):
                 self.containers[container.id] = container
+                if container.formerly:
+                    self.former[container.id] = container.formerly
         for principal in batch.principals:
             if self._current("principal", principal.id, at):
                 self.principals[principal.id] = principal
@@ -220,6 +242,7 @@ class ReferenceTarget:
     def _principals_of(self, identity: Identity) -> frozenset[str]:
         loose = "loose_identity" in self.bugs
         mine = {p.id for p in self.principals.values() if p.kind == "user" and p.email == identity.email
+                and p.id not in self.separated
                 and (loose or (p.email_verified and p.active))}
         if not mine:
             return frozenset()
@@ -232,12 +255,19 @@ class ReferenceTarget:
     def _may_open(self, identity: Identity, mine: frozenset[str], container: Container) -> bool:
         if self.sync_stopped and "never_stale" not in self.bugs:
             return False
-        excluded = (container.id in self.rules.excluded_containers
-                    or container.source in self.rules.excluded_sources)
+        excluded = container.source in self.rules.excluded_sources or self._excluded(container.id) or (
+            bool(container.parents) and all(map(self._excluded, container.parents))
+            and "exclusion_by_id" not in self.bugs)
         if excluded and "ignored_admin" not in self.bugs:
             return False
         return self._person_may_open(mine, container.source, container.acl) and (
             "ignored_grant" in self.bugs or _granted(identity, container))
+
+    def _excluded(self, container_id: str) -> bool:
+        if container_id in self.rules.excluded_containers:
+            return True
+        before = self.former.get(container_id)
+        return before is not None and "exclusion_by_id" not in self.bugs and self._excluded(before)
 
     def _person_may_open(self, mine: frozenset[str], source: str, acl: Acl) -> bool:
         if not acl.complete:

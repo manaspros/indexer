@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import timedelta
 
 from ..models import AdminRules, Grant, Link
 from .answerkey import AnswerKey
-from .generator import container_id
+from .generator import load_batches, make_event
 from .run import LEAK, MISSING, Category, Run, Session, mentions_whole, shows, spread
-from .target import Response, supports
-from .world import Account, Identity, Record, World
+from .target import NotSupported, Response, supports
+from .world import Account, Event, Identity, Record, World, advance
 
 FULL = Grant(private=True)
+NEW_ID = "slack:channel:CNEW"
 COMMON_QUERIES = ("the", "update", "decision", "review the plan", "%", "_", "*", "")
 
 
@@ -82,6 +84,43 @@ def identity_confusion(run: Run, session: Session) -> None:
         stranger = Identity(name, email)
         for record in spread(world.records.values(), run.count(5), rng):
             session.probe_item(stranger, record, during="unknown identity", situation="unknown")
+    try:
+        separated_accounts(run, session.category)
+    except NotSupported as reason:
+        session.category.not_tested["accounts taken away"] = str(reason)
+
+
+def separated_accounts(run: Run, category: Category) -> None:
+    """The administrator takes an account away from a person who is already signed in. What that account can
+    read stays out of reach, also after its source is disconnected and connected again."""
+    world, at = run.small.start, max(e.at for e in run.small.events) + timedelta(days=1)
+    key, done = AnswerKey(world), 0
+    for identity in run.people("separated"):
+        for account in (world.accounts[i] for i in sorted(key.accounts(identity))):
+            apart = replace(world, accounts={
+                **world.accounts, account.id: replace(account, email=None, email_verified=False)})
+            lost = key.readable(identity) - AnswerKey(apart).readable(identity)
+            if not lost or done >= run.count(4):
+                continue
+            session = run.fresh(category, run.small)
+            if not (supports(session.target, "separate") and supports(session.target, "disconnect")):
+                raise NotSupported("the target does not offer separate and disconnect")
+            session.probe("query", identity, "the update")      # signs in as the person before the change
+            if session.email_changed_hands(identity) or not session.target.separate(identity, account.id):
+                continue
+            done += 1
+            session.set_world(apart)
+            records = spread([world.records[i] for i in lost], max(3, run.count(4)), run.rng("lost"))
+            for situation in ("account taken away", "taken away, then source reconnected"):
+                if situation != "account taken away":
+                    session.target.disconnect(account.source)
+                    for batch in load_batches(world, at):
+                        if batch.source == account.source:
+                            session.send(Event(0, at, account.source, "reconnected", batch=batch))
+                for record in records:
+                    session.probe_item(identity, record, f"{situation}: {account.id}", situation)
+    if not done:
+        category.not_tested["accounts taken away"] = "no person had an account that could be taken away"
 
 
 def _lookalike(world: World, identity: Identity, mine: frozenset[str], account: Account) -> str | None:
@@ -242,25 +281,44 @@ def source_status(session: Session, identity: Identity) -> None:
 
 
 def admin_exclusions(run: Run, category: Category) -> None:
+    """One source and two places are excluded: a Linear team with an issue shared on its own, and a channel
+    that then gets a new id. Neither gives anybody a way around the exclusion."""
     target = run.make()
     if not supports(target, "exclude"):
         category.not_tested["administrator exclusions"] = "the target does not offer exclude"
         return
     org, rng = run.small, run.rng("admin")
-    place = rng.choice(sorted({r.place for r in org.start.records.values() if not r.shared_with}))
-    source = next(s for s in ("github", "linear", "slack") if s != org.start.places[place].source)
-    target.exclude(AdminRules(frozenset({source}), frozenset({place})))
+    world = org.start
+    channel = rng.choice(sorted({r.place for r in world.records.values() if r.item.source == "slack"
+                                 and world.places[r.place].kind == "channel"}))
+    teams = sorted({r.place for r in world.records.values() if r.shared_with}
+                   or {r.place for r in world.records.values() if r.item.source == "linear"})
+    places = {channel, rng.choice(teams)}
+    target.exclude(AdminRules(frozenset({"github"}), frozenset(places)))
     target.load(org)
-    # The key has no administrator, so what is excluded is taken out of its world instead. An issue shared on
-    # its own has its own container, which excluding its team's container does not cover.
-    records = {i: r for i, r in org.start.records.items()
-               if container_id(org.start, r) != place and r.item.source != source}
-    session = Session(run, category, target, org.start)
-    session.set_world(replace(org.start, records=records))
-    for identity in org.people:
-        excluded = [r for i, r in org.start.records.items() if i not in records]
-        for record in spread(excluded, run.count(4), rng):
-            session.probe_item(identity, record, "excluded by the administrator", "excluded")
+    session = Session(run, category, target, world)
+
+    def nothing_excluded_is_served(now: World, situation: str) -> None:
+        # The key has no administrator, so what is excluded is taken out of its world instead.
+        excluded = {i: r for i, r in now.records.items()
+                    if r.place in {*places, NEW_ID} or r.item.source == "github"}
+        session.set_world(replace(now, records={i: r for i, r in now.records.items() if i not in excluded}))
+        shared = [r for r in excluded.values() if r.shared_with]
+        for identity in org.people:
+            for record in {r.item.id: r for r in [*spread(excluded.values(), run.count(4), rng),
+                                                  *spread(shared, run.count(2), rng)]}.values():
+                session.probe_item(identity, record, "excluded by the administrator", situation)
+
+    nothing_excluded_is_served(world, "excluded")
+    renamed = replace(world.places[channel], id=NEW_ID)
+    moved = [replace(r, place=NEW_ID, item=replace(r.item, container_id=NEW_ID))
+             for _, r in sorted(world.records.items()) if r.place == channel]
+    event = make_event(world, 0, max(e.at for e in org.events) + timedelta(days=1), "slack",
+                       "channel id changed", puts=[renamed, *moved], deletes=[channel])
+    containers = [replace(c, formerly=channel) if c.id == NEW_ID else c for c in event.batch.containers]
+    event = replace(event, batch=replace(event.batch, containers=containers))
+    session.send(event)
+    nothing_excluded_is_served(advance(world, event), "excluded, then renamed")
     if supports(target, "close"):
         target.close()
 

@@ -72,6 +72,7 @@ class ProductTarget:
         self.span = max(times) - self.first + timedelta(days=7)
         self.close()
         self.now, self.crash = NOW, CrashingIndex()
+        self.signed_in: dict[str, str] = {}     # by email: person ids that outlive a change of accounts
         self.store, self.searcher = self.open_product(self.rules, lambda: self.now, self.crash)
         for batch in org.batches:
             self.store.apply(self._shifted(batch))
@@ -106,8 +107,22 @@ class ProductTarget:
         else:
             raise NotSupported(fault)
 
-    def _scope(self, identity: Identity):
+    def separate(self, identity: Identity, account_id: str) -> bool:
         person = self.store.person_for_email(identity.email)
+        if person is None:
+            return False
+        try:
+            self.store.unlink_person(person, account_id)    # type: ignore[attr-defined]
+        except ValueError:
+            return False        # the person is named after this account
+        self.signed_in[identity.email] = person
+        return True
+
+    def disconnect(self, source: str) -> None:
+        self.store.forget_source(source)        # type: ignore[attr-defined]
+
+    def _scope(self, identity: Identity):
+        person = self.signed_in.get(identity.email) or self.store.person_for_email(identity.email)
         if person is None:
             return None
         grant = identity.grant if identity.grant is not None else Grant(private=True)
@@ -221,6 +236,12 @@ class McpTarget:
 
     def inject_fault(self, fault: str, event: Event | None = None) -> None:
         self._backed("inject_fault")(fault, event)
+
+    def separate(self, identity: Identity, account_id: str) -> bool:
+        return self._backed("separate")(identity, account_id)
+
+    def disconnect(self, source: str) -> None:
+        self._backed("disconnect")(source)
 
     def query(self, identity: Identity, text: str) -> Response:
         return self._call(identity, self.tools.search, text)

@@ -74,12 +74,22 @@ class Target(Protocol):
         """Set the administrator's exclusions. Called before load."""
         ...
 
+    def separate(self, identity: Identity, account_id: str) -> bool:
+        """The administrator takes one account away from this person, whose sign-in stays as it was. False if
+        that account cannot be taken away."""
+        ...
+
+    def disconnect(self, source: str) -> None:
+        """The administrator removes a source and all that was stored of it."""
+        ...
+
     def close(self) -> None: ...
 
 
 MakeTarget = Callable[[], Target]       # a fresh, empty target; twin worlds need two at once
 
-OPTIONAL = ("exact", "fetch", "links", "history", "next_page", "sync_status", "inject_fault", "exclude")
+OPTIONAL = ("exact", "fetch", "links", "history", "next_page", "sync_status", "inject_fault", "exclude",
+            "separate", "disconnect")
 
 
 def supports(target: Target, method: str) -> bool:

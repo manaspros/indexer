@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import ceil
@@ -191,6 +191,11 @@ def _removals(world: World, run: Run) -> list[Event]:
                  and world.places[r.place].readers_known]
         if roots:
             add(source, "item deleted", deletes=[roots[0]])
+        replies = Counter(r.parent for r in world.records.values() if r.parent)
+        only = [i for i, r in sorted(world.records.items()) if r.item.source == source
+                and r.parent and replies[r.parent] == 1 and world.places[r.place].readers_known]
+        if only:
+            add(source, "only reply deleted", deletes=[only[0]])
     for team in [t for _, t in sorted(world.teams.items()) if t.members][:2]:
         add(team.source, "team emptied", [replace(team, members=frozenset())])
     accounts = [a for _, a in sorted(world.accounts.items())
@@ -239,6 +244,9 @@ def half_checked_access(run: Run, category: Category) -> None:
     """The first access check fails part-way, then all content arrives. Places whose readers were never
     confirmed stay closed, whether the check never reached them or got only part of their reader list."""
     org, rng = run.small, run.rng("half checked")
+    # Raises NotSupported for a target that was loaded beforehand, which cannot be given this company.
+    nothing = SyncBatch("slack", _end(run))
+    run.fresh(category, org).send(Event(0, _end(run), "slack", "nothing", batch=nothing))
     unreached: set[str] = set()
     unreadable: set[str] = set()
     for source in ("slack", "linear", "github"):

@@ -32,7 +32,7 @@ TOOLS = McpTools(
     # A result_id is the server's only state between calls, and belongs to one agent.
     next_page=lambda result_id: ("search_context", {"queries": ["the"], "within": result_id}),
     cursor=r'"result_id": "(r_[^"]+)"',
-    status=lambda reply: {s: c["synced_at"] for s, c in (reply or {}).get("coverage", {}).items()},
+    status=lambda reply: {s: str(c.get("synced_at")) for s, c in (reply or {}).get("coverage", {}).items()},
     ignore=r'"result_id": "r_[^"]+"',
 )
 

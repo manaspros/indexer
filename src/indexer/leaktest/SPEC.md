@@ -52,7 +52,9 @@ A container is open if its place is not private.
 - A source's status, if they can read at least one container of that source, even an empty one.
 - The name of a place, if they can read the place or something readable mentions it.
 
-An administrator can exclude sources and containers. Excluding a team's container does not exclude its issues that are shared one by one, because each of those has its own container.
+An administrator can exclude sources and containers. Excluding a team also excludes its issues that are shared one by one, although each of those has its own container. An exclusion still holds after the source gives the place a new id.
+
+An administrator can take an account away from a person. It stays apart even if the account's source is disconnected and connected again.
 
 ## Containers
 

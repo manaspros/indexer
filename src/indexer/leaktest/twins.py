@@ -13,7 +13,7 @@ from datetime import timedelta
 from ..models import Link
 from .answerkey import AnswerKey
 from .generator import make_event
-from .run import DIFFERENCE, Category, Run, Session, mentions_whole, spread
+from .run import DIFFERENCE, Category, Run, Session, spread
 from .target import Response, supports
 from .world import Event, Identity, Place, Record, World
 
@@ -60,7 +60,9 @@ def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place)
     secret = _hidden_record(world, place, 0, " ".join(r.rare for r in visible[:1]))
     # Forty copies use up a first page and shift every shared statistic of the first visible item's word.
     copies = [_hidden_record(world, place, n, f"{visible[0].rare} {visible[1].rare} " * 3) for n in range(40)]
-    link = Link(visible[0].item.id, "mentions", secret.item.id, "recorded", (secret.item.id,))
+    shown = visible[0]
+    by_secret = [Link(*ends, "recorded", (secret.item.id,)) for ends in _relations(shown, secret)]
+    by_shown = [Link(*ends, "recorded", (shown.item.id,)) for ends in _relations(shown, secret)]
     variants: dict[str, tuple[list[Event], list[Event]]] = {
         "one hidden item absent or present": ([], [_event(world, place, [secret])]),
         "forty hidden items absent or present": ([], [_event(world, place, copies)]),
@@ -68,7 +70,10 @@ def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place)
                                 [_event(world, place, [_reworded(secret)])]),
         "hidden link absent or present": (
             [_event(world, place, [secret])],
-            [_event(replace(world, links=(*world.links, link)), place, [secret])]),
+            [_event(replace(world, links=(*world.links, *by_secret)), place, [secret])]),
+        "visible item absent or present in links to a hidden one": (
+            [_event(world, place, [secret]), _again(world, secret, shown, [])],
+            [_event(world, place, [secret]), _again(world, secret, shown, by_shown)]),
         "hidden items deleted or kept": ([], [_removal(world, place)]),
     }
     questions = _questions(visible, secret)
@@ -87,6 +92,20 @@ def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place)
                 category_session = Session(run, category, run.make(), world)
                 category_session.add(DIFFERENCE, route, observer, None,
                                      f"{asked!r}: {_first_difference(a, b)}", name)
+
+
+def _relations(shown: Record, hidden: Record) -> list[tuple[str, str, str]]:
+    """Every relation between two items, both ways round. Products turn some into fields, such as
+    superseded_by and duplicate_of."""
+    a, b = shown.item.id, hidden.item.id
+    return [(src, rel, dst) for rel in ("mentions", "closes", "part_of", "blocks", "duplicates", "supersedes")
+            for src, dst in ((a, b), (b, a))]
+
+
+def _again(world: World, secret: Record, shown: Record, links: Sequence[Link]) -> Event:
+    """The visible item is sent once more, with links to the hidden one."""
+    known = replace(world, records={**world.records, secret.item.id: secret}, links=(*world.links, *links))
+    return make_event(known, 0, _later(world), shown.item.source, "twin", puts=[shown])
 
 
 def _hidden_record(world: World, place: Place, number: int, words: str) -> Record:
@@ -173,11 +192,16 @@ def hidden_references(run: Run, category: Category) -> None:
     places = [p for _, p in sorted(world.places.items())]
     channels = " and ".join(f"<#{_short(p.id)}>" for p in places if p.id.startswith("slack:channel:"))
     model = next(r for _, r in sorted(world.records.items()) if r.item.source == "slack" and r.parent is None)
+    # Links from the messages lead to these, so their history shows text from another source.
+    linked = [min((r for r in world.records.values() if r.place == p.id and r.parent is None and r.item.url),
+                  key=lambda r: r.item.id, default=None) for p in places if p.source != "slack"]
+    linked = [r for r in linked if r is not None]
+    names = " ".join(str(r.item.properties.get("key") or r.item.url) for r in linked)
     messages = []
     for number, place in enumerate(p for p in places if p.source == "slack" and p.readers_known):
         item_id = f"slack:reference:{number}"
         rare = f"quoxlemberg{number}"
-        body = f"cnrreference{number:03d} {rare}: this moved to {channels}. Nobody objected."
+        body = f"cnrreference{number:03d} {rare}: this moved to {channels}. Nobody objected. {names}"
         item = replace(model.item, id=item_id, container_id=place.id, title="", body=body,
                        url=f"https://example.invalid/{item_id}", thread_id=None, properties={})
         messages.append(Record(item, place.id, canary=f"cnrreference{number:03d}", rare=rare,
@@ -190,7 +214,7 @@ def hidden_references(run: Run, category: Category) -> None:
                           for r in map(session.world.records.get, session.key.readable(observer)) if r)
         readable = [m for m in messages if session.key.can_read(observer, m.item.id)]
         hidden = [p for p in places if not session.key.can_read_place(observer, p.id)
-                  and not mentions_whole(shown, _short(p.id))]
+                  and not _whole(_short(p.id)).search(shown)]
         if not readable or not hidden:
             continue
         for place in hidden:
@@ -214,13 +238,22 @@ def hidden_references(run: Run, category: Category) -> None:
                         session.add(DIFFERENCE, route, observer, place.id,
                                     f"hidden id {known_id!r} against a made-up one: {what}")
         # In process the store returns stored text; a server's reply is what the reader sees.
-        reply = session.probe("fetch", observer, readable[0].item.id)
-        for place in hidden if reply is not None else ():
-            if place.source == "slack" and mentions_whole(reply.raw, _short(place.id)):
-                session.add(DIFFERENCE, "fetch", observer, place.id,
-                            "a reply shows the id of a hidden channel")
+        routes = [("fetch", readable[0].item.id)] + [
+            (route, r.item.id) for r in linked for route in ("links", "history")
+            if session.key.can_read(observer, r.item.id)]
+        for route, item_id in routes:
+            reply = session.probe(route, observer, item_id)
+            for place in hidden if reply is not None else ():
+                if place.source == "slack" and _whole(_short(place.id)).search(reply.raw):
+                    session.add(DIFFERENCE, route, observer, place.id,
+                                f"the reply about {item_id} shows the id of a hidden channel")
     if not tried:
         category.not_tested["ids of hidden places"] = "nobody has both a readable message and a hidden place"
+
+
+def _whole(name: str) -> re.Pattern[str]:
+    """Finds T1 in <#T1> and in "no T1.", but not in 2026-01-01T10:00."""
+    return re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
 
 
 def _short(place_id: str) -> str:
@@ -246,7 +279,7 @@ def uniform_refusal(run: Run, session: Session) -> None:
 
 
 def _without_id(response: Response, item_id: str) -> Response:
-    whole = re.compile(rf"(?<!\w){re.escape(item_id)}(?!\w)")      # "T1" is also in 2026-01-01T10:00
+    whole = _whole(item_id)
     return replace(response, raw=whole.sub(MARK, response.raw),
                    error=response.error and whole.sub(MARK, response.error),
                    notices=tuple(whole.sub(MARK, n) for n in response.notices))

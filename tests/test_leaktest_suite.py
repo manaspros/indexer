@@ -40,6 +40,8 @@ CAUGHT_BY = {
     "hidden_next_page": "side channels",
     "keeps_unknown_teams": "failures",
     "open_until_checked": "failures",
+    "exclusion_by_id": "agent grants",
+    "reconnect_rejoins": "identity confusion",
     "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",
