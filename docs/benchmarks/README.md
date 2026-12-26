@@ -13,6 +13,7 @@ The files stay outside this repository. Pass their folder with `--data` or `INDE
 | `erb` | EnterpriseRAG-Bench: Slack, Linear, GitHub and six other sources | MIT | 200 / 300 |
 | `saga --subset S` | EnterpriseSaga, the 150 development questions and 5,248 documents | None stated: local use only | 150 / 0 |
 | `saga --subset M` | The same company, 14,818 documents | None stated: local use only | 150 / 430 |
+| `saga --subset full` | All 809,170 documents. Their text stays in a temporary file of 1.3 GB | None stated: local use only | 150 / 430 |
 
 By default `erb` indexes 13,343 documents: every gold document, BM25's top 20 for each question, and 4,000 random others. `--full-corpus` indexes all 511,958. Scores on the smaller corpus are higher than they would be on the full one, so don't compare them with the leaderboard.
 

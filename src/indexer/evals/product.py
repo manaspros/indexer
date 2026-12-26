@@ -18,7 +18,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 from ..app import App, build
 from ..auth import AgentTokens
@@ -32,6 +31,7 @@ from .arms import Arm
 from .datasets import (
     Dataset,
     DatasetError,
+    Doc,
     corpus_fingerprint,
     fingerprint,
     in_repository,
@@ -87,15 +87,15 @@ def _open(home: Path, arm: Arm, port: int = 8765) -> App:
 
 def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:
     """Acronyms the corpus spells out. Each container gives its own terms, readable by its readers."""
-    places: dict[str, list[Any]] = {}
+    places: dict[str, list[Doc]] = {}
     for doc in dataset.docs:
         container = overlay.container_of[doc.id]
-        places.setdefault(container, []).append(to_item(doc, container))
+        places.setdefault(container, []).append(doc)
     now = datetime.now(UTC)
     return [
         replace(term, approved_by="benchmark", approved_at=now)
-        for _, items in sorted(places.items())
-        for term in suggest_terms(items)
+        for container, docs in sorted(places.items())
+        for term in suggest_terms([to_item(d, container) for d in docs])
     ]
 
 

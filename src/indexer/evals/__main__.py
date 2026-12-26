@@ -30,7 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     shared.add_argument("dataset", choices=["erb", "saga"])
     shared.add_argument("--data", help="folder with the benchmark files (or set INDEXER_BENCH_DATA)")
     shared.add_argument("--seed", type=int, default=7, help="seed for documents and access")
-    shared.add_argument("--subset", choices=["S", "M"], default="S", help="saga only")
+    shared.add_argument("--subset", choices=["S", "M", "full"], default="S", help="saga only")
     shared.add_argument("--background", type=int, default=4000, help="erb only: random documents added")
     shared.add_argument("--full-corpus", action="store_true", help="erb only: index every document")
 

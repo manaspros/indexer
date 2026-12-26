@@ -193,6 +193,8 @@ class Runner:
         self._judge = Judge(self._model, settings.judge, dataset.prompts, settings.facts_together)
         self._questions = {q.id: q for q in dataset.questions}
         self._docs = {item_id(d.source, d.id): d for d in dataset.docs}
+        gold = frozenset().union(*overlay.gold.values())
+        self._gold_ref = {d.id: ref for ref, d in self._docs.items() if d.id in gold}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.limit_reached, self.resets_at = False, None
@@ -489,8 +491,10 @@ class Runner:
     def _reachable_gold(self, case: Case) -> tuple[frozenset[str], ...]:
         """Gold as refs. In a withheld case the forbidden document is not something to find."""
         hidden = self._overlay.withheld[case.question] if case.withheld else None
-        source = {d.id: ref for ref, d in self._docs.items()}
-        sets = (frozenset(source[d] for d in s if d != hidden) for s in self._questions[case.question].gold)
+        sets = (
+            frozenset(self._gold_ref[d] for d in s if d != hidden)
+            for s in self._questions[case.question].gold
+        )
         return tuple(s for s in sets if s)
 
     def _score(self, case: Case, record: Mapping[str, Any]) -> dict[str, Any]:

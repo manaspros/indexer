@@ -106,12 +106,11 @@ def _words(doc: Doc) -> list[str]:
 
 def _topics(docs: Sequence[Doc], count: int) -> dict[str, str]:
     """Each document's rarest word among the `count` most common ones."""
-    words = {d.id: sorted(set(_words(d))) for d in docs}
-    seen = Counter(w for found in words.values() for w in found)
+    seen = Counter(w for d in docs for w in set(_words(d)))
     top = dict(sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))[:count])
     return {
-        id: min((w for w in found if w in top), key=lambda w: (top[w], w), default="general")
-        for id, found in words.items()
+        d.id: min((w for w in _words(d) if w in top), key=lambda w: (top[w], w), default="general")
+        for d in docs
     }
 
 
@@ -199,6 +198,8 @@ def corpus_batches(docs: Iterable[Doc], overlay: Overlay, size: int = 500) -> It
     for source, members in sorted(by_source.items()):
         ids = sorted(c for c, (s, _) in overlay.containers.items() if s == source)
         yield SyncBatch(source, at, containers=[_container(overlay, c, (), at) for c in ids])
+        # One container after the other, as a real sync sends them. Mixed batches leave many small segments.
+        members.sort(key=lambda d: (overlay.container_of[d.id], d.id))
         for some in batched(members, size):
             yield SyncBatch(source, at, items=[to_item(d, overlay.container_of[d.id]) for d in some])
 

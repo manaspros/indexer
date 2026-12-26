@@ -98,7 +98,7 @@ def test_an_index_of_changed_text_or_an_unfinished_one_is_not_reused(index, tmp_
         patch.setattr("indexer.evals.product.bench_terms", stop)
         with pytest.raises(KeyboardInterrupt):
             made(small).build(ARMS["bm25"])
-    changed = [replace(small[0], body="other text"), *small[1:]]
+    changed = [replace(small[0], text="other text"), *small[1:]]
     with pytest.raises(DatasetError, match="different corpus"):
         made(changed).build(ARMS["bm25"])
     assert made(small).build(ARMS["bm25"]) and not made(small).build(ARMS["bm25"])
