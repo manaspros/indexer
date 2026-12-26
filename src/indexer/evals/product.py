@@ -39,9 +39,9 @@ from .datasets import (
 )
 from .mcp_client import wait_until_ready
 
+MODELS_VARIABLE = "INDEXER_BENCH_MODELS"
 # Real limits hide access that was not rechecked for hours. A benchmark's access never changes, and a run
 # may take days.
-MODELS_VARIABLE = "INDEXER_BENCH_MODELS"
 NEVER_STALE = timedelta(days=3650)
 EVERYTHING = Grant(private=True)  # every synthetic container is restricted
 MAX_TERMS_AS_TEXT = 200

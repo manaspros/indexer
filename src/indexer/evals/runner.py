@@ -425,7 +425,7 @@ class Runner:
             ]
         else:
             load, start = Load(), time.monotonic()
-            # Every page searches again, which is slow with a reranker, and one reorders only the top 50 chunks.
+            # Every page searches again, which is slow with a reranker.
             depth = RANKED if arm.mode == "retrieve" and not arm.reranker else 20
             shown = ranking(call, question.text, depth)
             read, reply = [], None
