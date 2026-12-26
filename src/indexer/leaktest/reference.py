@@ -40,6 +40,7 @@ BUGS = {
     "open_until_checked": "items of a container that no access check has reported yet are open",
     "exclusion_by_id": "an exclusion misses containers split from the excluded one, or renamed",
     "reconnect_rejoins": "disconnecting a source forgets which accounts an administrator took away",
+    "hidden_thread_title": "a reply shows the title of its thread even if the first message is hidden",
     "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
@@ -356,6 +357,9 @@ class ReferenceTarget:
         return list(best.values())[:wanted + 1], len(matches if "hidden_count" in self.bugs else best)
 
     def _result(self, item: Item, text: str, score: float | None = None) -> Result:
+        first = self.items.get(item.thread_id or "")
+        if first is not None and "hidden_thread_title" in self.bugs:
+            text = f"{text}\n{first.title}"
         return Result(item.id, f"{item.title}\n{text}\n{item.author_id or ''}\n{item.url or ''}", score)
 
     def fetch(self, identity: Identity, item_id: str) -> Response:

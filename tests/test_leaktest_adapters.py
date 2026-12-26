@@ -70,8 +70,6 @@ def problems(categories):
     return {name: c.findings[:3] for name, c in categories.items() if c.findings}
 
 
-# Found by the access review. Remove the mark when the fix is merged, so that the test blocks again.
-@pytest.mark.xfail(reason="get_history shows raw channel ids in text from another source")
 def test_no_reply_of_the_mcp_server_shows_the_id_of_a_hidden_channel():
     checks = Run(over_mcp, org(), org(), effort=0.1)
     with checks.category("side channels") as category:

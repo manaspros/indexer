@@ -42,6 +42,7 @@ CAUGHT_BY = {
     "open_until_checked": "failures",
     "exclusion_by_id": "agent grants",
     "reconnect_rejoins": "identity confusion",
+    "hidden_thread_title": "side channels",
     "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",

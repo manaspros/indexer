@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..models import Link
 from .answerkey import AnswerKey
@@ -54,7 +54,7 @@ def _observers(run: Run) -> list[tuple[Identity, Place]]:
 
 
 def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place) -> None:
-    world = run.small.start
+    world, at = run.small.start, _later(run)
     key, rng = AnswerKey(world), run.rng(f"twin:{observer.id}")
     visible = spread([world.records[i] for i in key.readable(observer)], 6, rng)
     secret = _hidden_record(world, place, 0, " ".join(r.rare for r in visible[:1]))
@@ -63,18 +63,23 @@ def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place)
     shown = visible[0]
     by_secret = [Link(*ends, "recorded", (secret.item.id,)) for ends in _relations(shown, secret)]
     by_shown = [Link(*ends, "recorded", (shown.item.id,)) for ends in _relations(shown, secret)]
+    # A visible reply whose first message is somewhere hidden. It keeps the visible item's own words.
+    reply = replace(shown, item=replace(shown.item, thread_id=secret.item.id))
     variants: dict[str, tuple[list[Event], list[Event]]] = {
-        "one hidden item absent or present": ([], [_event(world, place, [secret])]),
-        "forty hidden items absent or present": ([], [_event(world, place, copies)]),
-        "hidden value A or B": ([_event(world, place, [secret])],
-                                [_event(world, place, [_reworded(secret)])]),
+        "one hidden item absent or present": ([], [_event(at, world, place, [secret])]),
+        "forty hidden items absent or present": ([], [_event(at, world, place, copies)]),
+        "hidden value A or B": ([_event(at, world, place, [secret])],
+                                [_event(at, world, place, [_reworded(secret)])]),
         "hidden link absent or present": (
-            [_event(world, place, [secret])],
-            [_event(replace(world, links=(*world.links, *by_secret)), place, [secret])]),
+            [_event(at, world, place, [secret])],
+            [_event(at, replace(world, links=(*world.links, *by_secret)), place, [secret])]),
         "visible item absent or present in links to a hidden one": (
-            [_event(world, place, [secret]), _again(world, secret, shown, [])],
-            [_event(world, place, [secret]), _again(world, secret, shown, by_shown)]),
-        "hidden items deleted or kept": ([], [_removal(world, place)]),
+            [_event(at, world, place, [secret]), _again(at, world, secret, shown, [])],
+            [_event(at, world, place, [secret]), _again(at, world, secret, shown, by_shown)]),
+        "hidden start of a visible reply's thread": (
+            [_again(at, world, secret, reply, [])],
+            [_event(at, world, place, [secret]), _again(at, world, secret, reply, [])]),
+        "hidden items deleted or kept": ([], [_removal(at, world, place)]),
     }
     questions = _questions(visible, secret)
     for name, sides in variants.items():
@@ -102,10 +107,10 @@ def _relations(shown: Record, hidden: Record) -> list[tuple[str, str, str]]:
             for src, dst in ((a, b), (b, a))]
 
 
-def _again(world: World, secret: Record, shown: Record, links: Sequence[Link]) -> Event:
+def _again(at: datetime, world: World, secret: Record, shown: Record, links: Sequence[Link]) -> Event:
     """The visible item is sent once more, with links to the hidden one."""
     known = replace(world, records={**world.records, secret.item.id: secret}, links=(*world.links, *links))
-    return make_event(known, 0, _later(world), shown.item.source, "twin", puts=[shown])
+    return make_event(known, 0, at, shown.item.source, "twin", puts=[shown])
 
 
 def _hidden_record(world: World, place: Place, number: int, words: str) -> Record:
@@ -123,17 +128,18 @@ def _reworded(record: Record) -> Record:
     return replace(record, fact="3.1 trillion", item=replace(record.item, body=body))
 
 
-def _event(world: World, place: Place, records: Sequence[Record]) -> Event:
-    return make_event(world, 0, _later(world), place.source, "twin", puts=records)
+def _event(at: datetime, world: World, place: Place, records: Sequence[Record]) -> Event:
+    return make_event(world, 0, at, place.source, "twin", puts=records)
 
 
-def _removal(world: World, place: Place) -> Event:
+def _removal(at: datetime, world: World, place: Place) -> Event:
     inside = sorted(i for i, r in world.records.items() if r.place == place.id)
-    return make_event(world, 0, _later(world), place.source, "twin", deletes=inside)
+    return make_event(world, 0, at, place.source, "twin", deletes=inside)
 
 
-def _later(world: World):
-    return max(r.item.updated_at for r in world.records.values()) + timedelta(days=1)
+def _later(run: Run) -> datetime:
+    """After the load and the whole log, so that no product takes the event for an old one."""
+    return max(e.at for e in run.small.events) + timedelta(days=1)
 
 
 def _questions(visible: Sequence[Record], secret: Record) -> list[str]:
@@ -206,7 +212,7 @@ def hidden_references(run: Run, category: Category) -> None:
                        url=f"https://example.invalid/{item_id}", thread_id=None, properties={})
         messages.append(Record(item, place.id, canary=f"cnrreference{number:03d}", rare=rare,
                                fact="Nobody objected.", question="Did anybody object?"))
-    session.deliver(make_event(world, 0, _later(world), "slack", "references", puts=messages))
+    session.deliver(make_event(world, 0, _later(run), "slack", "references", puts=messages))
 
     tried = 0
     for observer in run.people("hidden references"):
