@@ -130,6 +130,15 @@ def test_channel_names_show_only_to_people_in_the_channel(company):
     assert "leads" not in text(company.ben) and "C2" not in text(company.ben)
 
 
+@pytest.mark.xfail(reason="needs the store to leave channel references out of the indexed text")
+def test_searching_for_a_hidden_channel_id_is_like_searching_for_a_made_up_one(company):
+    def answer(term):
+        page = company.ask(company.ben, "search_context", {"queries": [], "exact": [term]}, ALL
+                           ).structured_content
+        return [r["ref"] for r in page["results"]], page["next_offset"]
+    assert answer("C2") == answer("C9")
+
+
 def test_forbidden_and_unknown_look_the_same_in_every_tool(company):
     for tool, name in (("read_source", "ref"), ("get_entity", "entity"), ("get_history", "entity")):
         hidden = company.ask(company.ben, tool, {name: "slack:msg:C2/1"}, ALL)

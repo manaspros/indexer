@@ -5,7 +5,7 @@ import pytest
 from server_fakes import T2, FakeSearcher, FakeStore, item, link
 
 from indexer.models import Caller, Change, Grant, SearchPage
-from indexer.tools import ContextTools, Handles, Session, ToolFailure, clean
+from indexer.tools import ContextTools, Handles, Session, ToolFailure, _passage, clean
 
 ASHA = Session("agent_a", Caller("asha"))
 ASHA_FULL = Session("agent_full", Caller("asha", Grant(private=True)))
@@ -316,3 +316,11 @@ def test_paging_ends_when_a_page_comes_back_short(tools):
 def test_an_exact_term_of_only_punctuation_is_explained(tools):
     with pytest.raises(ToolFailure, match="letter or digit"):
         tools.search_context(ASHA, ["x"], exact=['"'])
+
+
+def test_a_passage_never_shows_half_a_channel_reference():
+    body = "see <#C0SECRET> now"
+    assert _passage(body, 0, len(body)) == body
+    assert _passage(body, 0, 10) == "see "
+    assert _passage(body, 8, 11) == " now"
+    assert _passage(body, 7, 3) == ""
