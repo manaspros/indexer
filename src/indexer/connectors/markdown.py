@@ -94,8 +94,11 @@ def _document(text: str) -> _Found:
                 line_end = starts[first] - 1
                 spans += [(m.start(), line_end) for m in _OPENS.finditer(text, starts[first - 1], line_end)]
         elif token.type == "html_block":
-            block = _OPENS.finditer(text, starts[token.map[0]], starts[token.map[1]])
-            spans += [(m.start(), _end(text, m.start())) for m in block]
+            end = 0
+            for m in _OPENS.finditer(text, starts[token.map[0]], starts[token.map[1]]):
+                if m.start() >= end:        # not inside the one before
+                    end = _end(text, m.start())
+                    spans.append((m.start(), end))
         elif token.type == "inline":
             if in_table:        # a cell; the parser gives no better place than the table
                 place = text.find(token.content, at, table[1])
