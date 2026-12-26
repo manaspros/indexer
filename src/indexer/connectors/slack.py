@@ -10,6 +10,9 @@ one pass takes. That time is set by the number of threads: at Slack's 50 request
 If Slack changes a channel's id (it does when a private channel is shared with another company), the event
 names both ids. If the event is lost, the API offers no way to ask for the former id, so sync() compares when
 and by whom the channels were created. Slack documents both fields, but not that they survive the change.
+It remembers the last 1,000 channels that vanished, for 90 days each. After that, or if sync() never saw the
+channel under its old id, the link is lost: an exclusion of the old id then no longer covers the new one.
+Until sync() has made this comparison, messages from events are not stored. It finds them itself soon after.
 
 Channel mentions are stored as "<#C123>", never with a name. Call show_channels() before showing text.
 
@@ -64,6 +67,7 @@ POLL_WINDOW = timedelta(days=2)
 SWEEP_WINDOW = timedelta(days=30)
 RETRIES = 50                    # failed messages and threads tried again per channel and sync
 REREAD_EVERY = timedelta(hours=24)
+GONE_FOR, GONE_MOST = timedelta(days=90), 1000      # vanished channels remembered, to recognise a new id
 RELIST_AFTER = timedelta(minutes=5)
 
 # Requests a minute, from each method's reference page. Slack's terms forbid exceeding them on purpose.
@@ -295,7 +299,7 @@ def channels_importing(cursor: str | None) -> int | None:
     """How many channels' old history is not completely read yet, from sync()'s cursor. None: not started."""
     if cursor is None:
         return None
-    return sum("finished" not in state for state in json.loads(cursor).values())
+    return sum("finished" not in state for state in json.loads(cursor)["channels"].values())
 
 
 class SlackApi:
@@ -385,6 +389,7 @@ class SlackConnector:
         self._unsent: dict[str, Principal] = {}     # people met outside the user list
         self._channels: dict[str, Json] = {}        # last seen, for channels the bot is in
         self._announced: set[str] = set()           # containers sent by this process
+        self._checked: set[str] = set()             # sync() looked for a former id, so events may be stored
         self._events_done: OrderedDict[str, None] = OrderedDict()
         # Channels the current sweep has yet to check -> how far down it got. Used by the sweep only.
         self._sweep: dict[str, str | None] = {}
@@ -437,6 +442,7 @@ class SlackConnector:
         with self._lock:
             self._channels = found
             self._announced &= found.keys()
+            self._checked &= found.keys()
         return dict(found)
 
     def current_channels(self) -> frozenset[str]:
@@ -580,40 +586,50 @@ class SlackConnector:
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
              reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
-        """Cursor per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
+        """The cursor has `channels` and `gone`: when and by whom each vanished channel was created, and when
+        it vanished. Per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
         finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it,
         `inc` the store's incarnation of the container that this progress belongs to, `bad` what failed,
-        `made` when and by whom the channel was created, `was` its former id until that is stored.
+        `made` when and by whom the channel was created.
         An entry without `inc` is a channel whose container is not stored yet.
 
         A channel, thread or message that fails keeps its place in the cursor and is tried again next time.
         The others go on, and Unfinished is raised at the end."""
         started = self._now()
-        state: dict[str, Json] = json.loads(cursor) if cursor else {}
+        saved = json.loads(cursor) if cursor else {}
+        state: dict[str, Json] = saved.get("channels", {})
+        gone: dict[str, list[Any]] = saved.get("gone", {})
+
+        def progress() -> str:
+            return json.dumps({"channels": state, "gone": gone})
+
         problems: dict[str, str] = {}
         yield from self._start(problems)
         observed = self._now()
         channels = self._list_channels()
-        gone = {str(s["made"]): c for c, s in state.items() if s.get("made") and c not in channels}
+        now = observed.timestamp()
+        gone |= {c: [s["made"], now] for c, s in state.items() if s.get("made")}
+        kept = sorted(((c, g) for c, g in gone.items()
+                       if c not in channels and now - g[1] <= GONE_FOR.total_seconds()),
+                      key=lambda entry: entry[1][1])
+        gone = dict(kept[-GONE_MOST:])
         for cid in [c for c, s in state.items()
                     if c not in channels or s.get("inc", -1) != incarnation(channel_id(c))]:
-            was = state.pop(cid).get("was")
-            if was and cid in channels:
-                state[cid] = {"was": was}
+            del state[cid]
         for cid, channel in channels.items():
-            if cid not in state:
-                made = _made(channel)
-                state[cid] = {"was": gone[str(made)]} if made and str(made) in gone else {}
-        yield self._batch(observed, all_containers=frozenset(map(channel_id, channels)),
-                          cursor=json.dumps(state))
+            state.setdefault(cid, {"made": _made(channel)})
+        yield self._batch(observed, all_containers=frozenset(map(channel_id, channels)), cursor=progress())
         for cid, channel in channels.items():
             about = [channel_kind(channel), channel.get("name"), bool(channel.get("is_ext_shared"))]
             if state[cid].get("about") == about:
+                with self._lock:
+                    self._checked.add(cid)
                 continue
             container, error = self.container(channel, observed)
-            if was := state[cid].get("was"):
-                container = replace(container, formerly=channel_id(was))
-            yield self._batch(observed, containers=[container])
+            # Two channels made in the same second by one person look alike. Naming both can only hide more.
+            former = [c for c, (made, _) in gone.items() if made == _made(channel)]
+            yield self._batch(observed, containers=[
+                replace(container, formerly=channel_id(c)) for c in former] or [container])
             if error:
                 self._skip(error, f"the members of {cid}", problems)
             stored = incarnation(channel_id(cid))
@@ -624,6 +640,8 @@ class SlackConnector:
             if state[cid].get("inc") != stored:
                 state[cid] = {"hi": top, "lo": top, "polled": float(top), "inc": stored}
             state[cid] |= {"about": None if error else about, "made": _made(channel)}
+            with self._lock:
+                self._checked.add(cid)
 
         failed: set[str] = set()
 
@@ -642,7 +660,7 @@ class SlackConnector:
                 if s.get("bad"):
                     yield self._retry(cid, s)
                 if self._now().timestamp() - s["polled"] >= self._poll_every.total_seconds():
-                    yield from self._poll(cid, state, roots(cid))
+                    yield from self._poll(cid, s, roots(cid), progress)
             except FAILURES as e:
                 self._skip_channel(e, cid, problems)
                 failed.add(cid)
@@ -670,9 +688,9 @@ class SlackConnector:
                 continue
             if s["lo"] == "0":
                 s["finished"] = self._now().timestamp()
-            batch.cursor = json.dumps(state)
+            batch.cursor = progress()
             yield batch
-        yield self._batch(self._now(), cursor=json.dumps(state))
+        yield self._batch(self._now(), cursor=progress())
         for cid, s in state.items():
             if bad := s.get("bad"):
                 problems[f"{len(bad)} messages or threads in {cid}"] = next(iter(bad.values()))
@@ -689,9 +707,10 @@ class SlackConnector:
             state["bad"] |= why         # at the end, so that the others get their turn next time
         return self._batch(observed, items=list(items.values()), scans=scans)
 
-    def _poll(self, channel: str, state: dict[str, Json], stored: set[str]) -> Iterator[SyncBatch]:
+    def _poll(self, channel: str, s: Json, stored: set[str], progress: Callable[[], str],
+              ) -> Iterator[SyncBatch]:
         """New messages, plus edits, deletions and new replies among the last two days' messages."""
-        s, now = state[channel], self._now()
+        now = self._now()
         oldest = min(s["hi"], time_ts(now - POLL_WINDOW), key=float)
         since = time_ts(datetime.fromtimestamp(s["polled"], UTC) - timedelta(hours=1))
         bottom, newest = time_ts(now), s["hi"]
@@ -701,7 +720,7 @@ class SlackConnector:
             if bottom == oldest:
                 # Only now is the whole range read. Stopping earlier must repeat it.
                 s["hi"], s["polled"] = newest, now.timestamp()
-                batch.cursor = json.dumps(state)
+                batch.cursor = progress()
             yield batch
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
@@ -808,6 +827,8 @@ class SlackConnector:
             yield from self._user_changed(event)
         elif kind == "channel_id_changed":
             yield self._moved(event["old_channel_id"], event["new_channel_id"])
+            with self._lock:
+                self._checked.add(event["new_channel_id"])
             yield from self._refresh(event["new_channel_id"])
         elif kind == "message" and channel:
             yield from self._message_event(channel, event, payload)
@@ -849,6 +870,8 @@ class SlackConnector:
             if subtype == "message_changed":
                 yield self._message_gone(channel, message.get("ts"), observed)
             return
+        if channel not in self._checked:
+            return      # it may be an excluded channel under a new id. sync() checks that, then reads it
         if channel not in self._announced:
             yield from self._refresh(channel)
         if channel in self._channels:
@@ -862,6 +885,7 @@ class SlackConnector:
         with self._lock:
             self._channels.pop(channel, None)
             self._announced.discard(channel)
+            self._checked.discard(channel)
         return self._batch(self._now(), deleted_containers=[channel_id(channel)])
 
     def _moved(self, old: str, new: str) -> SyncBatch:
