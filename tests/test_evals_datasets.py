@@ -47,21 +47,32 @@ def test_saga_documents_take_container_title_and_date_from_the_record():
     slack = saga_doc("source/slack/proj-1-x/2027-06-30.json", "slack", "user: U1\nhello")
     assert (slack.channel, slack.title) == ("proj-1-x", "#proj-1-x 2027-06-30")
     assert slack.created == datetime(2027, 6, 30, tzinfo=UTC)
-    page = saga_doc("source/confluence/page/2.json", "confluence",
-                    "id: 2\ntitle: Current position\nspaceId: 59\ncreatedAt: 2027-06-30T16:06:46.000Z\nbody")
+    page = saga_doc(
+        "source/confluence/page/2.json",
+        "confluence",
+        "id: 2\ntitle: Current position\nspaceId: 59\ncreatedAt: 2027-06-30T16:06:46.000Z\nbody",
+    )
     assert page.title == "Current position" and page.channel == "space 59"
     assert page.created.day == 30
-    mail = saga_doc("source/email/thread/db2e__01-x.eml", "email",
-                    "Date: Tue, 24 Mar 2026 09:01:30 +0000\r\nSubject: Triage\r\n\r\nHi")
+    mail = saga_doc(
+        "source/email/thread/db2e__01-x.eml",
+        "email",
+        "Date: Tue, 24 Mar 2026 09:01:30 +0000\r\nSubject: Triage\r\n\r\nHi",
+    )
     assert mail.title == "Triage" and mail.created == datetime(2026, 3, 24, 9, 1, 30, tzinfo=UTC)
     odd = saga_doc("source/hris/case/1.json", "hris", "createdAt: not a date")
     assert odd.created.year == 2026
 
 
 def test_saga_question_uses_sufficient_sets():
-    q = saga_question({"question_id": "multihop/run-1", "question": "Q?"},
-                      {"answer": "A", "answer_subfacts": [{"text": "f1"}],
-                       "known_sufficient_file_sets": [["p1", "p2"], ["p3"]]})
+    q = saga_question(
+        {"question_id": "multihop/run-1", "question": "Q?"},
+        {
+            "answer": "A",
+            "answer_subfacts": [{"text": "f1"}],
+            "known_sufficient_file_sets": [["p1", "p2"], ["p3"]],
+        },
+    )
     assert q.gold == (frozenset({"p1", "p2"}), frozenset({"p3"})) and q.type == "multihop"
 
 
@@ -83,5 +94,6 @@ def test_data_path_must_be_given(monkeypatch, tmp_path):
 
 def test_question_round_trips_as_json():
     from indexer.evals.datasets import question_from_json, question_to_json
+
     q = question()
     assert question_from_json(json.loads(json.dumps(question_to_json(q)))) == q

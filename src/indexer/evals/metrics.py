@@ -1,4 +1,5 @@
 """Retrieval metrics. `gold` holds the sets of documents that are each enough to answer the question."""
+
 from __future__ import annotations
 
 import math

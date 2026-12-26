@@ -6,6 +6,7 @@ are split by topic and then by number, so that a reader of about 1% of the corpu
 Each question may name one document to withhold. That document has a container of its own, as any item does
 whose readers differ from its neighbours'.
 """
+
 from __future__ import annotations
 
 import random
@@ -30,9 +31,10 @@ KINDS = {"slack": "channel", "linear": "team", "github": "repository"}
 @dataclass(frozen=True)
 class Case:
     """One question asked by one synthetic person."""
+
     question: str
-    share: float                # part of the corpus this person can read, before adding the gold documents
-    withheld: bool = False      # one gold document is forbidden
+    share: float  # part of the corpus this person can read, before adding the gold documents
+    withheld: bool = False  # one gold document is forbidden
 
     @property
     def key(self) -> str:
@@ -57,9 +59,9 @@ class Case:
 class Overlay:
     seed: int
     container_of: dict[str, str]
-    containers: dict[str, tuple[str, str]]      # id to source and name
-    gold: dict[str, frozenset[str]]             # question to every gold document
-    withheld: dict[str, str]                    # question to the document its variant forbids
+    containers: dict[str, tuple[str, str]]  # id to source and name
+    gold: dict[str, frozenset[str]]  # question to every gold document
+    withheld: dict[str, str]  # question to the document its variant forbids
 
     @cached_property
     def sizes(self) -> Counter[str]:
@@ -90,8 +92,10 @@ class Overlay:
 
 
 _WORD = re.compile(r"[a-z][a-z-]{3,}")
-_COMMON = frozenset("about after before from have into note notes over that their then there these they this "
-                    "update were what when where which with would your".split())
+_COMMON = frozenset(
+    "about after before from have into note notes over that their then there these they this "
+    "update were what when where which with would your".split()
+)
 
 
 def _words(doc: Doc) -> list[str]:
@@ -105,8 +109,10 @@ def _topics(docs: Sequence[Doc], count: int) -> dict[str, str]:
     words = {d.id: sorted(set(_words(d))) for d in docs}
     seen = Counter(w for found in words.values() for w in found)
     top = dict(sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))[:count])
-    return {id: min((w for w in found if w in top), key=lambda w: (top[w], w), default="general")
-            for id, found in words.items()}
+    return {
+        id: min((w for w in found if w in top), key=lambda w: (top[w], w), default="general")
+        for id, found in words.items()
+    }
 
 
 def _slug(text: str) -> str:
@@ -132,8 +138,9 @@ def _groups(docs: Sequence[Doc], cap: int) -> Iterator[tuple[str, str, list[Doc]
                 yield source, name if len(some) <= cap else f"{name}-{part + 1}", list(chunk)
 
 
-def build_overlay(docs: Sequence[Doc], questions: Sequence[Question], seed: int = 7,
-                  max_share: float = 0.004) -> Overlay:
+def build_overlay(
+    docs: Sequence[Doc], questions: Sequence[Question], seed: int = 7, max_share: float = 0.004
+) -> Overlay:
     docs = sorted(docs, key=lambda d: d.id)
     present = {d.id for d in docs}
     gold, withheld = {}, {}
@@ -167,8 +174,9 @@ def build_overlay(docs: Sequence[Doc], questions: Sequence[Question], seed: int 
     return Overlay(seed, container_of, containers, gold, withheld)
 
 
-def cases_for(questions: Iterable[Question], overlay: Overlay, shares: Sequence[float] = SHARES,
-              withheld: bool = True) -> list[Case]:
+def cases_for(
+    questions: Iterable[Question], overlay: Overlay, shares: Sequence[float] = SHARES, withheld: bool = True
+) -> list[Case]:
     out = []
     for q in questions:
         out += [Case(q.id, share) for share in shares]
@@ -207,6 +215,13 @@ def reader_batches(overlay: Overlay, cases: Iterable[Case]) -> Iterator[SyncBatc
             readers[container].add(id)
             people[source][id] = Principal(id, source, "user", f"Reader {case.person}", case.email, True)
     for source in sorted({s for s, _ in overlay.containers.values()}):
-        yield SyncBatch(source, at, principals=list(people[source].values()),
-                        containers=[_container(overlay, c, readers[c], at)
-                                    for c, (s, _) in sorted(overlay.containers.items()) if s == source])
+        yield SyncBatch(
+            source,
+            at,
+            principals=list(people[source].values()),
+            containers=[
+                _container(overlay, c, readers[c], at)
+                for c, (s, _) in sorted(overlay.containers.items())
+                if s == source
+            ],
+        )

@@ -3,6 +3,7 @@
 EnterpriseRAG-Bench is MIT licensed. EnterpriseSaga states no licence: use it on this machine only, and
 never write its text into the repository.
 """
+
 from __future__ import annotations
 
 import ast
@@ -35,7 +36,7 @@ class DatasetError(Exception):
 class Doc:
     id: str
     source: str
-    channel: str | None         # the container the dataset names, if any
+    channel: str | None  # the container the dataset names, if any
     title: str
     body: str
     created: datetime
@@ -48,9 +49,9 @@ class Question:
     text: str
     answer: str
     facts: tuple[str, ...]
-    gold: tuple[frozenset[str], ...]    # each set is enough on its own; empty if no document is
+    gold: tuple[frozenset[str], ...]  # each set is enough on its own; empty if no document is
     answerable: bool = True
-    disputed: bool = False              # others' runs repeatedly changed this question's gold documents
+    disputed: bool = False  # others' runs repeatedly changed this question's gold documents
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ class Dataset:
     docs: list[Doc]
     dev: frozenset[str]
     sealed: frozenset[str]
-    prompts: dict[str, str]             # the published judge prompts
+    prompts: dict[str, str]  # the published judge prompts
     notes: tuple[str, ...] = ()
 
 
@@ -79,12 +80,22 @@ def item_id(source: str, doc_id: str) -> str:
 
 
 def to_item(doc: Doc, container_id: str) -> Item:
-    return Item(item_id(doc.source, doc.id), doc.source, container_id, ITEM_KINDS.get(doc.source, "document"),
-                doc.title, doc.body, doc.created, doc.created)
+    kind = ITEM_KINDS.get(doc.source, "document")
+    return Item(
+        item_id(doc.source, doc.id),
+        doc.source,
+        container_id,
+        kind,
+        doc.title,
+        doc.body,
+        doc.created,
+        doc.created,
+    )
 
 
-def split_ids(questions: Iterable[Question], dev: int,
-              seed: int = 2026) -> tuple[frozenset[str], frozenset[str]]:
+def split_ids(
+    questions: Iterable[Question], dev: int, seed: int = 2026
+) -> tuple[frozenset[str], frozenset[str]]:
     """Development and sealed ids, with each question type in proportion."""
     by_type: dict[str, list[str]] = defaultdict(list)
     for q in questions:
@@ -104,11 +115,18 @@ def fingerprint(ids: Iterable[str]) -> str:
 def check_split(name: str, dev: Iterable[str], expected: str) -> None:
     if fingerprint(dev) != expected:
         raise DatasetError(
-            f"The {name} development questions differ from the split fixed before the first run")
+            f"The {name} development questions differ from the split fixed before the first run"
+        )
 
 
-def pick_documents(every: Iterable[str], questions: Sequence[Question], ranked: Mapping[str, Sequence[str]],
-                   hard: int, background: int | None, seed: int) -> set[str]:
+def pick_documents(
+    every: Iterable[str],
+    questions: Sequence[Question],
+    ranked: Mapping[str, Sequence[str]],
+    hard: int,
+    background: int | None,
+    seed: int,
+) -> set[str]:
     """Gold, the documents BM25 confuses with it, and random others. background=None keeps everything.
 
     Without the hard ones a subset is far too easy: BM25 recall@10 went from 33 to 69 (docs/research/06).
@@ -133,7 +151,7 @@ def question_from_json(data: dict[str, Any]) -> Question:
 # --- EnterpriseRAG-Bench --------------------------------------------------------------------------
 
 ERB_DEV = 200
-ERB_SPLIT = ""
+ERB_SPLIT = "a5c55b506f5c77390ff0439a9cbad7dfdd1f5bc86a87ed09a38e1d3aadea4d15"
 
 
 def clean_gmail(text: str) -> str:
@@ -168,35 +186,59 @@ def erb_doc(id: str, source: str, title: str, content: str) -> Doc:
 
 def load_erb(root: Path, hard: int = 20, background: int | None = 4000, seed: int = 7) -> Dataset:
     from .prompts import ERB_CORRECTNESS, ERB_FACT
+
     db = _duckdb()
     disputed = json.loads((root / "erb-leaderboard/label_disputes.json").read_text("utf-8"))
     rows = db.execute(
         "select question_id, question_type, question, gold_answer, answer_facts, expected_doc_ids "
-        "from read_parquet(?) order by 1", [str(root / "erb/questions/test.parquet")]).fetchall()
-    questions = [Question(id, kind, text, answer, tuple(facts), (frozenset(gold),) if gold else (),
-                          kind != "info_not_found", id in disputed)
-                 for id, kind, text, answer, facts, gold in rows]
+        "from read_parquet(?) order by 1",
+        [str(root / "erb/questions/test.parquet")],
+    ).fetchall()
+    questions = [
+        Question(
+            id,
+            kind,
+            text,
+            answer,
+            tuple(facts),
+            (frozenset(gold),) if gold else (),
+            kind != "info_not_found",
+            id in disputed,
+        )
+        for id, kind, text, answer, facts, gold in rows
+    ]
     documents = str(root / "erb/documents/test.parquet")
     ranked = json.loads((root / "erb/bm25_top100.json").read_text("utf-8"))
-    every = [id for (id,) in
-             db.execute("select distinct doc_id from read_parquet(?)", [documents]).fetchall()]
+    every = [
+        id for (id,) in db.execute("select distinct doc_id from read_parquet(?)", [documents]).fetchall()
+    ]
     keep = pick_documents(every, questions, ranked, hard, background, seed)
     # Four ids appear twice; the shorter text is dropped so that every build agrees.
     found = db.execute(
         "select doc_id, any_value(source_type), max_by(title, length(content)), "
-        "max_by(content, length(content)) from read_parquet(?) where doc_id in (select unnest(?)) group by 1 order by 1",
-        [documents, sorted(keep)]).fetchall()
+        "max_by(content, length(content)) from read_parquet(?) "
+        "where doc_id in (select unnest(?)) group by 1 order by 1",
+        [documents, sorted(keep)],
+    ).fetchall()
     dev, sealed = split_ids(questions, ERB_DEV)
     check_split("EnterpriseRAG-Bench", dev, ERB_SPLIT)
-    return Dataset("enterpriserag-bench", questions, [erb_doc(*row) for row in found], dev, sealed,
-                   {"correctness": ERB_CORRECTNESS, "fact": ERB_FACT},
-                   ("Every document except email carries the same date, because the dataset has none.",
-                    "Only Slack channels come from the dataset. Other containers are topics from titles."))
+    return Dataset(
+        "enterpriserag-bench",
+        questions,
+        [erb_doc(*row) for row in found],
+        dev,
+        sealed,
+        {"correctness": ERB_CORRECTNESS, "fact": ERB_FACT},
+        (
+            "Every document except email carries the same date, because the dataset has none.",
+            "Only Slack channels come from the dataset. Other containers are topics from titles.",
+        ),
+    )
 
 
 # --- EnterpriseSaga -------------------------------------------------------------------------------
 
-SAGA_SPLIT = ""
+SAGA_SPLIT = "cb57ad7326283eae3515c95ecc448f499b84242bbfa2992f28ec7f398df4ccaa"
 _FIELD = r"^{}: *(.+?)\s*$"
 
 
@@ -221,20 +263,37 @@ def saga_doc(path: str, source: str, text: str) -> Doc:
     if source == "slack":
         return Doc(path, source, parts[2], f"#{parts[2]} {name}", text, _iso(name) or NO_DATE)
     if source == "email":
-        return Doc(path, source, None, _field(text, "Subject") or "(no subject)", text,
-                   _mail_date(text) or NO_DATE)
+        return Doc(
+            path, source, None, _field(text, "Subject") or "(no subject)", text, _mail_date(text) or NO_DATE
+        )
     space = _field(text, "spaceId")
     title = _field(text, "title", "name", "Name", "summary", "Subject") or f"{parts[2]} {name}"
-    at = _iso(_field(text, "updated_at", "updatedAt", "updated", "LastModifiedDate",
-                     "created_at", "createdAt", "created", "CreatedDate"))
+    at = _iso(
+        _field(
+            text,
+            "updated_at",
+            "updatedAt",
+            "updated",
+            "LastModifiedDate",
+            "created_at",
+            "createdAt",
+            "created",
+            "CreatedDate",
+        )
+    )
     return Doc(path, source, f"space {space}" if space else None, title[:200], text, at or NO_DATE)
 
 
 def saga_question(question: dict[str, Any], answer: dict[str, Any]) -> Question:
     id = question["question_id"]
-    return Question(id, id.split("/")[0], question["question"], answer["answer"],
-                    tuple(f["text"] for f in answer["answer_subfacts"]),
-                    tuple(map(frozenset, answer["known_sufficient_file_sets"])))
+    return Question(
+        id,
+        id.split("/")[0],
+        question["question"],
+        answer["answer"],
+        tuple(f["text"] for f in answer["answer_subfacts"]),
+        tuple(map(frozenset, answer["known_sufficient_file_sets"])),
+    )
 
 
 def load_saga(root: Path, subset: str = "S") -> Dataset:
@@ -245,19 +304,34 @@ def load_saga(root: Path, subset: str = "S") -> Dataset:
 
     def lines(name: str) -> list[dict[str, Any]]:
         return [json.loads(line) for line in (folder / "open" / name).read_text("utf-8").splitlines()]
+
     answers = {a["question_id"]: a for a in lines("open-reference-answers.jsonl")}
     dev = frozenset(json.loads((folder / "subset_S_questions.json").read_text("utf-8")))
     check_split("EnterpriseSaga", dev, SAGA_SPLIT)
     inside = set(json.loads((folder / f"subset_{subset}_questions.json").read_text("utf-8")))
-    questions = [saga_question(q, answers[q["question_id"]]) for q in lines("open-questions.jsonl")
-                 if q["question_id"] in inside]
-    rows = _duckdb().execute("select path, source, text from read_parquet(?) order by 1",
-                             [str(folder / f"subset_{subset}.parquet")]).fetchall()
+    questions = [
+        saga_question(q, answers[q["question_id"]])
+        for q in lines("open-questions.jsonl")
+        if q["question_id"] in inside
+    ]
+    rows = (
+        _duckdb()
+        .execute(
+            "select path, source, text from read_parquet(?) order by 1",
+            [str(folder / f"subset_{subset}.parquet")],
+        )
+        .fetchall()
+    )
     published = json.loads((folder / "open/open-evaluation-protocol.json").read_text("utf-8"))["prompts"]
-    return Dataset(f"enterprisesaga-{subset}", questions, [saga_doc(*row) for row in rows], dev,
-                   frozenset(q.id for q in questions) - dev,
-                   {"correctness": published["correctness"], "fact": published["answer_subfact_coverage"]},
-                   ("EnterpriseSaga states no licence. This file holds measurements only, not its text.",))
+    return Dataset(
+        f"enterprisesaga-{subset}",
+        questions,
+        [saga_doc(*row) for row in rows],
+        dev,
+        frozenset(q.id for q in questions) - dev,
+        {"correctness": published["correctness"], "fact": published["answer_subfact_coverage"]},
+        ("EnterpriseSaga states no licence. This file holds measurements only, not its text.",),
+    )
 
 
 def load(name: str, root: Path, options: Mapping[str, Any]) -> Dataset:

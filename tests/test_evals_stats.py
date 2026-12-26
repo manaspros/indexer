@@ -11,7 +11,7 @@ GOLD = (frozenset({"a", "b"}), frozenset({"c", "d", "e"}))
 def test_recall_takes_the_best_sufficient_set_not_the_union():
     assert recall(["a", "x", "b"], GOLD, 10) == 1
     assert recall(["a", "x", "b"], GOLD, 2) == 0.5
-    assert recall(["a", "a", "a", "b"], GOLD, 2) == 1       # repeats count once
+    assert recall(["a", "a", "a", "b"], GOLD, 2) == 1  # repeats count once
     assert recall([], GOLD, 10) == 0
     assert recall(["a"], (), 10) is None
 
@@ -25,7 +25,7 @@ def test_ndcg_rewards_early_hits():
     one = (frozenset({"a"}),)
     assert ndcg(["a", "x"], one, 10) == 1
     assert ndcg(["x", "a"], one, 10) == pytest.approx(1 / math.log2(3))
-    assert ndcg(["a", "b", "c", "d", "e"], GOLD, 10) == 1   # capped
+    assert ndcg(["a", "b", "c", "d", "e"], GOLD, 10) == 1  # capped
     assert ndcg(["x"], (), 10) is None
 
 

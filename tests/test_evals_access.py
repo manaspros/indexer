@@ -85,8 +85,12 @@ def test_content_starts_readable_by_nobody_and_readers_come_separately():
 
     case = Case("q0", 0.1, True)
     readers = list(reader_batches(o, [case, Case("q1", 1.0)]))
-    allowed = {c.id for b in readers for c in b.containers
-               if any(p.split(":")[-1] == case.person for p in c.acl.principals)}
+    allowed = {
+        c.id
+        for b in readers
+        for c in b.containers
+        if any(p.split(":")[-1] == case.person for p in c.acl.principals)
+    }
     assert allowed == o.readable(case)
     assert {c.id for b in readers for c in b.containers} == set(o.containers)
     assert all(p.email_verified for b in readers for p in b.principals)
