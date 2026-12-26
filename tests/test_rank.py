@@ -182,7 +182,9 @@ def test_every_query_adds_candidates():
     assert dense.embedder.seen == ["one\non call", "two\non call"]     # the reason is for dense search only
 
 
-@pytest.mark.parametrize("request_", [ask("a", "b", "c", "d"), ask(" "), SearchRequest(())])
+@pytest.mark.parametrize("request_", [
+    ask("a", "b", "c", "d"), ask(" "), SearchRequest(()), ask(exact=('"',)),
+])
 def test_bad_requests_are_rejected(request_):
     store = make_store()
     with pytest.raises(ValueError):

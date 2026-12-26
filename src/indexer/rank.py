@@ -66,7 +66,10 @@ class SearchPipeline:
 
     def search(self, scope: Scope, request: SearchRequest) -> SearchPage:
         queries = [query for query in request.queries if query.strip()]
-        exact = [term for term in request.exact if term.strip()]
+        # Quotes mark phrases in a keyword query, so a term cannot contain them.
+        exact = [term.replace('"', " ").strip() for term in request.exact]
+        if not all(exact):
+            raise ValueError("an exact term is empty")
         if not queries and not exact:
             raise ValueError("a search needs a query or an exact term")
         if len(queries) > _MAX_QUERIES:
@@ -103,7 +106,7 @@ class SearchPipeline:
         only: Collection[int] | None = None
         with closing(self.store.read()) as db:
             if exact:
-                quoted = " ".join('"' + term.replace('"', " ") + '"' for term in exact)
+                quoted = " ".join(f'"{term}"' for term in exact)
                 matches = self.lexical.search(db, scope, quoted, _ALL, filters)
                 if request.within is not None:
                     matches = [hit for hit in matches if hit.item_id in request.within]
