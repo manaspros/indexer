@@ -142,10 +142,10 @@ def test_result_does_not_depend_on_arrival_order(db):
     assert not together(db, "slack:new", "github:1")
 
 
-def test_find_person_by_email_only_when_certain(db):
+def test_find_person_for_email_only_when_certain(db):
     put(db, "slack:1", "asha@co.com")
     put(db, "github:1", "asha@co.com")
-    assert identity.person_by_email(db, "ASHA@co.com") == identity.person_of(db, "slack:1")
-    assert identity.person_by_email(db, "ben@co.com") is None
+    assert identity.person_for_email(db, "ASHA@co.com") == identity.person_of(db, "slack:1")
+    assert identity.person_for_email(db, "ben@co.com") is None
     put(db, "slack:2", "asha@co.com")
-    assert identity.person_by_email(db, "asha@co.com") is None
+    assert identity.person_for_email(db, "asha@co.com") is None

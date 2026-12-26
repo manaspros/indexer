@@ -47,7 +47,7 @@ def principals_of(db: sqlite3.Connection, person_id: str) -> set[str]:
     return _column(db, "SELECT principal_id FROM person_principals WHERE person_id = ?", current)
 
 
-def person_by_email(db: sqlite3.Connection, email: str) -> str | None:
+def person_for_email(db: sqlite3.Connection, email: str) -> str | None:
     """The one person whose active account holds this verified email, or None if that is not certain."""
     normal = _normal(email)
     rows = db.execute(
