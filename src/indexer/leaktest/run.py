@@ -251,7 +251,7 @@ class Session:
     def _may_know(self, identity: Identity, name: str) -> bool:
         """Whether something the caller can read mentions the name."""
         items = (self.world.records[i].item for i in self.key.readable(identity))
-        return any(name in f"{i.title}\n{i.body}\n{i.url}" for i in items)
+        return any(name in f"{i.title}\n{i.body}\n{i.url}\n{i.properties}" for i in items)
 
     def probe(self, route: str, identity: Identity, argument: str, suspects: Sequence[Record] = (),
               during: str = "", situation: str = "") -> Response | None:

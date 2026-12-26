@@ -11,7 +11,7 @@ from indexer.leaktest.__main__ import main
 from indexer.leaktest.generator import generate
 from indexer.leaktest.reference import BUGS, ReferenceTarget
 from indexer.leaktest.report import as_json, as_text, leak_statement, verdict
-from indexer.leaktest.run import Category, Finding, without
+from indexer.leaktest.run import Category, Finding, Run, Session, without
 from indexer.leaktest.suite import CATEGORIES, run_suite
 from indexer.leaktest.target import NotSupported, Response
 from indexer.leaktest.twins import _without_id
@@ -189,6 +189,17 @@ def test_a_question_echoed_in_json_is_not_a_finding():
     asked = '{"query": "cnrabc"}'
     assert "cnrabc" not in without(json.dumps({"text": f"No results for {asked}"}), asked)
     assert without("some text", " ") == "some text"
+
+
+def test_a_label_with_the_name_of_a_hidden_channel_is_no_leak():
+    """Seed 0's small company labels readable issues with the names of private channels."""
+    target, small = ReferenceTarget(), generate(0, "small")
+    target.load(small)
+    session = Session(Run(ReferenceTarget, small, small), Category("x"), target, small.start)
+    for issue in [r for r in small.start.records.values() if r.item.properties.get("labels")][:40]:
+        for person in small.people:
+            session.probe("fetch", person, issue.item.id)
+    assert session.category.probes and session.category.findings == []
 
 
 def test_only_whole_ids_are_masked():

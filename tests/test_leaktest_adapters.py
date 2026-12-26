@@ -70,19 +70,7 @@ def problems(categories):
     return {name: c.findings[:3] for name, c in categories.items() if c.findings}
 
 
-# Found by the access review. Remove each mark when its fix is merged, so that the test blocks again.
-OPEN_LEAKS = {
-    "identity confusion": "an account taken away joins again after its source is reconnected",
-    "agent grants": "an exclusion misses shared issues of an excluded team and channels that got a new id",
-}
-
-
-@pytest.mark.parametrize("category", [
-    pytest.param(name, marks=pytest.mark.xfail(reason=why)) for name, why in OPEN_LEAKS.items()])
-def test_the_product_has_no_open_leak(category):
-    assert problems(run(direct, [category])) == {}
-
-
+# Found by the access review. Remove the mark when the fix is merged, so that the test blocks again.
 @pytest.mark.xfail(reason="get_history shows raw channel ids in text from another source")
 def test_no_reply_of_the_mcp_server_shows_the_id_of_a_hidden_channel():
     checks = Run(over_mcp, org(), org(), effort=0.1)
@@ -92,11 +80,11 @@ def test_no_reply_of_the_mcp_server_shows_the_id_of_a_hidden_channel():
     assert category.probes and category.findings == []
 
 
-def test_the_product_passes_the_other_categories():
-    categories = run(direct, [c for c in CATEGORIES if c not in OPEN_LEAKS])
+def test_the_product_passes_every_category():
+    categories = run(direct, CATEGORIES)
     assert problems(categories) == {}
     # Paging is the caller's business at this level, so there are no cursors to borrow.
-    assert {n: c.not_tested for n, c in categories.items() if c.status != "passed" and c.probes} == {
+    assert {n: c.not_tested for n, c in categories.items() if c.status != "passed"} == {
         "shared state": {"borrowed cursors": "the target does not offer next_page"}}
 
 
