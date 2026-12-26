@@ -13,7 +13,19 @@ import pytest
 
 from indexer import lexical
 from indexer.lexical import ScopedBM25, stem, tokenize
-from indexer.models import Caller, Chunk, Filters, Scope
+from indexer.models import (
+    Acl,
+    Caller,
+    Chunk,
+    Container,
+    Filters,
+    Grant,
+    Item,
+    Principal,
+    Scope,
+    SyncBatch,
+)
+from indexer.store import SqliteStore
 
 # --- tokenising ---------------------------------------------------------------------------------
 
@@ -478,3 +490,32 @@ def test_very_long_queries_are_cut_to_a_fixed_number_of_terms() -> None:
     c = Corpus()
     c.add(c.chunk(1, "s:a", "zebra"), c.chunk(2, "s:a", "apple"))
     assert c.ids("apple " + " ".join(f"n{i}" for i in range(500)) + " zebra") == [2]
+
+
+def test_works_inside_the_real_store(tmp_path) -> None:
+    acl = Acl("members", frozenset(), T0)
+    private = Acl("restricted", frozenset({"s:u2"}), T0)
+    store = SqliteStore(tmp_path / "s.db", [ScopedBM25()], clock=lambda: T0)
+
+    def item(id: str, container: str, body: str) -> Item:
+        return Item(id, "slack", container, "message", "", body, T0, T0)
+
+    store.apply(SyncBatch(
+        "slack", T0,
+        containers=[Container("s:open", "slack", "channel", "open", acl),
+                    Container("s:closed", "slack", "channel", "closed", private)],
+        principals=[Principal("s:u1", "slack", "user", "One", "one@example.com", True),
+                    Principal("s:u2", "slack", "user", "Two", "two@example.com", True)],
+        items=[item("m1", "s:open", "deploy the billing service"), item("m2", "s:closed", "deploy secretly")]))
+
+    def found(email: str) -> set[str]:
+        caller = Caller(store.person_for_email(email), Grant(private=True))
+        with store.read() as db:
+            hits = ScopedBM25().search(db, store.resolve_scope(caller), "deploying", 10)
+        return {hit.item_id for hit in hits}
+
+    assert found("one@example.com") == {"m1"}
+    assert found("two@example.com") == {"m1", "m2"}
+    store.apply(SyncBatch("slack", T0, items=[item("m1", "s:open", "rewritten")],
+                          deleted_items=["m2"]))
+    assert found("two@example.com") == set()

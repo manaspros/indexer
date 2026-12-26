@@ -478,7 +478,7 @@ class ScopedBM25:
     def _verified(db: sqlite3.Connection, scope: Scope, ranked: list[tuple[int, float]],
                   phrases: list[_Phrase], limit: int) -> list[Hit]:
         hits: list[Hit] = []
-        start, size = 0, max(64, 2 * limit)
+        start, size = 0, min(max(64, 2 * limit), 4096)
         while start < len(ranked) and len(hits) < limit:
             hits += _hits(db, scope, ranked[start:start + size], phrases)
             start, size = start + size, min(2 * size, 4096)
