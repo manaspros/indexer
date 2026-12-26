@@ -111,6 +111,7 @@ class Workspace:
         self.queries: dict[str, str] = {}
         self.hidden: set[str] = set()       # teams the key cannot see
         self.page_limit = 250
+        self.latency = 0.05     # seconds, so that no two answers carry the same time
         self.headers: dict[str, str] = {}   # sent with every good answer
 
     # Building the workspace. Every change moves updatedAt, as Linear does for meaningful changes.
@@ -160,6 +161,7 @@ class Workspace:
         name, fields = Parser(body["query"], body["variables"]).operation()
         self.calls.append((name, body["variables"]))
         self.queries[name] = body["query"]
+        self.clock.now += self.latency
         if self.replies:
             reply = self.replies.pop(0)
             if isinstance(reply, Exception):
@@ -210,10 +212,10 @@ class Workspace:
                 raise Refused("Entity not found")
             return found
         if name == "comments":
-            target = {"Issue": "issue", "Project": "project", "ProjectUpdate": "projectUpdate"}.get(type_)
-            place = (lambda c: c.get(target)) if target else (
-                lambda c: (c.get("documentContent") or {}).get("document"))
-            return [c for c in self.comments.values() if place(c) == row["id"]]
+            # Issue.comments includes inline comments on the description, whose own `issue` is null.
+            target = type_[0].lower() + type_[1:]
+            return [c for c in self.comments.values()
+                    if row["id"] in (c.get(target), (c.get("documentContent") or {}).get(target))]
         if name == "sharedAccess":
             return row.get(name) or {"isShared": False, "sharedWithUsers": [], "sharedWithCount": 0}
         if name == "parentId":

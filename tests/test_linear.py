@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -11,12 +13,14 @@ from connector_store import MiniStore
 
 from indexer.connectors.http import HttpError
 from indexer.connectors.linear import LinearConnector
-from indexer.models import Item
+from indexer.models import Caller, Grant, Item
+from indexer.store import SqliteStore
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures" / "linear"))
 from fake_linear import Workspace  # noqa: E402
 
 TEAM, PROJECT, OWN = "linear:team:{}", "linear:project:{}", "linear:shared_issue:{}"
+DOC = "linear:document:d1"
 
 
 class Clock:
@@ -157,7 +161,9 @@ def test_a_member_list_that_fails_on_its_second_page_closes_the_team(ws, clock):
         return real(kind, values, args, inner)
 
     ws._page = fail_late
-    s = MiniStore().run(linear.access(sweep=False))
+    s = MiniStore()
+    with pytest.raises(HttpError, match="members of team sec"):
+        s.run(linear.access(sweep=False))
     assert s.members["linear:team:sec:members"] is None
     assert not s.containers[TEAM.format("sec")].acl.complete
 
@@ -182,11 +188,14 @@ def test_a_public_team_going_private_closes_before_any_new_content(ws, linear, c
 def test_access_alone_removes_a_person_who_left_a_team(ws, linear, clock):
     s = full(linear)
     ws.team("sec", "private", [])
+    before = clock.now
     clock.later(5)
     batches = list(linear.access(sweep=False))
     assert all(not b.items and b.cursor is None and not b.scans for b in batches)
     assert s.run(batches).visible(user("bob")) & {iid("i2"), cid("c2")} == set()
-    assert all(c.acl.observed_at.timestamp() == clock.now for c in s.containers.values())
+    # Every reader list carries the time the team list was asked for, never a later one.
+    assert len({c.acl.observed_at for c in s.containers.values()}) == 1
+    assert before < s.containers[TEAM.format("sec")].acl.observed_at.timestamp() < clock.now
 
 
 def test_a_team_the_key_can_no_longer_see_is_deleted_and_returns_in_full(ws, linear, clock):
@@ -246,7 +255,7 @@ def test_access_finishes_while_a_sync_waits_for_its_budget(ws, clock):
         assert waiting.wait(20)
         ws.team("sec", "private", [])
         s.run(linear.access())
-        assert iid("i2") not in s.visible(user("bob")) and not done
+        assert iid("i2") not in s.visible(user("bob")) and thread.is_alive()
     finally:
         go_on.set()
         thread.join(20)
@@ -298,18 +307,159 @@ def test_a_share_list_shorter_than_its_count_is_incomplete(ws, linear):
     assert iid("i2") not in s.visible(user("cat")) | s.visible(user("bob"))
 
 
-def test_losing_the_list_of_shared_issues_closes_the_known_ones(ws, linear, clock):
+def test_losing_the_list_of_shared_issues_ends_every_share_but_not_the_teams_own_access(ws, linear, clock):
     ws.share("i2", "cat")
     s = full(linear)
     ws.broken.add("SharedIssues")
-    clock.later(30)
-    batches = applied(linear, s)
-    assert all(b.all_containers is None for b in batches)
-    assert not s.containers[OWN.format("i2")].acl.complete
-    assert iid("i2") not in s.visible(user("cat")) and iid("i1") in s.visible(user("ann"))
+    resync(linear, s, clock)
+    assert OWN.format("i2") not in s.containers and iid("i2") not in s.visible(user("cat"))
+    assert {iid("i2"), cid("c2")} <= s.visible(user("bob"))
     ws.broken.clear()
     resync(linear, s, clock)
-    assert iid("i2") in s.visible(user("cat"))
+    assert {iid("i2"), cid("c2")} <= s.visible(user("cat"))
+
+
+def test_access_closes_what_it_can_and_then_reports_the_failure(ws, linear, clock):
+    ws.team("ops", "private", ["cat"])
+    ws.issue("i3", "ops")
+    ws.project("p1", ["eng"])
+    ws.share("i2", "cat")
+    s = full(linear)
+    ws.broken |= {"SharedIssues", "TeamMembers:eng"}
+    ws.hidden.add("ops")
+    ws.projects["p1"]["trashed"] = True
+    clock.later(5)
+    with pytest.raises(HttpError, match="shared issues.*") as e:
+        s.run(linear.access(sweep=False))
+    assert "members of team eng" in str(e.value)
+    assert s.visible(user("cat")) == set() and "linear:project_item:p1" not in s.items
+    assert TEAM.format("ops") not in s.containers and not s.containers[TEAM.format("eng")].acl.complete
+    ws.broken.clear()
+    ws.hidden.clear()
+    resync(linear, s, clock)
+    assert {iid("i1"), iid("i2"), iid("i3")} <= s.visible(user("cat"))
+
+
+def test_a_failed_project_list_still_sends_the_teams_and_deletes_nothing(ws, linear, clock):
+    ws.project("p1", ["eng"])
+    s = full(linear)
+    ws.broken.add("ProjectTeams")
+    for bob_is_member, run in ((["bob"], lambda: linear.access()),
+                               ([], lambda: linear.sync(s.cursor, s.incarnation))):
+        ws.team("sec", "private", bob_is_member)
+        clock.later(5)
+        before = set(s.items)
+        with pytest.raises(HttpError):
+            s.run(run())
+        assert set(s.items) == before
+        assert (iid("i2") in s.visible(user("bob"))) == bool(bob_is_member)
+
+
+def test_a_failed_project_list_does_not_stop_the_check_of_shared_issues(ws, linear, clock):
+    ws.share("i2", "cat", "gus")
+    s = full(linear)
+    ws.share("i2", "gus")
+    ws.broken.add("ProjectTeams")
+    clock.later(5)
+    with pytest.raises(HttpError):
+        s.run(linear.access())
+    assert iid("i2") not in s.visible(user("cat")) and iid("i2") in s.visible(user("gus"))
+
+
+def test_a_team_list_that_fails_halfway_still_closes_the_teams_it_read(ws, linear, clock):
+    s = full(linear)
+    ws.page_limit = 1
+    ws.team("eng", "private", [])
+    ws.team("sec", "private", [])
+
+    def halfway(request: httpx.Request) -> httpx.Response:
+        answer = ws(request)
+        name, variables = ws.calls[-1]
+        return httpx.Response(400) if name == "Teams" and variables.get("after") else answer
+
+    clock.later(5)
+    with pytest.raises(HttpError):
+        s.run(connect(halfway, clock).access())
+    closed = [iid("i1") not in s.visible(user("ann")), iid("i2") not in s.visible(user("bob"))]
+    assert sorted(closed) == [False, True] and {iid("i1"), iid("i2")} <= set(s.items)
+
+
+@pytest.mark.parametrize("deactivated", [True, False])
+def test_people_who_leave_the_workspace_lose_everything(ws, linear, clock, tmp_path, deactivated):
+    """Linear lists deactivated people. Someone it no longer lists keeps member access for a day at most."""
+    ws.share("i2", "ann")
+    ws.team("ops", "private", ["ann"])
+    clock.later(5)
+    store = SqliteStore(tmp_path / "s.db", clock=lambda: datetime.fromtimestamp(clock.now, UTC))
+    with closing(store) as real:
+        def check() -> set[str]:
+            for batch in connect(ws, clock).access(sweep=False):
+                real.apply(batch)
+            person = real.person_of(user("ann")) or real.add_person("ann", "ann@people.test")
+            real.link_person(person, user("ann"))
+            return set(real.resolve_scope(Caller(person, Grant(private=True))).containers)
+
+        assert {TEAM.format("eng"), TEAM.format("ops"), OWN.format("i2")} <= check()
+        ws.team("eng", "public", [])
+        ws.team("ops", "private", [])
+        ws.share("i2", "gus")
+        if deactivated:
+            ws.users["ann"]["active"] = False
+        else:
+            del ws.users["ann"]
+        clock.later(5)
+        assert check() == (set() if deactivated else {TEAM.format("eng"), "linear:workspace"})
+        clock.later(24 * 60)
+        assert check() == set()
+
+
+def test_a_sweep_keeps_a_shared_issue_where_the_sync_put_it(ws, linear, clock):
+    ws.share("i2", "cat")
+    batches = list(linear.sync(None, lambda _: None))
+    listed = {x.thread_id: x.ids for b in batches for x in b.scans}
+    assert listed[iid("i2")] == {iid("i2"), cid("c2")}      # the issue's own list names the issue too
+    s = MiniStore().run(batches)
+    clock.later(5)
+    s.run(linear.access())
+    assert {iid("i2"), cid("c2")} <= s.visible(user("cat"))
+
+
+def test_a_share_that_ends_between_a_sweep_and_the_next_sync_loses_nothing(ws, linear, clock):
+    s = full(linear)
+    clock.later(600)
+    ws.share("i2", "cat")
+    s.run(linear.access())
+    assert {iid("i2"), cid("c2")} <= s.visible(user("bob"))
+    assert iid("i2") not in s.visible(user("cat"))      # the next sync moves it
+    ws.share("i2")
+    resync(linear, s, clock)
+    assert {iid("i2"), cid("c2")} <= s.visible(user("bob"))
+
+
+def test_a_slow_older_run_never_reopens_what_a_newer_one_closed(ws, linear, clock):
+    ws.project("p1", ["eng", "sec"])
+    ws.share("i1", "gus")
+    s = full(linear)
+    clock.later(5)
+    newer: list = []
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        answer = ws(request)
+        if ws.calls[-1][0] == "TeamMembers" and not newer:
+            ws.team("eng", "private", ["ann"])
+            ws.team("ops", "public", [])
+            clock.later(1)
+            newer.extend(connect(ws, clock).access(sweep=False))
+            clock.later(1)
+        return answer
+
+    older = list(connect(slow, clock).access(sweep=False))
+    s.run(newer)
+    for batch in older:         # only the real store compares times
+        s.real.apply(batch)
+    open_to_cat = s.scope(user("cat")).containers
+    assert not {TEAM.format("eng"), PROJECT.format("p1"), OWN.format("i1")} & open_to_cat
+    assert TEAM.format("ops") in open_to_cat        # nor does it delete what it was too early to see
 
 
 # Projects and documents
@@ -387,11 +537,127 @@ def test_a_document_made_personal_is_removed_with_its_comments(ws, linear, clock
     ws.document("d1", team="eng")
     ws.comment("c5", "note", documentContent={"document": "d1"})
     s = full(linear)
-    assert "linear:document:d1" in s.items and cid("c5") in s.items
-    clock.later(5)
-    ws.document("d1", team=None, personalUser="ann")
+    assert DOC in s.items and cid("c5") in s.items
+    clock.later(600)
+    ws.documents["d1"].update(team=None, personalUser="ann")        # updatedAt does not move
     resync(linear, s, clock)
-    assert "linear:document:d1" not in s.items and cid("c5") not in s.items
+    assert DOC not in s.items and cid("c5") not in s.items
+
+
+def test_a_document_the_key_can_no_longer_see_goes_at_the_next_sync(ws, linear, clock):
+    ws.document("d1", team="eng")
+    ws.comment("c5", "note", documentContent={"document": "d1"})
+    s = full(linear)
+    ws.documents.clear()
+    del ws.comments["c5"]
+    resync(linear, s, clock, 600)
+    assert DOC not in s.items and cid("c5") not in s.items
+
+
+@pytest.fixture
+def attached(ws, clock) -> Workspace:
+    """A document on an issue and a page inside it, each with a comment. All old."""
+    ws.document("d1", issue="i1")
+    ws.document("d2", issue="i1", parentDocument="d1")
+    ws.comment("c5", "note", documentContent={"document": "d1"})
+    ws.comment("c6", "note", documentContent={"document": "d2"})
+    clock.later(600)
+    return ws
+
+
+ATTACHED = {"linear:document:d1", "linear:document:d2", "linear:comment:c5", "linear:comment:c6"}
+
+
+@pytest.mark.parametrize("sweep_first", [False, True])
+def test_documents_and_their_comments_follow_an_issue_to_another_team(attached, linear, clock, sweep_first):
+    s = full(linear)
+    assert ATTACHED <= s.visible(user("cat"))
+    clock.later(600)
+    attached.issue("i1", "sec", identifier="SEC-1")
+    if sweep_first:
+        s.run(linear.access())
+        assert not ATTACHED & set(s.items)
+    resync(linear, s, clock)
+    assert not ATTACHED & s.visible(user("cat")) and ATTACHED <= s.visible(user("bob"))
+    clock.later(5)
+    s.run(linear.access())
+    assert ATTACHED <= s.visible(user("bob"))
+
+
+def test_losing_the_list_of_people_still_closes_teams_and_is_reported(ws, linear, clock):
+    s = full(linear)
+    ws.broken.add("Users")
+    ws.team("sec", "private", [])
+    clock.later(5)
+    with pytest.raises(HttpError, match="people"):
+        s.run(linear.access(sweep=False))
+    assert iid("i2") not in s.visible(user("bob"))
+
+
+def test_leaving_a_container_removes_the_thread_there_and_nothing_where_it_went(attached, linear, clock):
+    s = full(linear)
+    clock.later(600)
+    attached.issue("i1", "sec")
+    moved = list(linear.sync(s.cursor, s.incarnation))
+    emptied = [x for b in moved for x in b.scans if not x.ids]
+    assert {(x.container_id, x.thread_id) for x in emptied} == {
+        (TEAM.format("eng"), "linear:document:d1"), (TEAM.format("eng"), "linear:document:d2")}
+    s.run(moved)
+    s.run(moved)        # the scans, applied again after the move, leave the new place alone
+    assert ATTACHED <= s.visible(user("bob"))
+
+
+def test_documents_return_when_their_issue_was_away_only_during_a_sweep(attached, linear, clock):
+    s = full(linear)
+    clock.later(600)
+    attached.issue("i1", "sec")
+    s.run(linear.access())
+    clock.later(5)
+    attached.issue("i1", "eng")
+    resync(linear, s, clock)
+    assert ATTACHED | {iid("i1"), cid("c1")} <= s.visible(user("cat"))
+
+
+def test_a_page_returns_when_its_parent_was_away_only_during_a_sweep(ws, linear, clock):
+    ws.document("d1", team="eng")
+    ws.document("d2", team="eng", parentDocument="d1")
+    clock.later(600)
+    s = full(linear)
+    clock.later(600)
+    ws.document("d1", team="sec")
+    ws.documents["d2"]["team"] = "sec"      # the page itself was not edited
+    s.run(linear.access())
+    ws.document("d1", team="eng")
+    ws.documents["d2"]["team"] = "eng"
+    resync(linear, s, clock)
+    assert {"linear:document:d1", "linear:document:d2"} <= s.visible(user("cat"))
+
+
+def test_documents_on_a_trashed_issue_go_and_come_back_with_it(attached, linear, clock):
+    s = full(linear)
+    clock.later(600)
+    attached.issue("i1", "eng", trashed=True, archivedAt="2026-01-01T00:00:00.000Z")
+    resync(linear, s, clock)
+    assert not (ATTACHED | {iid("i1"), cid("c1")}) & set(s.items)
+    s.run(linear.access())
+    clock.later(600)
+    attached.issue("i1", "eng", trashed=None, archivedAt=None)
+    resync(linear, s, clock)
+    assert ATTACHED | {iid("i1"), cid("c1")} <= s.visible(user("cat"))
+
+
+def test_an_archived_update_goes_with_its_comments_and_comes_back(mixed, linear, clock):
+    s = full(linear)
+    gone = {"linear:project_update:u1", cid("c3")}
+    clock.later(600)
+    mixed.updates["u1"]["archivedAt"] = "2026-01-01T00:00:00.000Z"
+    s.run(linear.access())
+    assert not gone & set(s.items) and cid("c4") in s.items
+    resync(linear, s, clock)
+    assert not gone & set(s.items)
+    mixed.updates["u1"]["archivedAt"] = None
+    resync(linear, s, clock, 600)
+    assert gone <= s.visible(user("cat"))
 
 
 # Changes over time
@@ -485,6 +751,27 @@ def test_an_expired_page_cursor_restarts_that_list(ws, clock):
     ws._page = expired
     s.run(connect(ws, clock).sync(s.cursor, s.incarnation))
     assert len([i for i in s.items.values() if i.kind == "issue"]) == 152
+
+
+def test_a_page_that_always_fails_is_reported_after_one_restart(ws, clock):
+    for n in range(10, 160):
+        ws.issue(f"i{n}", "eng")
+    real = ws._page
+
+    def broken(kind, values, args, inner):
+        if kind == "Issue" and args.get("after"):
+            from fake_linear import Refused
+            raise Refused("always")
+        return real(kind, values, args, inner)
+
+    ws._page = broken
+    s = MiniStore()
+    with pytest.raises(HttpError):
+        s.run(connect(ws, clock).sync(None, s.incarnation))
+    assert [v["after"] is None for name, v in ws.calls if name == "Issues"] == [True, False, True, False]
+    ws._page = real
+    s.run(connect(ws, clock).sync(s.cursor, s.incarnation))
+    assert iid("i10") in s.items and iid("i159") in s.items
 
 
 def test_rate_limits_are_waited_out(ws, linear, clock):
@@ -614,10 +901,24 @@ def test_long_nested_lists_are_read_to_the_end(ws, linear):
     assert len(item(s, iid("i1")).properties["labels"]) == 25 and len(s.changes) == 45
 
 
-def test_comments_on_an_issue_description_are_left_out(ws, linear):
-    # Their place in Issue.comments is undocumented, so a move of the issue could leave them behind.
+def test_inline_comments_on_a_description_or_overview_are_kept_edited_and_moved(ws, linear, clock):
+    ws.project("p1", ["eng"])
     ws.comment("c7", "inline", documentContent={"issue": "i1"})
-    assert cid("c7") not in full(linear).items
+    ws.comment("c8", "inline", documentContent={"project": "p1"})
+    s = full(linear)
+    assert item(s, cid("c7")).thread_id == iid("i1")
+    assert item(s, cid("c8")).thread_id == "linear:project_item:p1"
+    clock.later(600)
+    s.run(linear.access())
+    assert {cid("c7"), cid("c8")} <= s.visible(user("cat"))
+    ws.comment("c7", "edited", documentContent={"issue": "i1"})
+    ws.comment("c8", "edited", documentContent={"project": "p1"})
+    resync(linear, s, clock)
+    assert {item(s, cid("c7")).body, item(s, cid("c8")).body} == {"edited"}
+    clock.later(600)
+    ws.issue("i1", "sec")
+    resync(linear, s, clock)
+    assert cid("c7") not in s.visible(user("cat")) and cid("c7") in s.visible(user("bob"))
 
 
 def test_applying_everything_twice_changes_nothing(mixed, linear):
