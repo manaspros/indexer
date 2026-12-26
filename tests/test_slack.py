@@ -376,6 +376,19 @@ def test_rate_limits_are_respected(slack):
     assert slack.waited >= 60       # 50 a minute, plus Slack's own 30 seconds
 
 
+def test_waiting_for_our_own_pace_does_not_block_other_threads(slack):
+    held = []
+
+    def sleep(seconds):
+        held.append(connector.api._lock.locked())
+        slack.sleep(seconds)
+
+    connector = slack.connector(sleep=sleep)
+    for _ in range(51):
+        connector.api.call("conversations.info", channel="CPUB")
+    assert held == [False]
+
+
 # Events
 
 def test_message_events_add_edit_and_delete(slack):
