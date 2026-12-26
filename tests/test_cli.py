@@ -325,3 +325,30 @@ def test_doctor_reports_a_loose_app_token_file(ready, monkeypatch, capsys):
     capsys.readouterr()
     assert ready("doctor") == 1
     assert "other users" in capsys.readouterr().out
+
+
+def test_the_printed_client_setup_names_a_home_set_by_the_environment(ready, monkeypatch, capsys):
+    monkeypatch.setenv("INDEXER_HOME", str(ready.home))
+    capsys.readouterr()
+    ready("agent", "add", "x", "--person", "asha@example.com")
+    printed = capsys.readouterr().out
+    server = json.loads(printed[printed.index("{"):])["mcpServers"]["company-context"]
+    assert server["args"][2:4] == ["--home", ready.home.resolve().as_posix()]
+    assert "\\" not in printed          # Git Bash would drop them
+
+
+def test_a_revoked_agent_is_told_so(ready, capsys):
+    ready("agent", "add", "x", "--person", "asha@example.com")
+    agent_id = AgentTokens(ready.home / "index.db", Config.load(ready.home).server_id).list()[-1].id
+    ready("agent", "revoke", agent_id)
+    capsys.readouterr()
+    assert ready("serve", "--stdio", "--agent", agent_id) == 1
+    assert "is revoked" in capsys.readouterr().err
+
+
+def test_disconnecting_again_says_it_was_not_connected(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    ready("disconnect", "github", "--yes")
+    capsys.readouterr()
+    assert ready("disconnect", "github", "--yes") == 0
+    assert "was not connected" in capsys.readouterr().out

@@ -4,11 +4,17 @@ Run the server on one machine and give each person's agent its own token. The to
 
 ## On the server
 
+First follow steps 1 and 2 of the [quick start](../../README.md#quick-start) to connect and sync your sources. Then:
+
 ```sh
 uv run indexer people add "Asha Rao" asha@company.com
 uv run indexer agent add "Asha's Claude Code" --person asha@company.com --show
 uv run indexer serve
 ```
+
+By default the agent can't use private channels, repositories or teams. Add `--private` to `agent add` to allow the ones that person can open.
+
+To use another port, set `port` in `config.toml`, so that the address printed for clients is right too.
 
 `--show` prints the token once and doesn't keep it. Send it to that person privately. The server stores only a hash, so a lost token can't be recovered: revoke it and add a new agent.
 

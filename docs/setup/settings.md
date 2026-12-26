@@ -1,6 +1,6 @@
 # Settings
 
-Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME`). Restart the server after changing them.
+Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME`). `indexer init` writes every setting there, so edit the existing line instead of adding a second one. Restart the server after changing them.
 
 | Setting | Default | Meaning |
 |---|---|---|

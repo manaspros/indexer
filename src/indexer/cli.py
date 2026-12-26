@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .app import App, build
-from .auth import AgentTokens
+from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import Grant
 from .sync import Scheduler, describe_error, forget_jobs
@@ -131,6 +131,7 @@ def cmd_disconnect(args: argparse.Namespace) -> int:
         if not forget_jobs(config.db_path, source):
             raise ConfigError(f"{source} is being synced now. Stop `indexer serve` and try again. "
                               "If it crashed, this clears within 2 minutes.")
+        was_connected = config.sources.get(source, False)
         config.sources[source] = False
         config.save()
         shrunk = True
@@ -145,6 +146,9 @@ def cmd_disconnect(args: argparse.Namespace) -> int:
               f"be inside {config.db_path}, because the file could not be compacted.\nFree some disk space, "
               f"stop `indexer serve`, and run `indexer disconnect {source}` again.", file=sys.stderr)
         return 1
+    if not was_connected:
+        print(f"{source} was not connected. Checked that nothing from it is stored, and compacted the index.")
+        return 0
     print(f"Deleted all {source} data and compacted the index. Backups and copies you made are not touched.\n"
           f"Revoke the token in {source} too.")
     return 0
@@ -324,9 +328,11 @@ def cmd_agent(args: argparse.Namespace) -> int:
               f"with the header  Authorization: Bearer <token>")
     else:
         config.save_secret(agent.id, token)
-        # The full path works from any folder, which is where MCP clients start it.
-        home = [] if config.home == default_home() else ["--home", str(config.home.resolve())]
-        command = [sys.executable, "-m", "indexer.cli", *home, "serve", "--stdio", "--agent", agent.id]
+        # Clients start this from any folder and without our environment, so it names the program and the home
+        # in full. Forward slashes also work on Windows, where Git Bash would drop backslashes.
+        home = ["--home", config.home.resolve().as_posix()]
+        command = [Path(sys.executable).as_posix(), "-m", "indexer.cli", *home,
+                   "serve", "--stdio", "--agent", agent.id]
         print("\nIn a client on this machine, add an MCP server with this command:\n  "
               + subprocess.list2cmdline(command)
               + "\n\nOr, for a client configured with JSON:\n"
@@ -351,6 +357,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             return secret.reveal() if secret else None
         session = token_session(tokens, token, only)
         if session() is None:
+            agent = next((a for a in tokens.list() if a.id == args.agent), None)
+            if agent and (state := agent.state(utc_now())) != "active":
+                raise ConfigError(f"Agent {agent.id} is {state}. Run `indexer agent add` to make a new one.")
             raise ConfigError("No valid agent token. Run `indexer agent add NAME --person EMAIL`, then "
                               "`indexer serve --stdio --agent ID`, or set INDEXER_AGENT_TOKEN.")
     elif only or args.agent:
