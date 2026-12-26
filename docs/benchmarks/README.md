@@ -57,7 +57,7 @@ On 27 December 2026, with the processor 77 to 84% busy, Haiku 5.5 answering and 
 | Step | Time | Peak memory | Disk or cost |
 |---|---|---|---|
 | Index `erb`, 13,343 documents | 11 to 17 minutes | 455 MB | 348 MB |
-| 27 cases: `bm25`, `oneshot` and `agent`, 9 each, 2 workers | 10 minutes | 442 MB for the runner; the server and the Claude sessions come on top and were not measured | $0.0075 for an answer, $0.03 to $0.13 to judge it |
+| 27 cases: `bm25`, `oneshot` and `agent`, 9 each, 2 workers | 10 minutes | 442 MB for the runner; the server and the Claude sessions come on top and were not measured | $0.0075 for an answer. Judging has since become cheaper: $0.021 per answer, was $0.063 |
 | `check-judge`, 15 calls | 2.4 minutes | not measured | not recorded |
 
 The judge accepted all 5 reference answers and rejected all 10 answers that were wrong on purpose. That is too few to say how often it errs.
@@ -91,7 +91,7 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 ## Scoring
 
 - **Score** is correct times complete, with each dataset's published prompts and one fixed judge.
-- **One difference from the published protocol:** all facts of an answer are judged in one call. `--fact-calls` uses one call per fact.
+- **One difference from the published protocol:** correctness and all facts of an answer are judged in one call. `--fact-calls` uses a call for each.
 - **Citations** are checked by a prompt of ours: does the cited source state the whole claim? Intervals and differences are bootstrapped over questions, not cases.
 - **A call that fails is never a wrong answer.** It is written to `failures.jsonl`, reported as missing, and tried again on the next run.
 - **Seconds** are shown with how busy the machine was. Compare them only between arms with similar load.
@@ -102,6 +102,6 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 - The `sources` filter of `search_context` accepts only GitHub, Linear and Slack. ERB's other sources can be searched but not filtered.
 - People who read little also see fewer distracting documents, so their scores can be higher.
 - The judge has not been checked against people. `check-judge` shows only whether it rejects answers that are wrong on purpose.
-- The judge sees the first 24,000 characters of a cited source. Support that comes later counts as missing.
+- For citations, the judge sees the start of a long source and the passages that share most words with the claim. On 22 saved answers with 88 claims, 82 verdicts matched a check against whole sources. That check gave 18 of the 22 answers the same share when it was repeated.
 - `agent+terms-as-text` gets the first 200 terms the asker can read, while the tools can look up all of them.
 - Some forbidden documents have no words of their own to look for. For those, only refs are checked, and the report says how many.

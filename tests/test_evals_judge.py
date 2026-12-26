@@ -64,27 +64,24 @@ def test_one_call_judges_the_answer_and_one_its_citations(prompts):
     assert {m for *_, m in model.asked} == {"judge-1"}
 
 
-def test_claims_without_a_matching_passage_are_checked_against_the_whole_source():
-    long = "Intro.\n" + "filler words here. " * 400 + "The limit is 5 units. " + "more filler text. " * 400
+def test_long_sources_are_shown_as_the_passages_that_match_the_claims():
+    long = "Intro.\n" + "filler words here. " * 900 + "The limit is 5 units. " + "more filler text. " * 900
     model = FakeModel(
         {"reason": "", "aligned": "yes", "covered": [True, True]},
         {"supported": [True, False, False], "admits_gap": True},
-        {"supported": [True], "admits_gap": False},
     )
     prompts = {"correctness": "c", "fact": "f"}
     verdict = Judge(model, "j", prompts).score(question(), ANSWER, {A: long, B: "short"})
-    first, again = (json.loads(p) for p, *_ in model.asked[1:])
-    assert "The limit is 5 units" in first["sources"][A] and len(first["sources"][A]) < 5000
-    assert first["sources"][B] == "short" and again["sources"][A] == long
-    assert [c["claim"] for c in again["claims"]] == ["It rose in May"]
-    assert verdict.supported == (True, True, False) and verdict.admits_gap
+    sources = json.loads(model.asked[1][0])["sources"]
+    assert "The limit is 5 units" in sources[A] and len(sources[A]) < len(long) / 3
+    assert sources[B] == "short" and verdict.supported == (True, False, False) and verdict.admits_gap
 
 
 def test_passages_keep_the_start_and_the_best_parts():
-    text = "TITLE " + "a b c d " * 500 + "retention is ninety days " + "x y z " * 500
+    text = "TITLE " + "a b c d " * 1500 + "retention is ninety days " + "x y z " * 1500
     cut = passages(text, ["Retention is ninety days"])
     assert cut.startswith("TITLE") and "retention is ninety days" in cut and "[...]" in cut
-    assert len(cut) < 2200 and passages("short", ["x"]) == "short"
+    assert len(cut) < 4500 and passages("short", ["x"]) == "short"
 
 
 def test_one_call_per_fact_when_asked():
