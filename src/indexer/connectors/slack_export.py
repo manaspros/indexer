@@ -21,6 +21,7 @@ from ..models import Acl, Container, SyncBatch
 from .slack import (
     Json,
     SlackConnector,
+    Unfinished,
     channel_id,
     channel_kind,
     display_name,
@@ -58,8 +59,12 @@ class SlackExport:
     def batches(self) -> Iterator[SyncBatch]:
         users: dict[str, Json] = {u["id"]: u for u in self._json("users.json") or []}
         base_url, current = self._base_url, None
+        unfinished = None
         if self._live:
-            yield from self._live.access(sweep=False)
+            try:
+                yield from self._live.access(sweep=False)
+            except Unfinished as e:     # such as one channel's member list. Nobody can read that channel.
+                unfinished = e
             base_url = self._live.base_url
             current = self._live.current_channels()
         else:
@@ -83,6 +88,8 @@ class SlackExport:
                         self._container(channel | kind, users, team, name, base_url)])
                 folder = cid if kind.get("is_im") else channel["name"]
                 yield from self._messages(cid, folder, name, base_url)
+        if unfinished:
+            raise unfinished
 
     def _container(self, channel: Json, users: dict[str, Json], team: str, name: Any,
                    base_url: str | None) -> Container:
