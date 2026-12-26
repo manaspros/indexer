@@ -103,7 +103,7 @@ All of them only read. There is no tool that writes to a source.
 **Limits you should know**
 
 - **There is a delay.** We copy each source's access lists on a schedule. After someone loses access in the source, they can keep it here until the next copy: normally up to 15 minutes, longer if syncing fails.
-- **The delay has a ceiling.** Private content is hidden when its access list is over 1 hour old, and content open to all members after 24 hours. This holds even if syncing stops completely. `indexer status` shows both limits and what is hidden now.
+- **The delay has a ceiling.** Private content is hidden when its access list is over 1 hour old, and content open to all members after 24 hours. This holds even if syncing stops completely. An account the source has not listed for 24 hours reads nothing from it, so someone deactivated there is shut out within a day even if the list of accounts keeps failing. A shorter failure of that list hides nothing. `indexer status` shows both limits and what is hidden now.
 - **We copy the source's rules.** A channel that is too open in Slack is too open here.
 - **Content the administrator excludes is hidden from everyone, but still stored on disk.** `indexer disconnect` is what deletes.
 - **Whoever runs the server can read everything in the index**, and so can anyone with that person's files.
