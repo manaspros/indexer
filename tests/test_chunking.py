@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime
 
 from indexer.chunking import MAX_CHARS, chunk_item
@@ -88,3 +89,20 @@ def test_comment_without_a_title_gets_the_title_of_its_thread():
     root = item("long text", "Fix login", kind="issue", id="s:root")
     [piece] = chunk_item(item("done", kind="comment", id="s:2", thread="s:root"), "web", root)
     assert piece.prefix == "web > Fix login"
+
+
+def test_odd_whitespace_does_not_make_chunking_quadratic():
+    # Each "\n\f" used to rescan all the whitespace before it: 100,000 characters took minutes.
+    body = "a" + "\n\x0c" * 50_000 + "b" * 2000
+    started = time.process_time()
+    pieces = chunk_item(item(body), "docs")
+    assert time.process_time() - started < 5
+    assert "".join("".join(p.text.split()) for p in pieces) == "a" + "b" * 2000
+
+
+def test_nearly_empty_sections_join_the_next_one():
+    body = "# A\n## B\n" + "text " * 400 + "\n" + "# h\n" * 1000
+    pieces = chunk_item(item(body, "T"), "docs")
+    assert pieces[0].prefix == "T > A > B"
+    assert pieces[0].text.startswith("# A\n## B\ntext")
+    assert len(pieces) < 50

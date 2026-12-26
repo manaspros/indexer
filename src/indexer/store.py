@@ -83,7 +83,9 @@ CREATE TABLE IF NOT EXISTS chunks(
 CREATE INDEX IF NOT EXISTS chunks_item ON chunks(item_id);
 CREATE INDEX IF NOT EXISTS chunks_container ON chunks(container_id);
 -- What was deleted and when, so that older data cannot bring it back. Ids only.
-CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, observed_at REAL NOT NULL) WITHOUT ROWID;
+-- moved_to: the item was not deleted but seen in this container, which we did not know.
+CREATE TABLE IF NOT EXISTS tombstones(
+    id TEXT PRIMARY KEY, observed_at REAL NOT NULL, moved_to TEXT) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS links(
     id INTEGER PRIMARY KEY, src TEXT, rel TEXT, dst TEXT, basis TEXT, evidence TEXT, origin TEXT,

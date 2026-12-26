@@ -12,6 +12,7 @@ account now". So a token issued before two accounts were joined, or separated, k
 from __future__ import annotations
 
 import sqlite3
+import string
 import uuid
 from collections.abc import Iterable
 
@@ -19,6 +20,7 @@ from .models import Person
 
 LOCAL_SOURCE = "indexer"
 _PREFIX = "person:"
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS email_holders(
@@ -77,6 +79,11 @@ def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
         raise ValueError("an email is needed")
     if existing := person_for_email(db, email):
         return existing
+    for principal_id, known in db.execute(
+        "SELECT id, email FROM principals WHERE source = ?", (LOCAL_SOURCE,)
+    ).fetchall():
+        if _normal(known) == _normal(email):
+            return person_of(db, principal_id) or ""
     principal_id = f"{LOCAL_SOURCE}:user:{uuid.uuid4().hex}"
     db.execute(
         "INSERT INTO principals"
@@ -89,13 +96,16 @@ def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
 
 
 def link(db: sqlite3.Connection, person_id: str, principal_id: str) -> bool:
-    """An administrator states that this account is this person's. True if that changed anything."""
+    """An administrator states that this account is this person's. True if that changed anything.
+
+    Accounts joined to either one come along. An account taken away earlier with unlink() is joined by this
+    link alone, never again by its email.
+    """
     anchor = _anchor(db, person_id)
     if person_of(db, principal_id) is None:
         raise ValueError(f"not a known user account: {principal_id}")
     if anchor != principal_id:
         db.execute("INSERT OR IGNORE INTO admin_links VALUES (?, ?)", sorted((anchor, principal_id)))
-    db.execute("DELETE FROM admin_separated WHERE principal_id = ?", (principal_id,))
     return refresh(db, [anchor, principal_id])
 
 
@@ -237,7 +247,8 @@ def _connected(db: sqlite3.Connection, start: str) -> set[str]:
 
 
 def _normal(email: str | None) -> str | None:
-    return (email or "").strip().casefold() or None
+    """Only ASCII letters are folded: Unicode folding makes different addresses, such as ß and ss, equal."""
+    return (email or "").strip().translate(_ASCII_LOWER) or None
 
 
 def _column(db: sqlite3.Connection, sql: str, value: str | None) -> set[str]:

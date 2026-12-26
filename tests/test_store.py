@@ -457,6 +457,8 @@ def test_deleting_removes_every_copy(store):
     rows = dump(store)
     for ids_only in ("tombstones", "incarnations"):
         rows.pop(ids_only)
+    assert store.links(scope(store), "s:3") == []
+    rows.pop("links")  # the link from s:3 stays, unseen, in case s:1 comes back
     assert "GONE" not in repr(rows) and "s:1" not in repr(rows) and "s:both" not in repr(rows)
     assert set(store.items(scope(store), ["s:1", "s:2", "s:3"])) == {"s:3"}
 
@@ -784,6 +786,75 @@ def test_urls_attached_by_the_source_are_recorded_references(store):
     assert [link.basis for link in store.links(scope(store), "s:1")] == ["stated"]
     store.apply(batch(items=[msg("s:1", body="see @http://2", properties={"linked_urls": ["http://2"]})]))
     assert [link.basis for link in store.links(scope(store), "s:2")] == ["recorded"]
+
+
+# --- found in review -------------------------------------------------------------------------------
+
+
+def test_old_user_list_stops_counting_for_member_containers(store, clock):
+    store.apply(batch(principals=[user("s:a")]))
+    clock.now = later = NOW + timedelta(hours=25)
+    store.apply(batch(later, containers=[box("s:1", mode="members", at=later), box("s:2", "s:a", at=later)]))
+    assert sees(store, "s:a") == {"s:2"}
+    store.apply(batch(later, principals=[user("s:a")]))
+    assert sees(store, "s:a") == {"s:1", "s:2"}
+
+
+def test_broken_text_and_early_dates_do_not_block_a_batch(store):
+    early = datetime(1901, 2, 3, 4, 5, 6, 789, tzinfo=UTC)
+    odd = msg("s:1", body="a\ud800b", title="\udfff", created_at=early, properties={"labels": ["\ud800"]})
+    fill(store, items=[odd, msg("s:2")], changes=[Change("s:1", "title", "\ud800", "x", early)])
+    items = store.items(scope(store), ["s:1", "s:2"])
+    assert items["s:1"].body == "a\ufffdb"
+    assert items["s:1"].created_at == early
+    assert items["s:1"].properties == {"labels": ["\ufffd"]}
+    assert "s:2" in items
+    assert store.changes(scope(store), "s:1")[0].at == early
+
+
+def test_fresh_link_survives_an_outdated_copy_of_its_other_end(store):
+    old = NOW - timedelta(minutes=5)
+    link = Link("s:pr", "closes", "s:1", "recorded", ("s:pr",))
+    fill(store, items=[msg("s:1")])
+    store.apply(batch(old, items=[msg("s:pr"), msg("s:1", body="older")], links=[link]))
+    assert store.links(scope(store), "s:pr") == [link]
+
+
+def test_link_returns_with_the_container_of_its_other_end(store):
+    link = Link("s:pr", "closes", "s:1", "recorded", ("s:pr",))
+    fill(store, items=[msg("s:pr"), msg("s:1", "s:both")], links=[link])
+    store.apply(batch(deleted_containers=["s:both"]))
+    assert store.links(scope(store), "s:pr") == []
+    fill(store)
+    store.apply(batch(items=[msg("s:1", "s:both")]))
+    assert store.links(scope(store), "s:pr") == [link]
+
+
+def test_references_are_extracted_again_when_the_key_changes(tmp_path, clock):
+    def by_repo(item):
+        key = item.properties.get("key", "")
+        return [Ref("mentions", key.split("#")[0] + "#2")] if "#2" in item.body else []
+
+    with SqliteStore(tmp_path / "x.db", extract_refs=by_repo, clock=clock) as store:
+        for repo in ("o/old", "o/new"):
+            fill(
+                store,
+                items=[
+                    msg("s:1", body="see #2", properties={"key": f"{repo}#1"}),
+                    msg("s:2", properties={"key": f"{repo}#2"}),
+                ],
+            )
+            assert [link.dst for link in store.links(scope(store), "s:1")] == ["s:2"]
+
+
+def test_rejected_item_is_accepted_from_older_data_only_in_the_container_it_moved_to(store):
+    old = NOW - timedelta(minutes=5)
+    fill(store)
+    store.apply(batch(items=[msg("s:1", "s:new")]))
+    store.apply(batch(old, items=[msg("s:1", "s:c")]))
+    assert store.items(scope(store), ["s:1"]) == {}, "it had already left s:c"
+    store.apply(batch(old, containers=[box("s:new", "s:a", at=old)], items=[msg("s:1", "s:new")]))
+    assert set(store.items(scope(store), ["s:1"])) == {"s:1"}
 
 
 # --- randomised ------------------------------------------------------------------------------------
