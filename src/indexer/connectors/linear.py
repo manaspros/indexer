@@ -44,7 +44,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError
+from .http import Api, HttpError, Incomplete, RateLimited
+from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +137,11 @@ query ListComments($after: String) {
       documentContent { issue { id } project { id } document { id } } } PAGE } }
 """)
 
+# The ids of each page of these, to find the record that spoils it.
+QUERIES |= {f"{name}Ids": f"{QUERIES[name][:QUERIES[name].index('nodes {')]}nodes {{ id }} {PAGE} }} }}"
+            .replace(f"query {name}", f"query {name}Ids")
+            for name in ("Issues", "Projects", "Updates", "Documents", "Comments")}
+
 # The rest of one list inside an object: (query name, root field, selection).
 _MORE = {
     "members": ("TeamMembers", "team", "id"),
@@ -158,7 +164,8 @@ class _Listing:
     visibility: dict[str, str] = field(default_factory=dict)        # team id: public, private, restricted
     projects: set[str] = field(default_factory=set)
     shared: set[str] = field(default_factory=set)                   # issue ids
-    failures: list[str] = field(default_factory=list)               # parts that could not be read
+    failures: list[tuple[str, HttpError]] = field(default_factory=list)     # parts that could not be read
+    all_projects: bool = True
 
     def containers(self) -> set[str]:
         return ({WORKSPACE} | {_team(t) for t in self.visibility} | {_project(p) for p in self.projects}
@@ -201,6 +208,7 @@ class _Places:
     container: dict[str, str] = field(default_factory=dict)
     # The latest change to it or to what it sits in, whose move it follows without being changed itself.
     touched: dict[str, datetime] = field(default_factory=dict)
+    unknown: set[str] = field(default_factory=set)      # id prefixes of the kinds that could not be listed
 
 
 class LinearConnector:
@@ -230,12 +238,13 @@ class _Run:
 
     The cursor holds: `since`, where the next sync starts; `started`, when the current one did; `jobs`, the
     lists still to read, with the page reached; `containers`, the incarnation each one was read under;
-    `shared`, the issues that have a container of their own; and `places`, the updates and documents read or
-    about to be, by container.
+    `shared`, the issues that have a container of their own; `places`, the updates and documents read or
+    about to be, by container; and `failed`, the lists and records to try again next time.
     """
 
     def __init__(self, api: Api) -> None:
         self.api, self.now = api, api.now
+        self.failures: list[tuple[str, HttpError]] = []     # content that could not be read
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
         started = self.now()
@@ -245,7 +254,7 @@ class _Run:
         listing = _Listing(self._at())
         yield from self._listing(listing)
         incarnations = {c: incarnation(c) for c in listing.containers()}
-        observed, places = self._at(), self._places(listing)
+        observed, places = self._at(), self._places(listing, self.failures, state["places"])
         moved = self._plan(state, listing, places, started, incarnations, first=cursor is None)
         yield SyncBatch("linear", observed, json.dumps(state), scans=moved)
 
@@ -254,19 +263,33 @@ class _Run:
             job = state["jobs"][0]
             observed = self._at()
             try:
-                page = self._page(job["stream"].title(), job["after"], job["filter"])
+                page = self._readable_page(job, state)
             except HttpError as e:
-                if restarted or not job["after"] or not (isinstance(e, GraphQLError) or e.status == 400):
-                    raise
-                log.warning("linear: page cursor for %s refused, reading the list again", job["stream"])
-                job["after"], restarted = None, True
+                if job["after"] and not restarted and (isinstance(e, GraphQLError) or e.status == 400):
+                    log.warning("linear: page cursor for %s refused, reading the list again", job["stream"])
+                    job["after"], restarted = None, True
+                    continue
+                self._failed(self.failures, job["stream"], e)
+                self._put_aside(state, state["jobs"].pop(0))
+                restarted = False
+                if not state["jobs"]:
+                    state["since"] = state["started"] - OVERLAP
                 continue
             batch = SyncBatch("linear", observed)
             for node in page["nodes"]:
-                if job["stream"] == "comments":
-                    self._add_comment(batch, node, listing, places)
-                else:
-                    getattr(self, "_add_" + job["stream"])(batch, node, listing)
+                part = SyncBatch("linear", observed)
+                try:
+                    if job["stream"] == "comments":
+                        self._add_comment(part, node, listing, places)
+                    else:
+                        getattr(self, "_add_" + job["stream"])(part, node, listing)
+                except (HttpError, KeyError, TypeError, ValueError, AttributeError) as e:
+                    if not isinstance(e, HttpError):
+                        e = HttpError(type(e).__name__, 200)
+                    self._skip(state, job["stream"], node["id"], e)
+                    continue
+                for name in ("items", "links", "changes", "deleted_items", "scans"):
+                    getattr(batch, name).extend(getattr(part, name))
             if page["pageInfo"]["hasNextPage"]:
                 job["after"] = page["pageInfo"]["endCursor"]
             else:
@@ -276,14 +299,54 @@ class _Run:
                     state["since"] = state["started"] - OVERLAP
             batch.cursor = json.dumps(state)
             yield batch
+        yield SyncBatch("linear", self._at(), json.dumps(state))
+        if self.failures:
+            raise Incomplete("Linear", self.failures)
+
+    def _readable_page(self, job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """The next page of a list, without the records that cannot be read. Those are put aside."""
+        stream = job["stream"].title()
+        try:
+            return self._page(stream, job["after"], job["filter"])
+        except HttpError as e:
+            if isinstance(e, RateLimited) or e.status == 401:
+                raise
+        ids = self._page(stream + "Ids", job["after"], job["filter"])      # raises if the fault is elsewhere
+        if not ids["nodes"]:
+            return ids
+
+        def read(part: list[str]) -> dict[str, dict[str, Any]]:
+            return {n["id"]: n for n in self._page(stream, None, {"id": {"in": part}})["nodes"]}
+
+        found, bad = self.api.split([n["id"] for n in ids["nodes"]], read, self._alive)
+        for id in bad:
+            self._skip(state, job["stream"], id, GraphQLError("refused", 200))
+        return {"nodes": [found[n["id"]] for n in ids["nodes"] if n["id"] in found],
+                "pageInfo": ids["pageInfo"]}
+
+    def _skip(self, state: dict[str, Any], stream: str, id: str, error: HttpError) -> None:
+        self._failed(self.failures, f"{stream} {id}", error)
+        self._put_aside(state, {"stream": stream, "filter": {"id": {"in": [id]}}, "after": None})
+
+    def _put_aside(self, state: dict[str, Any], job: dict[str, Any]) -> None:
+        if _since(job):
+            job["after"] = None     # a short list, so start it again. The first import goes on where it was.
+        state["failed"] = _merged([*state.get("failed", ()), job])
+
+    def _alive(self, error: HttpError) -> None:
+        """Raise the error if Linear as a whole is down, rather than fail at everything one by one."""
+        try:
+            self._query("query Alive($after: String) { teams(first: 1, after: $after) { nodes { id } } }", {})
+        except HttpError:
+            raise error from None
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         listing = _Listing(self._at())
         yield from self._listing(listing)
-        if sweep:
+        if sweep and listing.all_projects:
             yield self._sweep(listing)
         if listing.failures:
-            raise HttpError("linear: everything else was checked, but not " + ", ".join(listing.failures))
+            raise Incomplete("Linear", listing.failures)
 
     # Containers and readers
 
@@ -305,7 +368,7 @@ class _Run:
                     batch.members[group] = [_user(m["id"]) for m in self._rest(team["id"], "members", None)]
                     readable.add(team["id"])
                 except HttpError as e:
-                    self._failed(out, f"members of team {team['id']}", e)
+                    self._failed(out.failures, f"members of team {team['id']}", e)
                     batch.members[group] = None
                 batch.containers.append(Container(
                     _team(team["id"]), "linear", "team", team["name"],
@@ -316,10 +379,10 @@ class _Run:
         try:
             batch.principals += [_person(u) for u in self._all("Users")]
         except HttpError as e:
-            self._failed(out, "people", e)
+            self._failed(out.failures, "people", e)
         yield batch
 
-        batch, unfinished = self._batch(out), None
+        batch = self._batch(out)
         try:
             for project in self._all("ProjectTeams"):
                 if project["trashed"]:
@@ -327,10 +390,12 @@ class _Run:
                 teams = [t["id"] for t in self._whole(project, "teams")]
                 out.projects.add(project["id"])
                 batch.containers.append(Container(_project(project["id"]), "linear", "project",
-                                                  project["name"], self._acl(out, teams), project["url"]))
+                                                  project["name"], self._acl(out, teams), project["url"],
+                                                  self._parents(out, teams)))
         except HttpError as e:
-            self._failed(out, "projects", e)
-            unfinished = e
+            self._failed(out.failures, "projects", e)
+            self._failed(self.failures, "projects", e)      # their content waits as well
+            out.all_projects = False
         yield batch
 
         batch = self._batch(out)
@@ -339,7 +404,7 @@ class _Run:
                       if not i["trashed"] and i["team"]["id"] in out.visibility]
         except HttpError as e:
             # No share can be confirmed, so all of them end here. A sync puts the issues back in their teams.
-            self._failed(out, "shared issues", e)
+            self._failed(out.failures, "shared issues", e)
             shared = []
         for issue in shared:
             access, team_id = issue["sharedAccess"], issue["team"]["id"]
@@ -347,20 +412,29 @@ class _Run:
             acl = self._acl(out, [team_id], users,
                             team_id in readable and len(users) == access["sharedWithCount"])
             batch.containers.append(Container(_own(issue["id"]), "linear", "shared_issue",
-                                              issue["identifier"], acl, issue["url"]))
+                                              issue["identifier"], acl, issue["url"],
+                                              self._parents(out, [team_id])))
             out.shared.add(issue["id"])
-        if unfinished:
-            yield batch     # without every project, nothing can be called gone
-            raise unfinished
-        batch.all_containers = frozenset(out.containers())
+        if out.all_projects:        # otherwise nothing can be called gone
+            batch.all_containers = frozenset(out.containers())
         yield batch
 
     def _batch(self, listing: _Listing) -> SyncBatch:
         return SyncBatch("linear", listing.began)
 
-    def _failed(self, listing: _Listing, what: str, error: HttpError) -> None:
+    def _failed(self, failures: list[tuple[str, HttpError]], what: str, error: HttpError) -> None:
+        """Note it and carry on, unless every other request would fail as well."""
+        if isinstance(error, RateLimited) or error.status == 401:
+            raise error
+        if error.status is None or error.status >= 500:
+            self._alive(error)
         log.warning("linear: could not read %s: %s", what, error)
-        listing.failures.append(what)
+        failures.append((what, error))
+
+    def _parents(self, listing: _Listing, teams: list[str]) -> frozenset[str]:
+        """The teams it takes its readers from. When the admin excludes all of these, it is excluded too, so
+        a team we cannot see, which adds no readers, must not be named: it would keep the rest open."""
+        return frozenset(_team(t) for t in teams if t in listing.visibility)
 
     def _acl(self, listing: _Listing, teams: list[str], users: list[str] | None = None,
              complete: bool = True) -> Acl:
@@ -369,13 +443,27 @@ class _Run:
         readers = frozenset([_group(t) for t in teams] + (users or []))
         return Acl("members" if public else "restricted", readers, listing.began, complete)
 
-    def _places(self, listing: _Listing) -> _Places:
+    def _places(self, listing: _Listing, failures: list[tuple[str, HttpError]],
+                last: dict[str, list[str]]) -> _Places:
+        """last: the places the previous sync found, which stand for a list that cannot be read now."""
         out = _Places()
-        for update in self._all("ListUpdates"):
+
+        def rows(query: str, what: str, prefix: str) -> list[dict[str, Any]]:
+            try:
+                return list(self._all(query))
+            except HttpError as e:
+                self._failed(failures, what, e)
+                out.unknown.add(prefix)
+                there = listing.containers()
+                out.container.update((item, c) for c, items in last.items() if c in there
+                                     for item in items if item.startswith(prefix))
+                return []
+
+        for update in rows("ListUpdates", "the list of project updates", _update("")):
             if container := listing.update_container(update):
                 out.container[_update(update["id"])] = container
                 out.touched[_update(update["id"])] = _time(update["updatedAt"])
-        docs = {d["id"]: d for d in self._all("ListDocuments")}
+        docs = {d["id"]: d for d in rows("ListDocuments", "the list of documents", _document(""))}
         for doc in docs.values():
             if not (container := listing.document_container(doc)):
                 continue
@@ -412,6 +500,7 @@ class _Run:
             since = datetime.fromtimestamp(state["since"], UTC)
             for stream in ("projects", "issues", "comments"):
                 add(stream, {"updatedAt": {"gte": since.isoformat()}})
+            state["jobs"] = _merged([*state.pop("failed", ()), *state["jobs"]])
             reread |= {i for i, at in places.touched.items() if at >= since}
         if not first:       # the first sync reads everything, and comments come with their parents
             add_ids("issues", [t for t in now.visibility if _team(t) in empty], of="team")
@@ -428,27 +517,44 @@ class _Run:
                 if c in incarnations and places.container.get(item) != c]
 
     def _sweep(self, listing: _Listing) -> SyncBatch:
-        """Every item id, so the store can drop what was deleted. A failure raises before it is sent."""
+        """Every item id, so the store can drop what was deleted. A kind that cannot be listed is left alone,
+        and so are all comments, which need their parents to be known."""
         batch = SyncBatch("linear", self._at())
         found: dict[str, set[str]] = {c: set() for c in listing.containers()}
         homes: dict[str, list[str]] = {}
         for project_id in listing.projects:
             homes[_project_item(project_id)] = [_project(project_id)]
-        for issue in self._all("ListIssues"):
+        places = self._places(listing, listing.failures, {})
+        unknown = set(places.unknown)
+
+        def rows(query: str, what: str, prefix: str) -> list[dict[str, Any]]:
+            try:
+                return list(self._all(query))
+            except HttpError as e:
+                self._failed(listing.failures, what, e)
+                unknown.add(prefix)
+                return []
+
+        for issue in rows("ListIssues", "the list of issues", _issue("")):
             if not issue["trashed"]:
                 # A shared issue may still be with its team until the next sync moves it.
-                places = {listing.team_container(issue["team"]["id"]),
-                          listing.issue_container(issue["id"], issue["team"]["id"])}
-                homes[_issue(issue["id"])] = [c for c in places if c]
-        homes |= {item: [c] for item, c in self._places(listing).container.items()}
+                homes[_issue(issue["id"])] = [c for c in {
+                    listing.team_container(issue["team"]["id"]),
+                    listing.issue_container(issue["id"], issue["team"]["id"])} if c]
+        homes |= {item: [c] for item, c in places.container.items()}
         for item, containers in homes.items():
             for container in containers:
                 found[container].add(item)
-        for comment in self._all("ListComments"):
+        if unknown:
+            unknown.add(_comment(""))
+        for comment in () if unknown else rows("ListComments", "the list of comments", _comment("")):
             parent = _comment_parent(comment)
             for container in homes.get(parent[0], ()) if parent else ():
                 found[container].add(_comment(comment["id"]))
-        batch.scans = [Scan(c, frozenset(ids), include_replies=True) for c, ids in found.items()]
+        kinds = {_issue(""), _comment(""), _document(""), _update(""), _project_item("")}
+        batch.scans = [Scan(c, frozenset(i for i in ids if i.startswith(kind)), include_replies=True,
+                            id_prefix=kind)
+                       for c, ids in found.items() for kind in sorted(kinds - unknown)]
         return batch
 
     # Content. A parent brings its comments, because moving it does not touch them.
@@ -510,6 +616,8 @@ class _Run:
     def _add_updates(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
         project, item_id, container = node["project"], _update(node["id"]), listing.update_container(node)
         comments = self._whole(node, "comments", "UpdateComments", "projectUpdate")
+        if not container and not listing.all_projects:
+            return      # its project may be one we could not list
         if not container:
             batch.deleted_items += [item_id, *(_comment(c["id"]) for c in comments)]
             return
@@ -522,6 +630,8 @@ class _Run:
     def _add_documents(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
         item_id, container = _document(node["id"]), listing.document_container(node)
         comments = self._whole(node, "comments", "DocumentComments", "document")
+        if not container and node["project"] and not listing.all_projects:
+            return      # its project may be one we could not list
         if not container:
             batch.deleted_items += [item_id, *(_comment(c["id"]) for c in comments)]
             return
@@ -560,7 +670,8 @@ class _Run:
     def _item(self, node: dict[str, Any], item_id: str, container: str, kind: str, title: str,
               body: str | None, author: dict[str, Any] | None, status: str | None, properties: dict[str, Any],
               thread: str | None = None) -> Item:
-        return Item(item_id, "linear", container, kind, title, body or "", _time(node["createdAt"]),
+        return Item(item_id, "linear", container, kind, visible_title(title), visible_markdown(body or ""),
+                    _time(node["createdAt"]),
                     _time(node["updatedAt"]), author and _user(author["id"]), node["url"], thread or item_id,
                     status, {k: v for k, v in properties.items() if v})
 
@@ -613,6 +724,24 @@ class _Run:
             if not page["pageInfo"]["hasNextPage"]:
                 return nodes
             after = page["pageInfo"]["endCursor"]
+
+
+def _since(job: dict[str, Any]) -> str | None:
+    """Where the job's time window starts, if it is for one."""
+    return ((job["filter"] or {}).get("updatedAt") or {}).get("gte")
+
+
+def _merged(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Without the jobs that others cover. For each stream, the longest time window covers the rest."""
+    out: list[dict[str, Any]] = []
+    for job in jobs:
+        window = _since(job)
+        same = next((j for j in out if j["stream"] == job["stream"] and _since(j) and window), None)
+        if same:
+            same["filter"] = {"updatedAt": {"gte": min(_since(same), window, key=_time)}}
+        elif job not in out:
+            out.append(job)
+    return out
 
 
 def _comment_parent(node: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:

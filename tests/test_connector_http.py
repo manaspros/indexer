@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from indexer.connectors.http import Api, HttpError, RateLimited
+from indexer.connectors.http import Api, Etags, HttpError, Incomplete, RateLimited
 
 
 class Clock:
@@ -194,3 +194,33 @@ def test_a_reserve_does_not_turn_a_refusal_into_a_rate_limit():
     with pytest.raises(HttpError):
         a.get("/x")
     assert len(seen) == 1
+
+
+def test_an_unchanged_answer_is_asked_for_by_its_tag_and_reused_with_its_next_page():
+    link = "<https://api.test/x?page=2>; rel=\"next\""
+    first = httpx.Response(200, json=[1], headers={"ETag": "\"a\"", "Link": link})
+    replies = [first, httpx.Response(200, json=[2]), httpx.Response(304), httpx.Response(200, json=[3])]
+    a, seen, _ = api(replies, etags=Etags())
+    assert [p.json() for p in a.pages("/x", cached=True)] == [[1], [2]]
+    assert [p.json() for p in a.pages("/x", cached=True)] == [[1], [3]]
+    assert [r.headers.get("if-none-match") for r in seen] == [None, None, '"a"', None]
+
+
+def test_answers_are_kept_only_when_asked_and_only_as_many_as_fit():
+    def tagged(n):
+        return httpx.Response(200, json=n, headers={"ETag": f'"{n}"'})
+
+    a, seen, _ = api([tagged(n) for n in range(5)], etags=Etags(limit=20))
+    a.get("/a")
+    a.get("/a", cached=True)
+    a.get("/b", cached=True)
+    a.get("/c", cached=True)
+    a.get("/a", cached=True)        # the oldest had to go
+    assert not any("if-none-match" in r.headers for r in seen)
+
+
+def test_the_error_at_the_end_names_what_failed_once():
+    bad = HttpError("x", 502)
+    e = Incomplete("GitHub", [("a", HttpError("y")), ("b", bad), ("a", bad)])
+    assert str(e) == "GitHub: could not read a, b" and e.status == 502
+    assert str(Incomplete("GitHub", [(str(n), bad) for n in range(12)])).endswith("9 and 2 more")
