@@ -91,6 +91,7 @@ All of them only read. There is no tool that writes to a source.
 - **There is a delay.** We copy each source's access lists on a schedule. After someone loses access in the source, they can keep it here until the next copy: normally up to 15 minutes, longer if syncing fails.
 - **The delay has a ceiling.** Private content is hidden when its access list is over 1 hour old, and content open to all members after 24 hours. This holds even if syncing stops completely. `indexer status` shows both limits and what is hidden now.
 - **We copy the source's rules.** A channel that is too open in Slack is too open here.
+- **Content the administrator excludes is hidden from everyone, but still stored on disk.** `indexer disconnect` is what deletes.
 - **Whoever runs the server can read everything in the index**, and so can anyone with that person's files.
 - **An answer can't be taken back** once an agent has it.
 - **Prompt injection isn't solved.** Results are marked as untrusted, hidden characters are removed, and image links are defused, but a document you may read can still try to mislead your agent.
@@ -108,6 +109,7 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
 | `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date |
+| `indexer containers` | Lists every channel, team and repository with its id, for the administrator |
 | `indexer people list\|add\|link\|unlink` | People and their accounts |
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
 | `indexer serve [--stdio]` | Runs the MCP server and the syncing |

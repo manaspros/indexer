@@ -29,7 +29,8 @@ def test_create_keeps_an_existing_server_id(tmp_path):
 @pytest.mark.parametrize("line", [
     "port = 0", 'port = "8765"', "extra_tools = 1", "access_minutes = 40", "unknown = 1",
     "content_minutes = -1", 'github_api = "http://api.example"',
-    'excluded_sources = "slack"',
+    'excluded_sources = "slack"', 'excluded_sources = ["Slack"]', 'excluded_containers = ["C0123"]',
+    'public_url = "context.example"', 'public_url = "https://context.example/x"',
 ])
 def test_bad_settings_are_refused(tmp_path, line):
     Config.create(tmp_path)
@@ -88,6 +89,7 @@ def test_secret_file_is_private_and_loose_files_are_refused_on_windows(tmp_path)
     ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", False),
     ("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)", False),
     ("D:P(A;;FR;;;WD)", True), ("D:AI(A;ID;0x1200a9;;;BU)", True), ("D:(A;;FR;;;AU)", True),
+    ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;S-1-5-21-1-2-3-1002)", True),
     ("D:NO_ACCESS_CONTROL", True), ("", True),
 ])
 def test_windows_permission_text_is_judged(sddl, loose):

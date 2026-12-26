@@ -13,7 +13,7 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `max_age_restricted_minutes` | `60` | Private content is hidden when its access list is older than this |
 | `max_age_members_minutes` | `1440` | The same for content open to all members |
 | `excluded_sources` | `[]` | Never show these sources to anyone |
-| `excluded_containers` | `[]` | Never show these channels, teams or repositories, by id |
+| `excluded_containers` | `[]` | Never show these channels, teams or repositories, by full id, such as `slack:channel:C0123`. `indexer containers` lists them |
 | `semantic_search` | `false` | Also search by meaning, with a local model. Needs `uv sync --extra local-models`. Its effect on quality is not measured here |
 | `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
 | `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. GitHub Enterprise Server is untested |

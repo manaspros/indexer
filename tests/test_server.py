@@ -262,5 +262,7 @@ def test_serving_beyond_this_machine_needs_https(config, store, tokens):
             http_app(config, store, FakeSearcher(store), tokens)
     config.public_url = "https://context.example"
     http_app(config, store, FakeSearcher(store), tokens)
+    config.host, config.public_url = "::1", ""
+    http_app(config, store, FakeSearcher(store), tokens)
 
 

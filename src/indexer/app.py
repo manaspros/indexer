@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import partial
 from typing import TYPE_CHECKING
 
 from .auth import AgentTokens
@@ -60,18 +59,12 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
         glossary = load_terms(terms)
 
     lexical = ScopedBM25()
-    dense = ExactDense(embedder, config.db_path) if embedder else None
-    indexes: list[ChunkIndex] = [lexical, dense] if dense else [lexical]
+    # Always registered, so that deletions reach vectors, and new text is queued, even while it is off.
+    dense = ExactDense(embedder, config.db_path)
+    indexes: list[ChunkIndex] = [lexical, dense]
     store = SqliteStore(config.db_path, indexes, config.admin_rules, extract_refs,
                         max_age_restricted=max_age_restricted or config.max_age_restricted,
                         max_age_members=max_age_members or config.max_age_members)
-    return App(config, store, SearchPipeline(store, lexical, dense, reranker=reranker), glossary,
-               partial(_embed, dense) if dense else None)
-
-
-def _embed(dense: ExactDense, limit: int) -> int:
-    """Embed up to `limit` chunks and return how many still wait."""
-    report = dense.embed_pending(limit)
-    if report.error:
-        raise RuntimeError("embedding failed")
-    return report.remaining
+    return App(config, store, SearchPipeline(store, lexical, dense if embedder else None,
+                                             reranker=reranker),
+               glossary, dense.embed_pending if embedder else None)

@@ -296,6 +296,8 @@ class ContextTools:
         exact = tuple(e.strip() for e in exact if e.strip())
         if not queries and not exact:
             raise ToolFailure("Give at least one query or exact term.")
+        if not all(any(c.isalnum() for c in e) for e in exact):
+            raise ToolFailure("Each exact term needs at least one letter or digit.")
         filters = Filters(None if sources is None else frozenset(sources),
                           None if kinds is None else frozenset(kinds),
                           _parse_time("after", after), _parse_time("before", before))
@@ -341,7 +343,8 @@ class ContextTools:
         if len(results) < len(page.hits):
             # Counts were taken before the change, so they would give away what was just removed.
             ranked, matched = len(results), None
-        more = offset + limit < ranked
+        # A short page is the last one: `ranked` also counts passages left out as repeats of one source.
+        more = len(page.hits) == limit and offset + limit < ranked
         return {
             "notice": NOTICE,
             "result_id": self._handles.save(session, frozenset(r["ref"] for r in results)),

@@ -1,5 +1,7 @@
 """A fake source through the real scheduler, store, indexes, tools and MCP server."""
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import anyio
@@ -185,10 +187,44 @@ def test_the_printed_command_works_as_a_real_local_process(tmp_path, capsys):
     agent_id = company.tokens.list()[-1].id
     printed = capsys.readouterr().out
     assert agent_id in printed
-    server = StdioServerParameters(**json.loads(printed[printed.index("{"):])["mcpServers"]["company-context"])
+    client_settings = json.loads(printed[printed.index("{"):])
+    server = StdioServerParameters(**client_settings["mcpServers"]["company-context"])
 
     async def main():
         async with Client(stdio_client(server)) as client:
             return await client.call_tool("search_context", {"queries": ["retry"]})
     result = anyio.run(main)
     assert {r["ref"] for r in result.structured_content["results"]} == PUBLIC
+
+
+class WordEmbedder:
+    name, dim = "words", 8
+
+    def documents(self, texts):
+        return [self.query(text) for text in texts]
+
+    def query(self, text):
+        return [1.0 + sum(word.count(c) for word in text.lower().split()) for c in "aeioutrs"]
+
+
+def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_when_off(company):
+    company.app.close()
+    app = build(company.config, embedder=WordEmbedder())
+    scheduler = Scheduler(company.config.db_path, app.store, {"slack": lambda: company.slack},
+                          embed_pending=app.embed_pending)
+    assert scheduler.run_once() is True     # text stored while it was off was waiting in the queue
+    app.close()
+
+    def vectors():
+        with closing(sqlite3.connect(company.config.db_path)) as db:
+            return db.execute("SELECT count(*) FROM dense_chunks").fetchone()[0]
+    assert vectors() == 3
+    company.app = build(company.config)     # switched off again
+    company.app.store.forget_source("slack")
+    assert vectors() == 0
+
+
+def test_the_administrator_can_list_container_ids(company, capsys):
+    company.config.save()
+    assert cli.main(["--home", str(company.config.home), "containers"]) == 0
+    assert f"{LEADS}  channel  leads  private" in capsys.readouterr().out

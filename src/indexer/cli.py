@@ -130,17 +130,31 @@ def cmd_disconnect(args: argparse.Namespace) -> int:
         make_scheduler(app)
         if not forget_jobs(config.db_path, source):
             raise ConfigError(f"{source} is being synced now. Stop `indexer serve` and try again. "
-                              "If it crashed, this clears within 10 minutes.")
+                              "If it crashed, this clears within 2 minutes.")
         config.sources[source] = False
         config.save()
-        app.store.forget_source(source)
+        shrunk = True
+        try:
+            app.store.forget_source(source)
+        except OSError:
+            shrunk = False
+        finally:
+            _delete_tokens(config, source)
+    if not shrunk:
+        print(f"The {source} data can no longer be searched and its token is deleted, but the text may still "
+              f"be inside {config.db_path}, because the file could not be compacted.\nFree some disk space, "
+              f"stop `indexer serve`, and run `indexer disconnect {source}` again.", file=sys.stderr)
+        return 1
+    print(f"Deleted all {source} data and compacted the index. Backups and copies you made are not touched.\n"
+          f"Revoke the token in {source} too.")
+    return 0
+
+
+def _delete_tokens(config: Config, source: str) -> None:
     for name in [source] + (["slack_app"] if source == "slack" else []):
         config.secret_path(name).unlink(missing_ok=True)
         if os.environ.get(config.secret_variable(name)):
             print(f"{config.secret_variable(name)} is still set in the environment.")
-    print(f"Deleted all {source} data and compacted the index. Backups and copies you made are not touched.\n"
-          f"Revoke the token in {source} too.")
-    return 0
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -230,6 +244,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_containers(args: argparse.Namespace) -> int:
+    """For the administrator only: this list ignores everyone's access."""
+    config = Config.load(args.home)
+    build(config).close()       # makes sure the table exists
+    with closing(sqlite3.connect(config.db_path)) as db:
+        rows = db.execute("SELECT id, kind, name, acl_mode FROM containers ORDER BY id").fetchall()
+    for id, kind, name, mode in rows:
+        excluded = "  EXCLUDED" if (id in config.excluded_containers
+                                    or id.partition(":")[0] in config.excluded_sources) else ""
+        print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}{excluded}")
+    return 0
+
+
 def cmd_people(args: argparse.Namespace) -> int:
     with closing(build(Config.load(args.home))) as app:
         store = app.store
@@ -242,7 +269,12 @@ def cmd_people(args: argparse.Namespace) -> int:
         else:
             person_id = _person(store, args.person)
             change = store.link_person if args.action == "link" else store.unlink_person
-            change(person_id, args.account)
+            try:
+                change(person_id, args.account)
+            except ValueError:
+                raise ConfigError(f"Cannot {args.action} {args.account}. Check the id, and run "
+                                  "`indexer sync` first: only accounts seen in a source can be linked."
+                                  ) from None
             print(f"{args.action}ed {args.account}")
     return 0
 
@@ -383,7 +415,11 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
     yield ("ok", "index file is intact") if healthy else ("FAIL", "index file is damaged")
 
     with closing(build(config)) as app:
-        scheduler = make_scheduler(app)
+        try:
+            scheduler = make_scheduler(app)
+        except ConfigError as error:        # such as a token file that others can read
+            yield "FAIL", str(error)
+            return
         people = app.store.people()
         if not config.enabled_sources():
             yield "FAIL", "no source is connected: run `indexer connect github`"
@@ -449,6 +485,8 @@ def _parser() -> argparse.ArgumentParser:
 
     status = add("status", cmd_status, "Show each source's last sync and whether its content is hidden")
     status.add_argument("--json", action="store_true")
+
+    add("containers", cmd_containers, "List every channel, team and repository with its id")
 
     people = add("people", cmd_people, "Manage people and their accounts").add_subparsers(
         dest="action", required=True)
