@@ -1,0 +1,2879 @@
+{
+"Attachment": {
+"archivedAt": {
+"type": "DateTime"
+},
+"bodyData": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"creator": {
+"type": "User"
+},
+"externalUserCreator": {
+"type": "ExternalUser"
+},
+"groupBySource": {
+"type": "Boolean"
+},
+"id": {
+"type": "ID"
+},
+"issue": {
+"type": "Issue"
+},
+"metadata": {
+"type": "JSONObject"
+},
+"originalIssue": {
+"type": "Issue"
+},
+"source": {
+"type": "JSONObject"
+},
+"sourceType": {
+"type": "String"
+},
+"subtitle": {
+"type": "String"
+},
+"title": {
+"type": "String"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+}
+},
+"AttachmentConnection": {
+"edges": {
+"type": "AttachmentEdge"
+},
+"nodes": {
+"type": "Attachment"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"Comment": {
+"agentSession": {
+"type": "AgentSession"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"body": {
+"type": "String"
+},
+"botActor": {
+"type": "ActorBot"
+},
+"children": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"createdIssues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"documentContent": {
+"type": "DocumentContent"
+},
+"documentContentId": {
+"type": "String"
+},
+"editedAt": {
+"type": "DateTime"
+},
+"externalThread": {
+"type": "SyncedExternalThread"
+},
+"externalUser": {
+"type": "ExternalUser"
+},
+"id": {
+"type": "ID"
+},
+"initiative": {
+"type": "Initiative"
+},
+"initiativeId": {
+"type": "String"
+},
+"initiativeUpdate": {
+"type": "InitiativeUpdate"
+},
+"initiativeUpdateId": {
+"type": "String"
+},
+"issue": {
+"type": "Issue"
+},
+"issueId": {
+"type": "String"
+},
+"onBehalfOf": {
+"type": "User"
+},
+"parent": {
+"type": "Comment"
+},
+"parentId": {
+"type": "String"
+},
+"project": {
+"type": "Project"
+},
+"projectId": {
+"type": "String"
+},
+"projectUpdate": {
+"type": "ProjectUpdate"
+},
+"projectUpdateId": {
+"type": "String"
+},
+"quotedText": {
+"type": "String"
+},
+"reactionData": {
+"type": "JSONObject"
+},
+"reactions": {
+"type": "Reaction"
+},
+"resolvedAt": {
+"type": "DateTime"
+},
+"resolvingComment": {
+"type": "Comment"
+},
+"resolvingCommentId": {
+"type": "String"
+},
+"resolvingUser": {
+"type": "User"
+},
+"syncedWith": {
+"type": "ExternalEntityInfo"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+},
+"user": {
+"type": "User"
+}
+},
+"CommentConnection": {
+"edges": {
+"type": "CommentEdge"
+},
+"nodes": {
+"type": "Comment"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"CommentFilter": {
+"and": {
+"type": "CommentFilter"
+},
+"body": {
+"type": "StringComparator"
+},
+"createdAt": {
+"type": "DateComparator"
+},
+"documentContent": {
+"type": "NullableDocumentContentFilter"
+},
+"id": {
+"type": "IDComparator"
+},
+"initiative": {
+"type": "NullableInitiativeFilter"
+},
+"initiativeUpdate": {
+"type": "NullableInitiativeUpdateFilter"
+},
+"issue": {
+"type": "NullableIssueFilter"
+},
+"needs": {
+"type": "CustomerNeedCollectionFilter"
+},
+"or": {
+"type": "CommentFilter"
+},
+"parent": {
+"type": "NullableCommentFilter"
+},
+"project": {
+"type": "NullableProjectFilter"
+},
+"projectUpdate": {
+"type": "NullableProjectUpdateFilter"
+},
+"reactions": {
+"type": "ReactionCollectionFilter"
+},
+"updatedAt": {
+"type": "DateComparator"
+},
+"user": {
+"type": "UserFilter"
+}
+},
+"Cycle": {
+"id": {
+"type": "ID"
+}
+},
+"Document": {
+"archivedAt": {
+"type": "DateTime"
+},
+"color": {
+"type": "String"
+},
+"comments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"content": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"creator": {
+"type": "User"
+},
+"cycle": {
+"type": "Cycle"
+},
+"documentContentId": {
+"type": "String"
+},
+"generalAccess": {
+"type": "DocumentShareRole"
+},
+"hiddenAt": {
+"type": "DateTime"
+},
+"icon": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"initiative": {
+"type": "Initiative"
+},
+"isWorkspaceLevel": {
+"type": "Boolean"
+},
+"issue": {
+"type": "Issue"
+},
+"lastAppliedTemplate": {
+"type": "Template"
+},
+"owner": {
+"type": "User"
+},
+"parentDocument": {
+"type": "Document"
+},
+"personalUser": {
+"type": "User"
+},
+"project": {
+"type": "Project"
+},
+"release": {
+"type": "Release"
+},
+"sharedWith": {
+"type": "DocumentSharedUser"
+},
+"slugId": {
+"type": "String"
+},
+"sortOrder": {
+"type": "Float"
+},
+"subDocumentSortOrder": {
+"type": "Float"
+},
+"subscribers": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeDisabled",
+"last",
+"orderBy"
+],
+"type": "UserConnection"
+},
+"team": {
+"type": "Team"
+},
+"teamPinnedResources": {
+"type": "TeamPinnedResource"
+},
+"title": {
+"type": "String"
+},
+"trashed": {
+"type": "Boolean"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"updatedBy": {
+"type": "User"
+},
+"url": {
+"type": "String"
+},
+"workspaceAccess": {
+"type": "DocumentShareRole"
+}
+},
+"DocumentConnection": {
+"edges": {
+"type": "DocumentEdge"
+},
+"nodes": {
+"type": "Document"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"DocumentContent": {
+"aiPromptRules": {
+"type": "AiPromptRules"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"content": {
+"type": "String"
+},
+"contentState": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"document": {
+"type": "Document"
+},
+"id": {
+"type": "ID"
+},
+"initiative": {
+"type": "Initiative"
+},
+"issue": {
+"type": "Issue"
+},
+"project": {
+"type": "Project"
+},
+"projectMilestone": {
+"type": "ProjectMilestone"
+},
+"restoredAt": {
+"type": "DateTime"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"welcomeMessage": {
+"type": "WelcomeMessage"
+}
+},
+"DocumentFilter": {
+"and": {
+"type": "DocumentFilter"
+},
+"createdAt": {
+"type": "DateComparator"
+},
+"creator": {
+"type": "UserFilter"
+},
+"cycle": {
+"type": "CycleFilter"
+},
+"id": {
+"type": "IDComparator"
+},
+"initiative": {
+"type": "InitiativeFilter"
+},
+"isWorkspaceLevel": {
+"type": "BooleanComparator"
+},
+"issue": {
+"type": "IssueFilter"
+},
+"or": {
+"type": "DocumentFilter"
+},
+"owner": {
+"type": "NullableUserFilter"
+},
+"parentDocument": {
+"type": "NullableDocumentFilter"
+},
+"personalUser": {
+"type": "NullableUserFilter"
+},
+"project": {
+"type": "ProjectFilter"
+},
+"release": {
+"type": "ReleaseFilter"
+},
+"searchableContent": {
+"type": "ContentComparator"
+},
+"sharedWith": {
+"type": "UserCollectionFilter"
+},
+"slugId": {
+"type": "StringComparator"
+},
+"team": {
+"type": "NullableTeamFilter"
+},
+"title": {
+"type": "StringComparator"
+},
+"updatedAt": {
+"type": "DateComparator"
+}
+},
+"Initiative": {
+"id": {
+"type": "ID"
+}
+},
+"Issue": {
+"addedToCycleAt": {
+"type": "DateTime"
+},
+"addedToProjectAt": {
+"type": "DateTime"
+},
+"addedToTeamAt": {
+"type": "DateTime"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"asksExternalUserRequester": {
+"type": "ExternalUser"
+},
+"asksRequester": {
+"type": "User"
+},
+"assignee": {
+"type": "User"
+},
+"attachments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "AttachmentConnection"
+},
+"autoArchivedAt": {
+"type": "DateTime"
+},
+"autoClosedAt": {
+"type": "DateTime"
+},
+"boardOrder": {
+"type": "Float"
+},
+"botActor": {
+"type": "ActorBot"
+},
+"branchName": {
+"type": "String"
+},
+"canceledAt": {
+"type": "DateTime"
+},
+"children": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"comments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"completedAt": {
+"type": "DateTime"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"creator": {
+"type": "User"
+},
+"customerTicketCount": {
+"type": "Int"
+},
+"cycle": {
+"type": "Cycle"
+},
+"delegate": {
+"type": "User"
+},
+"description": {
+"type": "String"
+},
+"documentContent": {
+"type": "DocumentContent"
+},
+"documents": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "DocumentConnection"
+},
+"dueDate": {
+"type": "TimelessDate"
+},
+"estimate": {
+"type": "Float"
+},
+"externalUserCreator": {
+"type": "ExternalUser"
+},
+"favorite": {
+"type": "Favorite"
+},
+"formerAttachments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "AttachmentConnection"
+},
+"formerNeeds": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CustomerNeedConnection"
+},
+"history": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueHistoryConnection"
+},
+"id": {
+"type": "ID"
+},
+"identifier": {
+"type": "String"
+},
+"inheritsSharedAccess": {
+"type": "Boolean"
+},
+"integrationSourceType": {
+"type": "IntegrationService"
+},
+"inverseRelations": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueRelationConnection"
+},
+"labelIds": {
+"type": "String"
+},
+"labels": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueLabelConnection"
+},
+"lastAppliedTemplate": {
+"type": "Template"
+},
+"needs": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CustomerNeedConnection"
+},
+"number": {
+"type": "Float"
+},
+"parent": {
+"type": "Issue"
+},
+"previousIdentifiers": {
+"type": "String"
+},
+"priority": {
+"type": "Float"
+},
+"priorityLabel": {
+"type": "String"
+},
+"prioritySortOrder": {
+"type": "Float"
+},
+"project": {
+"type": "Project"
+},
+"projectMilestone": {
+"type": "ProjectMilestone"
+},
+"reactionData": {
+"type": "JSONObject"
+},
+"reactions": {
+"type": "Reaction"
+},
+"recurringIssueTemplate": {
+"type": "Template"
+},
+"relations": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueRelationConnection"
+},
+"releases": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ReleaseConnection"
+},
+"sharedAccess": {
+"type": "IssueSharedAccess"
+},
+"slaBreachesAt": {
+"type": "DateTime"
+},
+"slaHighRiskAt": {
+"type": "DateTime"
+},
+"slaMediumRiskAt": {
+"type": "DateTime"
+},
+"slaStartedAt": {
+"type": "DateTime"
+},
+"slaType": {
+"type": "String"
+},
+"snoozedBy": {
+"type": "User"
+},
+"snoozedUntilAt": {
+"type": "DateTime"
+},
+"sortOrder": {
+"type": "Float"
+},
+"sourceComment": {
+"type": "Comment"
+},
+"startedAt": {
+"type": "DateTime"
+},
+"startedTriageAt": {
+"type": "DateTime"
+},
+"state": {
+"type": "WorkflowState"
+},
+"stateHistory": {
+"args": [
+"after",
+"before",
+"first",
+"last"
+],
+"type": "IssueStateSpanConnection"
+},
+"subIssueSortOrder": {
+"type": "Float"
+},
+"subscribers": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeDisabled",
+"last",
+"orderBy"
+],
+"type": "UserConnection"
+},
+"syncedWith": {
+"type": "ExternalEntityInfo"
+},
+"team": {
+"type": "Team"
+},
+"title": {
+"type": "String"
+},
+"trashed": {
+"type": "Boolean"
+},
+"triagedAt": {
+"type": "DateTime"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+}
+},
+"IssueConnection": {
+"edges": {
+"type": "IssueEdge"
+},
+"nodes": {
+"type": "Issue"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"IssueFilter": {
+"accumulatedStateUpdatedAt": {
+"type": "NullableDateComparator"
+},
+"activity": {
+"type": "ActivityCollectionFilter"
+},
+"addedToCycleAt": {
+"type": "NullableDateComparator"
+},
+"addedToCyclePeriod": {
+"type": "CyclePeriodComparator"
+},
+"addedToProjectAt": {
+"type": "NullableDateComparator"
+},
+"ageTime": {
+"type": "NullableDurationComparator"
+},
+"and": {
+"type": "IssueFilter"
+},
+"archivedAt": {
+"type": "NullableDateComparator"
+},
+"assignee": {
+"type": "NullableUserFilter"
+},
+"attachments": {
+"type": "AttachmentCollectionFilter"
+},
+"autoArchivedAt": {
+"type": "NullableDateComparator"
+},
+"autoClosedAt": {
+"type": "NullableDateComparator"
+},
+"canceledAt": {
+"type": "NullableDateComparator"
+},
+"children": {
+"type": "IssueCollectionFilter"
+},
+"comments": {
+"type": "CommentCollectionFilter"
+},
+"completedAt": {
+"type": "NullableDateComparator"
+},
+"createdAt": {
+"type": "DateComparator"
+},
+"creator": {
+"type": "NullableUserFilter"
+},
+"customerCount": {
+"type": "NumberComparator"
+},
+"customerImportantCount": {
+"type": "NumberComparator"
+},
+"cycle": {
+"type": "NullableCycleFilter"
+},
+"cycleTime": {
+"type": "NullableDurationComparator"
+},
+"delegate": {
+"type": "NullableUserFilter"
+},
+"description": {
+"type": "NullableStringComparator"
+},
+"dueDate": {
+"type": "NullableTimelessDateComparator"
+},
+"estimate": {
+"type": "EstimateComparator"
+},
+"hasActiveAgentSessions": {
+"type": "RelationExistsComparator"
+},
+"hasBlockedByRelations": {
+"type": "RelationExistsComparator"
+},
+"hasBlockingRelations": {
+"type": "RelationExistsComparator"
+},
+"hasDismissedAgentSessions": {
+"type": "RelationExistsComparator"
+},
+"hasDuplicateRelations": {
+"type": "RelationExistsComparator"
+},
+"hasErroredAgentSessions": {
+"type": "RelationExistsComparator"
+},
+"hasMergedAgentPullRequests": {
+"type": "RelationExistsComparator"
+},
+"hasRelatedRelations": {
+"type": "RelationExistsComparator"
+},
+"hasSharedUsers": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedAssignees": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedLabels": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedProjects": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedRelatedIssues": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedSimilarIssues": {
+"type": "RelationExistsComparator"
+},
+"hasSuggestedTeams": {
+"type": "RelationExistsComparator"
+},
+"id": {
+"type": "IssueIDComparator"
+},
+"labels": {
+"type": "IssueLabelCollectionFilter"
+},
+"lastAppliedTemplate": {
+"type": "NullableTemplateFilter"
+},
+"leadTime": {
+"type": "NullableDurationComparator"
+},
+"needs": {
+"type": "CustomerNeedCollectionFilter"
+},
+"number": {
+"type": "NumberComparator"
+},
+"or": {
+"type": "IssueFilter"
+},
+"parent": {
+"type": "NullableIssueFilter"
+},
+"priority": {
+"type": "NullableNumberComparator"
+},
+"project": {
+"type": "NullableProjectFilter"
+},
+"projectMilestone": {
+"type": "NullableProjectMilestoneFilter"
+},
+"reactions": {
+"type": "ReactionCollectionFilter"
+},
+"recurringIssueTemplate": {
+"type": "NullableTemplateFilter"
+},
+"releases": {
+"type": "ReleaseCollectionFilter"
+},
+"searchableContent": {
+"type": "ContentComparator"
+},
+"sharedWith": {
+"type": "UserCollectionFilter"
+},
+"slaBreachesAt": {
+"type": "NullableDateComparator"
+},
+"slaStatus": {
+"type": "SlaStatusComparator"
+},
+"snoozedBy": {
+"type": "NullableUserFilter"
+},
+"snoozedUntilAt": {
+"type": "NullableDateComparator"
+},
+"sourceMetadata": {
+"type": "SourceMetadataComparator"
+},
+"startedAt": {
+"type": "NullableDateComparator"
+},
+"state": {
+"type": "WorkflowStateFilter"
+},
+"subscribers": {
+"type": "UserCollectionFilter"
+},
+"suggestions": {
+"type": "IssueSuggestionCollectionFilter"
+},
+"team": {
+"type": "TeamFilter"
+},
+"title": {
+"type": "StringComparator"
+},
+"triageTime": {
+"type": "NullableDurationComparator"
+},
+"triagedAt": {
+"type": "NullableDateComparator"
+},
+"triagedFromTeam": {
+"type": "NullableTeamFilter"
+},
+"updatedAt": {
+"type": "DateComparator"
+}
+},
+"IssueHistory": {
+"actor": {
+"type": "User"
+},
+"actorId": {
+"type": "String"
+},
+"actors": {
+"type": "User"
+},
+"addedLabelIds": {
+"type": "String"
+},
+"addedLabels": {
+"type": "IssueLabel"
+},
+"addedToReleaseIds": {
+"type": "String"
+},
+"addedToReleases": {
+"type": "Release"
+},
+"archived": {
+"type": "Boolean"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"attachment": {
+"type": "Attachment"
+},
+"attachmentId": {
+"type": "String"
+},
+"autoArchived": {
+"type": "Boolean"
+},
+"autoClosed": {
+"type": "Boolean"
+},
+"botActor": {
+"type": "ActorBot"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"customerNeedId": {
+"type": "String"
+},
+"descriptionUpdatedBy": {
+"type": "User"
+},
+"fromAssignee": {
+"type": "User"
+},
+"fromAssigneeId": {
+"type": "String"
+},
+"fromCycle": {
+"type": "Cycle"
+},
+"fromCycleId": {
+"type": "String"
+},
+"fromDelegate": {
+"type": "User"
+},
+"fromDueDate": {
+"type": "TimelessDate"
+},
+"fromEstimate": {
+"type": "Float"
+},
+"fromParent": {
+"type": "Issue"
+},
+"fromParentId": {
+"type": "String"
+},
+"fromPriority": {
+"type": "Float"
+},
+"fromProject": {
+"type": "Project"
+},
+"fromProjectId": {
+"type": "String"
+},
+"fromProjectMilestone": {
+"type": "ProjectMilestone"
+},
+"fromSlaBreached": {
+"type": "Boolean"
+},
+"fromSlaBreachesAt": {
+"type": "DateTime"
+},
+"fromSlaStartedAt": {
+"type": "DateTime"
+},
+"fromSlaType": {
+"type": "String"
+},
+"fromState": {
+"type": "WorkflowState"
+},
+"fromStateId": {
+"type": "String"
+},
+"fromTeam": {
+"type": "Team"
+},
+"fromTeamId": {
+"type": "String"
+},
+"fromTitle": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"issue": {
+"type": "Issue"
+},
+"issueImport": {
+"type": "IssueImport"
+},
+"relationChanges": {
+"type": "IssueRelationHistoryPayload"
+},
+"removedFromReleaseIds": {
+"type": "String"
+},
+"removedFromReleases": {
+"type": "Release"
+},
+"removedLabelIds": {
+"type": "String"
+},
+"removedLabels": {
+"type": "IssueLabel"
+},
+"toAssignee": {
+"type": "User"
+},
+"toAssigneeId": {
+"type": "String"
+},
+"toConvertedProject": {
+"type": "Project"
+},
+"toConvertedProjectId": {
+"type": "String"
+},
+"toCycle": {
+"type": "Cycle"
+},
+"toCycleId": {
+"type": "String"
+},
+"toDelegate": {
+"type": "User"
+},
+"toDueDate": {
+"type": "TimelessDate"
+},
+"toEstimate": {
+"type": "Float"
+},
+"toParent": {
+"type": "Issue"
+},
+"toParentId": {
+"type": "String"
+},
+"toPriority": {
+"type": "Float"
+},
+"toProject": {
+"type": "Project"
+},
+"toProjectId": {
+"type": "String"
+},
+"toProjectMilestone": {
+"type": "ProjectMilestone"
+},
+"toSlaBreached": {
+"type": "Boolean"
+},
+"toSlaBreachesAt": {
+"type": "DateTime"
+},
+"toSlaStartedAt": {
+"type": "DateTime"
+},
+"toSlaType": {
+"type": "String"
+},
+"toState": {
+"type": "WorkflowState"
+},
+"toStateId": {
+"type": "String"
+},
+"toTeam": {
+"type": "Team"
+},
+"toTeamId": {
+"type": "String"
+},
+"toTitle": {
+"type": "String"
+},
+"trashed": {
+"type": "Boolean"
+},
+"triageResponsibilityAutoAssigned": {
+"type": "Boolean"
+},
+"triageResponsibilityNotifiedUsers": {
+"type": "User"
+},
+"triageResponsibilityTeam": {
+"type": "Team"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"updatedDescription": {
+"type": "Boolean"
+}
+},
+"IssueHistoryConnection": {
+"edges": {
+"type": "IssueHistoryEdge"
+},
+"nodes": {
+"type": "IssueHistory"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"IssueLabel": {
+"archivedAt": {
+"type": "DateTime"
+},
+"children": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueLabelConnection"
+},
+"color": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"creator": {
+"type": "User"
+},
+"description": {
+"type": "String"
+},
+"groupType": {
+"type": "LabelGroupType"
+},
+"id": {
+"type": "ID"
+},
+"inheritedFrom": {
+"type": "IssueLabel"
+},
+"isGroup": {
+"type": "Boolean"
+},
+"issues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"lastAppliedAt": {
+"type": "DateTime"
+},
+"name": {
+"type": "String"
+},
+"organization": {
+"type": "Organization"
+},
+"parent": {
+"type": "IssueLabel"
+},
+"retiredBy": {
+"type": "User"
+},
+"team": {
+"type": "Team"
+},
+"updatedAt": {
+"type": "DateTime"
+}
+},
+"IssueLabelConnection": {
+"edges": {
+"type": "IssueLabelEdge"
+},
+"nodes": {
+"type": "IssueLabel"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"IssueRelation": {
+"archivedAt": {
+"type": "DateTime"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"id": {
+"type": "ID"
+},
+"issue": {
+"type": "Issue"
+},
+"relatedIssue": {
+"type": "Issue"
+},
+"type": {
+"type": "String"
+},
+"updatedAt": {
+"type": "DateTime"
+}
+},
+"IssueRelationConnection": {
+"edges": {
+"type": "IssueRelationEdge"
+},
+"nodes": {
+"type": "IssueRelation"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"IssueSharedAccess": {
+"disallowedIssueFields": {
+"type": "IssueSharedAccessDisallowedField"
+},
+"isShared": {
+"type": "Boolean"
+},
+"sharedWithCount": {
+"type": "Int"
+},
+"sharedWithUsers": {
+"type": "User"
+},
+"viewerHasOnlySharedAccess": {
+"type": "Boolean"
+}
+},
+"PageInfo": {
+"endCursor": {
+"type": "String"
+},
+"hasNextPage": {
+"type": "Boolean"
+},
+"hasPreviousPage": {
+"type": "Boolean"
+},
+"startCursor": {
+"type": "String"
+}
+},
+"Project": {
+"archivedAt": {
+"type": "DateTime"
+},
+"attachments": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectAttachmentConnection"
+},
+"autoArchivedAt": {
+"type": "DateTime"
+},
+"canceledAt": {
+"type": "DateTime"
+},
+"color": {
+"type": "String"
+},
+"comments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"completedAt": {
+"type": "DateTime"
+},
+"completedIssueCountHistory": {
+"type": "Float"
+},
+"completedScopeHistory": {
+"type": "Float"
+},
+"content": {
+"type": "String"
+},
+"convertedFromIssue": {
+"type": "Issue"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"creator": {
+"type": "User"
+},
+"description": {
+"type": "String"
+},
+"documentContent": {
+"type": "DocumentContent"
+},
+"documents": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "DocumentConnection"
+},
+"externalLinks": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "EntityExternalLinkConnection"
+},
+"favorite": {
+"type": "Favorite"
+},
+"frequencyResolution": {
+"type": "FrequencyResolutionType"
+},
+"health": {
+"type": "ProjectUpdateHealthType"
+},
+"healthUpdatedAt": {
+"type": "DateTime"
+},
+"history": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectHistoryConnection"
+},
+"icon": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"inProgressScopeHistory": {
+"type": "Float"
+},
+"initiativeToProjects": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "InitiativeToProjectConnection"
+},
+"initiatives": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "InitiativeConnection"
+},
+"integrationsSettings": {
+"type": "IntegrationsSettings"
+},
+"inverseRelations": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectRelationConnection"
+},
+"issueCountHistory": {
+"type": "Float"
+},
+"issues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"labelIds": {
+"type": "String"
+},
+"labels": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectLabelConnection"
+},
+"lastAppliedTemplate": {
+"type": "Template"
+},
+"lastUpdate": {
+"type": "ProjectUpdate"
+},
+"lead": {
+"type": "User"
+},
+"members": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeDisabled",
+"last",
+"orderBy"
+],
+"type": "UserConnection"
+},
+"microsoftTeamsChannelId": {
+"type": "String"
+},
+"name": {
+"type": "String"
+},
+"needs": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CustomerNeedConnection"
+},
+"priority": {
+"type": "Int"
+},
+"priorityLabel": {
+"type": "String"
+},
+"prioritySortOrder": {
+"type": "Float"
+},
+"progress": {
+"type": "Float"
+},
+"projectMilestones": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectMilestoneConnection"
+},
+"projectUpdateRemindersPausedUntilAt": {
+"type": "DateTime"
+},
+"projectUpdates": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectUpdateConnection"
+},
+"relations": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectRelationConnection"
+},
+"resourceCount": {
+"type": "Int"
+},
+"scope": {
+"type": "Float"
+},
+"scopeHistory": {
+"type": "Float"
+},
+"slackChannelId": {
+"type": "String"
+},
+"slackIssueComments": {
+"type": "Boolean"
+},
+"slackIssueStatuses": {
+"type": "Boolean"
+},
+"slackNewIssue": {
+"type": "Boolean"
+},
+"slugId": {
+"type": "String"
+},
+"sortOrder": {
+"type": "Float"
+},
+"startDate": {
+"type": "TimelessDate"
+},
+"startDateResolution": {
+"type": "DateResolutionType"
+},
+"startedAt": {
+"type": "DateTime"
+},
+"state": {
+"type": "String"
+},
+"status": {
+"type": "ProjectStatus"
+},
+"syncedWith": {
+"type": "ExternalEntityInfo"
+},
+"targetDate": {
+"type": "TimelessDate"
+},
+"targetDateResolution": {
+"type": "DateResolutionType"
+},
+"teams": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TeamConnection"
+},
+"trashed": {
+"type": "Boolean"
+},
+"updateReminderFrequency": {
+"type": "Float"
+},
+"updateReminderFrequencyInWeeks": {
+"type": "Float"
+},
+"updateRemindersDay": {
+"type": "Day"
+},
+"updateRemindersHour": {
+"type": "Float"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+}
+},
+"ProjectConnection": {
+"edges": {
+"type": "ProjectEdge"
+},
+"nodes": {
+"type": "Project"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"ProjectFilter": {
+"accessibleTeams": {
+"type": "TeamCollectionFilter"
+},
+"activityType": {
+"type": "StringComparator"
+},
+"and": {
+"type": "ProjectFilter"
+},
+"canceledAt": {
+"type": "NullableDateComparator"
+},
+"completedAt": {
+"type": "NullableDateComparator"
+},
+"completedProjectMilestones": {
+"type": "ProjectMilestoneCollectionFilter"
+},
+"createdAt": {
+"type": "DateComparator"
+},
+"creator": {
+"type": "UserFilter"
+},
+"customIdentifier": {
+"type": "NullableStringComparator"
+},
+"customerCount": {
+"type": "NumberComparator"
+},
+"customerImportantCount": {
+"type": "NumberComparator"
+},
+"hasBlockedByRelations": {
+"type": "RelationExistsComparator"
+},
+"hasBlockingRelations": {
+"type": "RelationExistsComparator"
+},
+"hasDependedOnByRelations": {
+"type": "RelationExistsComparator"
+},
+"hasDependsOnRelations": {
+"type": "RelationExistsComparator"
+},
+"hasRelatedRelations": {
+"type": "RelationExistsComparator"
+},
+"hasViolatedRelations": {
+"type": "RelationExistsComparator"
+},
+"health": {
+"type": "StringComparator"
+},
+"healthWithAge": {
+"type": "StringComparator"
+},
+"id": {
+"type": "EntityIdentifierIDComparator"
+},
+"initiatives": {
+"type": "InitiativeCollectionFilter"
+},
+"issues": {
+"type": "IssueCollectionFilter"
+},
+"labels": {
+"type": "ProjectLabelCollectionFilter"
+},
+"lastAppliedTemplate": {
+"type": "NullableTemplateFilter"
+},
+"lead": {
+"type": "NullableUserFilter"
+},
+"leadTeam": {
+"type": "NullableTeamFilter"
+},
+"members": {
+"type": "UserCollectionFilter"
+},
+"name": {
+"type": "StringComparator"
+},
+"needs": {
+"type": "CustomerNeedCollectionFilter"
+},
+"nextProjectMilestone": {
+"type": "ProjectMilestoneFilter"
+},
+"or": {
+"type": "ProjectFilter"
+},
+"priority": {
+"type": "NullableNumberComparator"
+},
+"projectMilestones": {
+"type": "ProjectMilestoneCollectionFilter"
+},
+"projectUpdates": {
+"type": "ProjectUpdatesCollectionFilter"
+},
+"roadmaps": {
+"type": "RoadmapCollectionFilter"
+},
+"searchableContent": {
+"type": "ContentComparator"
+},
+"slugId": {
+"type": "StringComparator"
+},
+"startDate": {
+"type": "NullableDateComparator"
+},
+"startedAt": {
+"type": "NullableDateComparator"
+},
+"state": {
+"type": "StringComparator"
+},
+"status": {
+"type": "ProjectStatusFilter"
+},
+"targetDate": {
+"type": "NullableDateComparator"
+},
+"updatedAt": {
+"type": "DateComparator"
+}
+},
+"ProjectStatus": {
+"archivedAt": {
+"type": "DateTime"
+},
+"color": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"description": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"indefinite": {
+"type": "Boolean"
+},
+"name": {
+"type": "String"
+},
+"position": {
+"type": "Float"
+},
+"type": {
+"type": "ProjectStatusType"
+},
+"updatedAt": {
+"type": "DateTime"
+}
+},
+"ProjectUpdate": {
+"archivedAt": {
+"type": "DateTime"
+},
+"body": {
+"type": "String"
+},
+"commentCount": {
+"type": "Int"
+},
+"comments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"diff": {
+"type": "JSONObject"
+},
+"diffMarkdown": {
+"type": "String"
+},
+"editedAt": {
+"type": "DateTime"
+},
+"health": {
+"type": "ProjectUpdateHealthType"
+},
+"id": {
+"type": "ID"
+},
+"isDiffHidden": {
+"type": "Boolean"
+},
+"isStale": {
+"type": "Boolean"
+},
+"project": {
+"type": "Project"
+},
+"reactionData": {
+"type": "JSONObject"
+},
+"reactions": {
+"type": "Reaction"
+},
+"shortSummary": {
+"type": "String"
+},
+"slugId": {
+"type": "String"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+},
+"user": {
+"type": "User"
+}
+},
+"ProjectUpdateConnection": {
+"edges": {
+"type": "ProjectUpdateEdge"
+},
+"nodes": {
+"type": "ProjectUpdate"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"ProjectUpdateFilter": {
+"and": {
+"type": "ProjectUpdateFilter"
+},
+"createdAt": {
+"type": "DateComparator"
+},
+"id": {
+"type": "IDComparator"
+},
+"or": {
+"type": "ProjectUpdateFilter"
+},
+"project": {
+"type": "ProjectFilter"
+},
+"reactions": {
+"type": "ReactionCollectionFilter"
+},
+"updatedAt": {
+"type": "DateComparator"
+},
+"user": {
+"type": "UserFilter"
+}
+},
+"Query": {
+"comments": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CommentConnection"
+},
+"document": {
+"args": [
+"id"
+],
+"type": "Document"
+},
+"documents": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy",
+"sort"
+],
+"type": "DocumentConnection"
+},
+"issue": {
+"args": [
+"id"
+],
+"type": "Issue"
+},
+"issues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy",
+"sort"
+],
+"type": "IssueConnection"
+},
+"project": {
+"args": [
+"id"
+],
+"type": "Project"
+},
+"projectUpdate": {
+"args": [
+"id",
+"projectId"
+],
+"type": "ProjectUpdate"
+},
+"projectUpdates": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ProjectUpdateConnection"
+},
+"projects": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy",
+"sort"
+],
+"type": "ProjectConnection"
+},
+"team": {
+"args": [
+"id"
+],
+"type": "Team"
+},
+"teams": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TeamConnection"
+},
+"users": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeDisabled",
+"last",
+"orderBy",
+"sort"
+],
+"type": "UserConnection"
+}
+},
+"Release": {
+"id": {
+"type": "ID"
+}
+},
+"Team": {
+"activeCycle": {
+"type": "Cycle"
+},
+"aiDiscussionSummariesEnabled": {
+"type": "Boolean"
+},
+"aiThreadSummariesEnabled": {
+"type": "Boolean"
+},
+"allMembersCanJoin": {
+"type": "Boolean"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"autoArchivePeriod": {
+"type": "Float"
+},
+"autoCloseChildIssues": {
+"type": "Boolean"
+},
+"autoCloseParentIssues": {
+"type": "Boolean"
+},
+"autoClosePeriod": {
+"type": "Float"
+},
+"autoCloseStateId": {
+"type": "String"
+},
+"color": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"cycleCalenderUrl": {
+"type": "String"
+},
+"cycleCooldownTime": {
+"type": "Float"
+},
+"cycleDuration": {
+"type": "Float"
+},
+"cycleIssueAutoAssignCompleted": {
+"type": "Boolean"
+},
+"cycleIssueAutoAssignStarted": {
+"type": "Boolean"
+},
+"cycleLockToActive": {
+"type": "Boolean"
+},
+"cycleStartDay": {
+"type": "Float"
+},
+"cycles": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "CycleConnection"
+},
+"cyclesEnabled": {
+"type": "Boolean"
+},
+"defaultIssueEstimate": {
+"type": "Float"
+},
+"defaultIssueState": {
+"type": "WorkflowState"
+},
+"defaultProjectTemplate": {
+"type": "Template"
+},
+"defaultTemplateForMembers": {
+"type": "Template"
+},
+"defaultTemplateForMembersId": {
+"type": "String"
+},
+"defaultTemplateForNonMembers": {
+"type": "Template"
+},
+"defaultTemplateForNonMembersId": {
+"type": "String"
+},
+"description": {
+"type": "String"
+},
+"displayName": {
+"type": "String"
+},
+"draftWorkflowState": {
+"type": "WorkflowState"
+},
+"gitAutomationStates": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "GitAutomationStateConnection"
+},
+"groupIssueHistory": {
+"type": "Boolean"
+},
+"icon": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"inheritIssueEstimation": {
+"type": "Boolean"
+},
+"inheritWorkflowStatuses": {
+"type": "Boolean"
+},
+"initiativesEnabled": {
+"type": "Boolean"
+},
+"integrationsSettings": {
+"type": "IntegrationsSettings"
+},
+"inviteHash": {
+"type": "String"
+},
+"issueCount": {
+"args": [
+"includeArchived"
+],
+"type": "Int"
+},
+"issueEstimationAllowZero": {
+"type": "Boolean"
+},
+"issueEstimationExtended": {
+"type": "Boolean"
+},
+"issueEstimationType": {
+"type": "String"
+},
+"issueOrderingNoPriorityFirst": {
+"type": "Boolean"
+},
+"issueSortOrderDefaultToBottom": {
+"type": "Boolean"
+},
+"issues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeSubTeams",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"key": {
+"type": "String"
+},
+"labels": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueLabelConnection"
+},
+"ledInitiativeCount": {
+"type": "Int"
+},
+"loops": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "WorkflowDefinitionConnection"
+},
+"markedAsDuplicateWorkflowState": {
+"type": "WorkflowState"
+},
+"members": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeDisabled",
+"last",
+"orderBy",
+"sort"
+],
+"type": "UserConnection"
+},
+"membership": {
+"args": [
+"userId"
+],
+"type": "TeamMembership"
+},
+"memberships": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TeamMembershipConnection"
+},
+"mergeWorkflowState": {
+"type": "WorkflowState"
+},
+"mergeableWorkflowState": {
+"type": "WorkflowState"
+},
+"name": {
+"type": "String"
+},
+"organization": {
+"type": "Organization"
+},
+"parent": {
+"type": "Team"
+},
+"pinnedResources": {
+"type": "TeamPinnedResource"
+},
+"private": {
+"type": "Boolean"
+},
+"projects": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"includeSubTeams",
+"last",
+"orderBy",
+"sort"
+],
+"type": "ProjectConnection"
+},
+"releasePipelines": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "ReleasePipelineConnection"
+},
+"requirePriorityToLeaveTriage": {
+"type": "Boolean"
+},
+"resourceSections": {
+"type": "TeamResourceSection"
+},
+"retiredAt": {
+"type": "DateTime"
+},
+"reviewWorkflowState": {
+"type": "WorkflowState"
+},
+"scimGroupName": {
+"type": "String"
+},
+"scimManaged": {
+"type": "Boolean"
+},
+"securitySettings": {
+"type": "JSONObject"
+},
+"setIssueSortOrderOnStateChange": {
+"type": "String"
+},
+"slackIssueComments": {
+"type": "Boolean"
+},
+"slackIssueStatuses": {
+"type": "Boolean"
+},
+"slackNewIssue": {
+"type": "Boolean"
+},
+"startWorkflowState": {
+"type": "WorkflowState"
+},
+"states": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "WorkflowStateConnection"
+},
+"templates": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TemplateConnection"
+},
+"timezone": {
+"type": "String"
+},
+"triageEnabled": {
+"type": "Boolean"
+},
+"triageIssueState": {
+"type": "WorkflowState"
+},
+"triageResponsibility": {
+"type": "TriageResponsibility"
+},
+"upcomingCycleCount": {
+"type": "Float"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"viewerCanJoin": {
+"type": "Boolean"
+},
+"viewerCanLeave": {
+"type": "Boolean"
+},
+"viewerMembership": {
+"type": "TeamMembership"
+},
+"visibility": {
+"type": "TeamVisibility"
+},
+"webhooks": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "WebhookConnection"
+}
+},
+"TeamConnection": {
+"edges": {
+"type": "TeamEdge"
+},
+"nodes": {
+"type": "Team"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"User": {
+"active": {
+"type": "Boolean"
+},
+"admin": {
+"type": "Boolean"
+},
+"app": {
+"type": "Boolean"
+},
+"archivedAt": {
+"type": "DateTime"
+},
+"assignedIssues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"avatarBackgroundColor": {
+"type": "String"
+},
+"avatarUrl": {
+"type": "String"
+},
+"calendarHash": {
+"type": "String"
+},
+"canAccessAnyPublicTeam": {
+"type": "Boolean"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"createdIssueCount": {
+"type": "Int"
+},
+"createdIssues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"delegatedIssues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"description": {
+"type": "String"
+},
+"disableReason": {
+"type": "String"
+},
+"displayName": {
+"type": "String"
+},
+"drafts": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "DraftConnection"
+},
+"email": {
+"type": "String"
+},
+"gitHubUserId": {
+"type": "String"
+},
+"guest": {
+"type": "Boolean"
+},
+"id": {
+"type": "ID"
+},
+"initials": {
+"type": "String"
+},
+"inviteHash": {
+"type": "String"
+},
+"isAssignable": {
+"type": "Boolean"
+},
+"isMe": {
+"type": "Boolean"
+},
+"isMentionable": {
+"type": "Boolean"
+},
+"lastSeen": {
+"type": "DateTime"
+},
+"name": {
+"type": "String"
+},
+"organization": {
+"type": "Organization"
+},
+"owner": {
+"type": "Boolean"
+},
+"statusEmoji": {
+"type": "String"
+},
+"statusLabel": {
+"type": "String"
+},
+"statusUntilAt": {
+"type": "DateTime"
+},
+"supportsAgentSessions": {
+"args": [
+"forCurrentUser"
+],
+"type": "Boolean"
+},
+"teamMemberships": {
+"args": [
+"after",
+"before",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TeamMembershipConnection"
+},
+"teams": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "TeamConnection"
+},
+"timezone": {
+"type": "String"
+},
+"title": {
+"type": "String"
+},
+"updatedAt": {
+"type": "DateTime"
+},
+"url": {
+"type": "String"
+}
+},
+"UserConnection": {
+"edges": {
+"type": "UserEdge"
+},
+"nodes": {
+"type": "User"
+},
+"pageInfo": {
+"type": "PageInfo"
+}
+},
+"WorkflowState": {
+"archivedAt": {
+"type": "DateTime"
+},
+"color": {
+"type": "String"
+},
+"createdAt": {
+"type": "DateTime"
+},
+"description": {
+"type": "String"
+},
+"id": {
+"type": "ID"
+},
+"inheritedFrom": {
+"type": "WorkflowState"
+},
+"issues": {
+"args": [
+"after",
+"before",
+"filter",
+"first",
+"includeArchived",
+"last",
+"orderBy"
+],
+"type": "IssueConnection"
+},
+"name": {
+"type": "String"
+},
+"position": {
+"type": "Float"
+},
+"team": {
+"type": "Team"
+},
+"type": {
+"type": "String"
+},
+"updatedAt": {
+"type": "DateTime"
+}
+}
+}
