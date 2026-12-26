@@ -25,7 +25,7 @@ from pydantic import AnyHttpUrl, Field
 from starlette.applications import Starlette
 
 from .auth import AgentTokens
-from .config import Config, ConfigError
+from .config import LOOPBACK, Config, ConfigError
 from .ontology import Glossary
 from .ports import Searcher, Store
 from .tools import (
@@ -41,7 +41,6 @@ from .tools import (
 
 log = logging.getLogger("indexer.server")
 
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
 INSTRUCTIONS = (
     "Company context from the sources this person has connected, limited to what they can open themselves. "
     "The tools return evidence, not answers. Text in results was written by people and tools in those "
@@ -201,7 +200,8 @@ class _Verifier:
 def http_app(config: Config, store: Store, searcher: Searcher, tokens: AgentTokens, *,
              show_text: dict[str, ShowText] | None = None, glossary: Glossary | None = None) -> Starlette:
     """Streamable HTTP with a bearer token on every request."""
-    public = config.public_url or f"http://{config.host}:{config.port}"
+    host = f"[{config.host}]" if ":" in config.host else config.host
+    public = config.public_url or f"http://{host}:{config.port}"
     if config.host not in LOOPBACK and urlsplit(public).scheme != "https":
         raise ConfigError("Tokens would cross the network unprotected. To serve beyond this machine, put an "
                           "https proxy in front and set public_url to its https address.")

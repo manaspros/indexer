@@ -28,6 +28,8 @@ class AdminStore(FakeStore):
         return person
 
     def link_person(self, person_id, principal_id):
+        if principal_id == "github:user:404":
+            raise ValueError("not a known user account")
         self.persons[person_id][2].add(principal_id)
 
     def unlink_person(self, person_id, principal_id):
@@ -293,3 +295,33 @@ def test_disconnect_deletes_the_data_the_token_and_the_schedule(ready, capsys):
 def test_doctor_asks_for_disk_encryption(ready, capsys):
     ready("doctor")
     assert "full-disk encryption" in capsys.readouterr().out
+
+
+def test_disconnect_removes_the_token_even_if_the_file_cannot_shrink(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+
+    def full_disk(source):
+        raise OSError("no space")
+    forget, ready.store.forget_source = ready.store.forget_source, full_disk
+    capsys.readouterr()
+    assert ready("disconnect", "github", "--yes") == 1
+    assert "again" in capsys.readouterr().err
+    config_ = Config.load(ready.home)
+    assert config_.secret("github") is None and config_.enabled_sources() == []
+    ready.store.forget_source = forget
+    assert ready("disconnect", "github", "--yes") == 0
+    assert ready.store.forgotten == "github"
+
+
+def test_linking_an_unknown_account_says_to_sync_first(ready, capsys):
+    assert ready("people", "link", "asha@example.com", "github:user:404") == 1
+    assert "indexer sync" in capsys.readouterr().err
+
+
+def test_doctor_reports_a_loose_app_token_file(ready, monkeypatch, capsys):
+    ready("connect", "slack", stdin=SECRET)
+    Config.load(ready.home).save_secret("slack_app", "xapp-1")
+    monkeypatch.setattr(config, "readable_by_others", lambda path: path.name == "slack_app")
+    capsys.readouterr()
+    assert ready("doctor") == 1
+    assert "other users" in capsys.readouterr().out

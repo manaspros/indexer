@@ -25,7 +25,8 @@ log = logging.getLogger("indexer.sync")
 
 FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
-LEASE = timedelta(minutes=10)       # renewed with every batch
+LEASE = timedelta(minutes=2)
+HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
 EMBED_BATCH = 256
 
 SCHEMA = """
@@ -122,6 +123,9 @@ class Scheduler:
         for thread in self._threads:
             thread.join(timeout)
         self._threads.clear()
+        with self._db() as db:      # for jobs still blocked on a source; they stop at their next batch
+            db.execute("UPDATE sync_jobs SET lease_owner = NULL, lease_until = 0 WHERE lease_owner = ?",
+                       (self._owner,))
 
     def _loop(self, source: str, kind: str) -> None:
         while not self._stop.is_set():
@@ -137,10 +141,11 @@ class Scheduler:
         if not self._claim(source, kind, force):
             return None
         try:
-            if kind == "embed":
-                self._embed(source, kind)
-            else:
-                self._sync(source, kind)
+            with self._heartbeat(source, kind):
+                if kind == "embed":
+                    self._embed(source, kind)
+                else:
+                    self._sync(source, kind)
         except _Stopped:
             self._release(source, kind)
             return False
@@ -155,8 +160,8 @@ class Scheduler:
         return True
 
     def _slot(self, kind: str) -> datetime:
-        """The fixed time this run was due. Callers see it, so it must not show how late or long a run was:
-        both depend on activity in channels they cannot open."""
+        """The fixed time this run was due. Callers see it, so it leaves out how late or long the run was:
+        both depend on activity in channels they cannot open. When it changes can still hint at that."""
         every = self._every[kind].total_seconds() or 1.0
         return datetime.fromtimestamp(self._clock().timestamp() // every * every, UTC)
 
@@ -164,8 +169,11 @@ class Scheduler:
         for batch in self._batches(source, kind):
             if batch.source != source:
                 raise ValueError("batch from another source")
+            # Another process may have disconnected the source since the last batch. A fresh lease also
+            # keeps it from doing so until this batch is stored.
+            if not self._renew(source, kind):
+                raise _Stopped
             self._store.apply(batch)
-            self._renew(source, kind)
             if self._stop.is_set():
                 raise _Stopped
 
@@ -186,8 +194,7 @@ class Scheduler:
             if before is not None and waiting >= before:
                 raise RuntimeError("embedding makes no progress")
             before = waiting
-            self._renew(source, kind)
-            if self._stop.is_set():
+            if not self._renew(source, kind) or self._stop.is_set():
                 raise _Stopped
 
     # Reporting
@@ -230,11 +237,32 @@ class Scheduler:
                  "source": source, "kind": kind, "force": force})
             return taken.rowcount == 1
 
-    def _renew(self, source: str, kind: str) -> None:
+    @contextmanager
+    def _heartbeat(self, source: str, kind: str) -> Iterator[None]:
+        """Keep the lease while one step takes long: a quiet event stream, or a wait on a rate limit."""
+        done = threading.Event()
+
+        def beat() -> None:
+            while not done.wait(HEARTBEAT):
+                try:
+                    self._renew(source, kind)
+                except sqlite3.Error as error:
+                    log.warning("%s %s lease: %s", source, kind, describe_error(error))
+        thread = threading.Thread(target=beat, daemon=True, name=f"lease-{source}-{kind}")
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
+    def _renew(self, source: str, kind: str) -> bool:
+        """False if the job is no longer ours."""
         with self._db() as db:
-            db.execute("""UPDATE sync_jobs SET lease_until = ?
+            renewed = db.execute("""UPDATE sync_jobs SET lease_until = ?
                           WHERE source = ? AND kind = ? AND lease_owner = ?""",
                        ((self._clock() + LEASE).timestamp(), source, kind, self._owner))
+            return renewed.rowcount == 1
 
     def _release(self, source: str, kind: str) -> None:
         with self._db() as db:

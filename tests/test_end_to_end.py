@@ -1,10 +1,15 @@
 """A fake source through the real scheduler, store, indexes, tools and MCP server."""
+import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import anyio
 import pytest
-from mcp import Client
+from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
+from indexer import cli
 from indexer.app import build
 from indexer.auth import AgentTokens
 from indexer.config import Config
@@ -125,6 +130,15 @@ def test_channel_names_show_only_to_people_in_the_channel(company):
     assert "leads" not in text(company.ben) and "C2" not in text(company.ben)
 
 
+@pytest.mark.xfail(reason="needs the store to leave channel references out of the indexed text")
+def test_searching_for_a_hidden_channel_id_is_like_searching_for_a_made_up_one(company):
+    def answer(term):
+        page = company.ask(company.ben, "search_context", {"queries": [], "exact": [term]}, ALL
+                           ).structured_content
+        return [r["ref"] for r in page["results"]], page["next_offset"]
+    assert answer("C2") == answer("C9")
+
+
 def test_forbidden_and_unknown_look_the_same_in_every_tool(company):
     for tool, name in (("read_source", "ref"), ("get_entity", "entity"), ("get_history", "entity")):
         hidden = company.ask(company.ben, tool, {name: "slack:msg:C2/1"}, ALL)
@@ -171,3 +185,55 @@ def test_agent_grant_by_source_and_by_named_container(company):
     assert company.found(company.asha, "retry", Grant(sources=frozenset({"github"}))) == set()
     assert "slack:msg:C2/1" in company.found(company.asha, "zebra", Grant(containers=frozenset({LEADS})))
     assert company.found(company.ben, "zebra", Grant(containers=frozenset({LEADS}))) == set()
+
+
+def test_the_printed_command_works_as_a_real_local_process(tmp_path, capsys):
+    """What an MCP client does: start `indexer serve --stdio` and talk to it over its pipes."""
+    company = Company(tmp_path)
+    company.app.close()
+    company.config.save()
+    assert cli.main(["--home", str(tmp_path), "agent", "add", "x", "--person", "asha@example.com"]) == 0
+    agent_id = company.tokens.list()[-1].id
+    printed = capsys.readouterr().out
+    assert agent_id in printed
+    client_settings = json.loads(printed[printed.index("{"):])
+    server = StdioServerParameters(**client_settings["mcpServers"]["company-context"])
+
+    async def main():
+        async with Client(stdio_client(server)) as client:
+            return await client.call_tool("search_context", {"queries": ["retry"]})
+    result = anyio.run(main)
+    assert {r["ref"] for r in result.structured_content["results"]} == PUBLIC
+
+
+class WordEmbedder:
+    name, dim = "words", 8
+
+    def documents(self, texts):
+        return [self.query(text) for text in texts]
+
+    def query(self, text):
+        return [1.0 + sum(word.count(c) for word in text.lower().split()) for c in "aeioutrs"]
+
+
+def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_when_off(company):
+    company.app.close()
+    app = build(company.config, embedder=WordEmbedder())
+    scheduler = Scheduler(company.config.db_path, app.store, {"slack": lambda: company.slack},
+                          embed_pending=app.embed_pending)
+    assert scheduler.run_once() is True     # text stored while it was off was waiting in the queue
+    app.close()
+
+    def vectors():
+        with closing(sqlite3.connect(company.config.db_path)) as db:
+            return db.execute("SELECT count(*) FROM dense_chunks").fetchone()[0]
+    assert vectors() == 3
+    company.app = build(company.config)     # switched off again
+    company.app.store.forget_source("slack")
+    assert vectors() == 0
+
+
+def test_the_administrator_can_list_container_ids(company, capsys):
+    company.config.save()
+    assert cli.main(["--home", str(company.config.home), "containers"]) == 0
+    assert f"{LEADS}  channel  leads  private" in capsys.readouterr().out
