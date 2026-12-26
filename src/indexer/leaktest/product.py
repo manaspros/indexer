@@ -2,11 +2,17 @@
 
 --target indexer.leaktest.product:direct    store and search, in process
 --target indexer.leaktest.product:over_mcp  the MCP server, with agent tokens and every tool switched on
+--target indexer.leaktest.product:over_http the same over HTTP, on a port of this machine
 """
 from __future__ import annotations
 
+import socket
 import tempfile
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -102,3 +108,77 @@ class _OverMcp(McpTarget):
 
 def over_mcp() -> McpTarget:
     return _OverMcp()
+
+
+class _HttpInstallation(_Installation):
+    """Also serves the product, as `indexer serve` does."""
+    url = ""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.running: tuple[Any, threading.Thread] | None = None
+
+    def open(self, rules: AdminRules, clock: Callable[[], datetime],
+             crash: CrashingIndex) -> tuple[Store, Searcher]:
+        self.stop()
+        opened = super().open(rules, clock, crash)
+        self._serve()
+        return opened
+
+    def _serve(self) -> None:
+        import uvicorn
+
+        assert self.app is not None
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.app.config.port = listener.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.app.config.port}/mcp"
+        server = uvicorn.Server(uvicorn.Config(self.app.http(self.tokens), log_config=None, access_log=False))
+        thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
+        thread.start()
+        while not server.started:
+            if not thread.is_alive():
+                raise RuntimeError("the HTTP server did not start")
+            time.sleep(0.01)
+        self.running = server, thread
+
+    def stop(self) -> None:
+        if self.running is not None:
+            server, thread = self.running
+            server.should_exit = True
+            thread.join(timeout=10)
+            self.running = None
+
+
+@asynccontextmanager
+async def _signed_in(url: str, token: str) -> AsyncIterator[Any]:
+    import httpx2  # what the mcp client is built on
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with (httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, trust_env=False,
+                                   timeout=60) as http,
+                streamable_http_client(url, http_client=http) as streams):
+        yield streams
+
+
+class _OverHttp(McpTarget):
+    def __init__(self) -> None:
+        self.installation = _HttpInstallation()
+        super().__init__(self._server_for, TOOLS, ProductTarget(self.installation.open),
+                         "indexer, MCP server over HTTP")
+
+    def _server_for(self, identity: Identity) -> Any:
+        # Over HTTP only the token can narrow an agent's sources.
+        grant, only = identity.grant or Grant(private=True), identity.session_sources
+        if only is not None:
+            grant = replace(grant, sources=only if grant.sources is None else only & grant.sources)
+        session = self.installation.sign_in(replace(identity, grant=grant))
+        return session and _signed_in(self.installation.url, session[0])
+
+    def close(self) -> None:
+        self._hang_up()
+        self.installation.stop()
+        super().close()
+
+
+def over_http() -> McpTarget:
+    return _OverHttp()
