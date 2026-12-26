@@ -21,7 +21,7 @@ from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import Grant
-from .sync import Scheduler, describe_error, forget_jobs
+from .sync import Scheduler, database_problem, describe_error, forget_jobs
 
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
 
@@ -53,7 +53,7 @@ def make_scheduler(app: App) -> Scheduler:
     factories = {source: factory(source) for source in config.enabled_sources()}
     listening = {"slack"} & set(factories) if config.secret("slack_app") else set()
     return Scheduler(
-        config.db_path, app.store, factories, listen=listening, embed_pending=app.embed_pending,
+        config.db_path, app.store, factories, listen=listening, embed=app.embed,
         content_every=timedelta(minutes=config.content_minutes),
         access_every=timedelta(minutes=config.access_minutes),
         max_age_restricted=config.max_age_restricted, max_age_members=config.max_age_members)
@@ -547,6 +547,14 @@ def main(argv: list[str] | None = None) -> int:
         print(error, file=sys.stderr)
     except KeyboardInterrupt:
         return 130
+    except sqlite3.Error as error:
+        if problem := database_problem(error):
+            busy = "is busy" in problem
+            print(f"{problem[0].upper()}{problem[1:]}. " + (
+                "Wait a minute and run this again, or stop `indexer serve` first." if busy
+                else f"The file is {args.home / 'index.db'}."), file=sys.stderr)
+        else:
+            print(f"Unexpected database error: {describe_error(error)}.", file=sys.stderr)
     except Exception as error:
         # Messages can hold tokens, URLs and private names.
         print(f"Unexpected error: {describe_error(error)}. `indexer doctor` checks the setup.",

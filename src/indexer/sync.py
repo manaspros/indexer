@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .auth import utc_now
+from .dense import EmbedReport
 from .models import SyncBatch
 from .ports import Connector, Store
 
@@ -61,7 +62,7 @@ class JobStatus:
 class Scheduler:
     def __init__(self, path: Path, store: Store, connectors: Mapping[str, Callable[[], Connector]], *,
                  listen: Iterable[str] = (),
-                 embed_pending: Callable[[int], int] | None = None,
+                 embed: Callable[[int], EmbedReport] | None = None,
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
                  sweep_every: timedelta = timedelta(days=1),
@@ -75,7 +76,7 @@ class Scheduler:
         self._connectors = dict(connectors)
         self._built: dict[str, Connector] = {}
         self._build_lock = threading.Lock()
-        self._embed_pending = embed_pending
+        self._embed_batch = embed
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
                        "listen": timedelta(0), "sweep": sweep_every}
         self._limits = {"restricted": max_age_restricted, "members": max_age_members}
@@ -89,7 +90,7 @@ class Scheduler:
         self._jobs = [(source, kind) for kind in ("access", "content") for source in self._connectors]
         self._jobs += [(source, "sweep") for source in self._connectors]
         self._jobs += [(source, "listen") for source in listen]
-        if embed_pending is not None:
+        if embed is not None:
             self._jobs.append(("local", "embed"))
         with self._db() as db:
             db.execute(SCHEMA)
@@ -194,12 +195,11 @@ class Scheduler:
         return connector.access(sweep=kind == "sweep")
 
     def _embed(self, source: str, kind: str) -> None:
-        assert self._embed_pending is not None
-        before: int | None = None
-        while (waiting := self._embed_pending(EMBED_BATCH)) > 0:
-            if before is not None and waiting >= before:
-                raise RuntimeError("embedding makes no progress")
-            before = waiting
+        assert self._embed_batch is not None
+        # The queue can grow meanwhile: an import may add text faster than the model reads it.
+        while (report := self._embed_batch(EMBED_BATCH)).remaining > 0:
+            if report.embedded == 0:
+                raise EmbeddingStuck
             if not self._renew(source, kind) or self._stop.is_set():
                 raise _Stopped
 
@@ -326,12 +326,32 @@ def forget_jobs(path: Path, source: str) -> bool:
         return not busy
 
 
+class EmbeddingStuck(RuntimeError):
+    """Chunks are waiting and none could be embedded: the model is failing."""
+
+
 class _Stopped(Exception):
     """The scheduler was asked to stop part-way through a job. Not a failure."""
 
 
+def database_problem(error: sqlite3.Error) -> str | None:
+    """A common database failure in plain words."""
+    return {
+        sqlite3.SQLITE_BUSY: "the index is busy, because another indexer process is writing to it",
+        sqlite3.SQLITE_LOCKED: "the index is busy, because another indexer process is writing to it",
+        sqlite3.SQLITE_FULL: "the disk is full",
+        sqlite3.SQLITE_READONLY: "the index file cannot be written to",
+        sqlite3.SQLITE_CANTOPEN: "the index file cannot be opened",
+        sqlite3.SQLITE_IOERR: "the disk failed to read or write the index file",
+        sqlite3.SQLITE_CORRUPT: "the index file is damaged",
+        sqlite3.SQLITE_NOTADB: "the index file is damaged",
+    }.get(getattr(error, "sqlite_errorcode", 0) & 0xFF)
+
+
 def describe_error(error: Exception) -> str:
-    """Messages can hold tokens, URLs and private names, so keep only the type and HTTP status."""
+    """Messages can hold tokens, URLs and private names, so keep only the type and status."""
+    if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
+        return reason
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
 

@@ -92,11 +92,14 @@ class Config:
     @classmethod
     def create(cls, home: Path) -> Config:
         """Load the settings in `home`, or write new ones."""
-        if (home / "config.toml").exists():
-            return cls.load(home)
         home.mkdir(parents=True, exist_ok=True)
         # The index holds everything every person can read, so the whole folder is private.
         restrict(home)
+        if readable_by_others(home):    # Windows keeps rights given to others by name
+            raise ConfigError(f"{home} can be opened by other users of this machine, and the index would "
+                              "be too. Remove their access, or choose a new folder with --home.")
+        if (home / "config.toml").exists():
+            return cls.load(home)
         config = cls(home, server_id=secrets.token_hex(16))
         config.save()
         return config

@@ -66,6 +66,15 @@ class FakeStore:
         return [k for k in self.link_list if item_id in (k.src, k.dst)
                 and all(self._can(scope, i) for i in (k.src, k.dst, *k.evidence))]
 
+    def links_among(self, scope, item_ids, rels):
+        self.batched = getattr(self, "batched", 0) + 1
+        found = [k for i in item_ids for k in self.links(scope, i) if k.rel in rels]
+        return list(dict.fromkeys(found))
+
+    def with_replies(self, scope, item_ids):
+        return {i for i in item_ids if self._can(scope, i)
+                and any(o.thread_id == i and o.id != i and self._can(scope, o.id) for o in self.all.values())}
+
     def changes(self, scope, item_id):
         return [c for c in self.change_list if c.item_id == item_id and self._can(scope, item_id)]
 

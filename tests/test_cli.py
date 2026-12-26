@@ -1,5 +1,7 @@
 import io
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -352,3 +354,17 @@ def test_disconnecting_again_says_it_was_not_connected(ready, capsys):
     capsys.readouterr()
     assert ready("disconnect", "github", "--yes") == 0
     assert "was not connected" in capsys.readouterr().out
+
+
+def test_a_busy_index_is_explained(ready, monkeypatch, capsys):
+    home = ready.home / "index.db"
+    with closing(sqlite3.connect(home, isolation_level=None)) as holder, \
+            closing(sqlite3.connect(home, timeout=0)) as other:
+        holder.execute("BEGIN IMMEDIATE")
+
+        def blocked(config):
+            other.execute("CREATE TABLE x (y)")
+        monkeypatch.setattr(cli, "build", blocked)
+        assert ready("status") == 1
+    err = capsys.readouterr().err
+    assert "index is busy" in err and "OperationalError" not in err

@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from indexer.dense import EmbedReport
 from indexer.models import SyncBatch
 from indexer.sync import Scheduler, forget_jobs
 
@@ -252,19 +253,18 @@ def test_a_crashed_process_frees_its_job_after_the_lease(tmp_path, store, clock,
 
 
 def test_embedding_drains_the_queue_and_reports_failure(tmp_path, store, clock, slack):
-    waiting = [5, 2, 0]
-    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: waiting.pop(0))
+    waiting = [5, 9, 0]         # it may grow: an import can add text faster than the model reads it
+    scheduler = make(tmp_path, store, clock, slack, embed=lambda limit: EmbedReport(4, waiting.pop(0)))
     scheduler.run_due()
     assert waiting == []
     assert row(scheduler, "local", "embed").last_success == START
 
 
 def test_embedding_that_makes_no_progress_stops(tmp_path, store, clock, slack):
-    calls = []
-    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: calls.append(1) or 7)
+    reports = [EmbedReport(3, 7), EmbedReport(0, 7, "TimeoutError")]
+    scheduler = make(tmp_path, store, clock, slack, embed=lambda limit: reports.pop(0))
     scheduler.run_due()
-    assert len(calls) == 2
-    assert row(scheduler, "local", "embed").failures == 1
+    assert reports == [] and row(scheduler, "local", "embed").failures == 1
 
 
 def test_run_once_ignores_the_schedule_and_can_pick_a_source(tmp_path, store, clock, slack):
