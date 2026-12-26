@@ -32,15 +32,26 @@ MAX_QUERY_TERMS = 64        # distinct terms scored; later ones in the query are
 POSTING = np.dtype([("doc", "<u2"), ("tf", "u1")])  # term counts above 255 are stored as 255
 DEAD = -1                   # length of a removed document
 
+# Indexed, so that phrases work, but scored only in a phrase or if the query has no other terms.
+# The last line is what remains of contractions such as "don't".
+STOPWORDS = frozenset("""
+a an and are as at be but by for from how i if in into is it its of on or our that the their then there
+these they this to was we were what when where which who why will with you
+s t ll re ve d m
+""".split())
+
 # --- tokenising ---------------------------------------------------------------------------------
 
 # Python's \w leaves out the combining marks that Indic and other scripts need inside words.
-_MARKS = "".join(c for c in map(chr, range(0x300, 0xFFFF)) if unicodedata.category(c) in ("Mn", "Mc"))
-_WORD = rf"[\w{_MARKS}]+"
-_TOKEN = re.compile(rf"[A-Za-z](?:\+\+|\#)(?!\w)|{_WORD}(?:[-./:\\@#'’]{{1,3}}{_WORD})*")
+# Variation selectors are marks too, but they belong to emoji.
+_MARKS = "".join(c for c in map(chr, range(0x300, 0xFFFF))
+                 if unicodedata.category(c) in ("Mn", "Mc") and not "\ufe00" <= c <= "\ufe0f")
+_MARK_PILE = re.compile(f"([{_MARKS}]{{8}})[{_MARKS}]+")
+_WORD = rf"\w[\w{_MARKS}]*"
+_TOKEN = re.compile(rf"[A-Za-z](?:\+\+|\#(?![A-Za-z_]))|{_WORD}(?:[-./:\\@#]{{1,3}}{_WORD})*")
 _PATH_SEPARATORS = re.compile(r"[/\\:@#]+")
 _NAME_SEPARATORS = re.compile(r"[-._]+")
-_ALL_SEPARATORS = re.compile(r"[-._/\\:@#]+")
+_ALL_SEPARATORS = re.compile(r"[-._/\\:@#+]+")
 _PIECES = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _ACCENTED = re.compile("([A-Za-z])[\u0300-\u036f]+")
 # Scripts written without spaces: Han, kana, Thai, Lao, Myanmar, Khmer.
@@ -55,6 +66,7 @@ def _normalise(text: str) -> str:
     """One form per character, and no accents on Latin letters."""
     if text.isascii():
         return text
+    text = _MARK_PILE.sub(r"\1", text)     # normalising a long pile of marks takes quadratic time
     text = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text))
     return unicodedata.normalize("NFC", _ACCENTED.sub(r"\1", text))
 
@@ -69,7 +81,6 @@ def _analyse(token: str) -> tuple[str, ...]:
         return token.casefold(), token[0].casefold()
     if token.isalnum():
         return tuple(dict.fromkeys(_word_terms(token) + _pieces(token)))
-    token = _without_apostrophes(token)
     terms: list[str] = []
     names = [n for n in _PATH_SEPARATORS.split(token) if n]
     if len(names) > 1:
@@ -86,16 +97,7 @@ def _analyse(token: str) -> tuple[str, ...]:
 
 def _phrase_terms(token: str) -> list[str]:
     """Terms that every chunk containing this token contains, even inside a longer path or identifier."""
-    if token[-1] in "+#":
-        return [token.casefold()]
-    words = _ALL_SEPARATORS.split(_without_apostrophes(token))
-    return [term for word in words if word for term in _word_terms(word)]
-
-
-def _without_apostrophes(token: str) -> str:
-    if "'" in token or "’" in token:
-        return re.sub(r"['’](?:[sS]$)?", "", token)
-    return token
+    return [term for word in _ALL_SEPARATORS.split(token) if word for term in _word_terms(word)]
 
 
 def _word_terms(word: str) -> list[str]:
@@ -104,7 +106,7 @@ def _word_terms(word: str) -> list[str]:
     terms = []
     for run in _RUNS.findall(word):
         if _IS_UNSPACED.match(run):
-            terms += [run[i:i + 2] for i in range(max(1, len(run) - 1))]
+            terms += [*run, *(a + b for a, b in pairwise(run))]
         else:
             terms.append(_stemmed(run))
     return terms
@@ -112,7 +114,8 @@ def _word_terms(word: str) -> list[str]:
 
 def _stemmed(word: str) -> str:
     word = word.casefold()
-    return stem(word) if word.isascii() and word.isalpha() else word
+    # Stopwords keep their form, so that a real word such as WA cannot turn into the stem of "was".
+    return stem(word) if word.isascii() and word.isalpha() and word not in STOPWORDS else word
 
 
 def _pieces(word: str) -> list[str]:
@@ -204,13 +207,6 @@ def stem(word: str) -> str:
     return word
 
 
-# Indexed, so that phrases work, but scored only if the query has no other terms.
-STOPWORDS = frozenset(map(stem, """
-a an and are as at be but by for from how i if in into is it its of on or our that the their then there
-these they this to was we were what when where which who why will with you
-""".split()))
-
-
 def _hash(term: str) -> int:
     digest = blake2b(term.encode("utf-8", "surrogatepass"), digest_size=8).digest()
     return int.from_bytes(digest, "big", signed=True)
@@ -237,14 +233,19 @@ def _flat(text: str) -> str:
     return " ".join(_normalise(text).casefold().split())
 
 
-def _phrase_pattern(phrase: str) -> re.Pattern[str]:
-    """The phrase, not cut out of a longer word."""
-    flat = _flat(phrase)
+class _Phrase:
+    """A quoted phrase, found only where it is not cut out of a longer word. A part of an identifier or
+    a stretch of unspaced script counts as a word."""
 
-    def edge(char: str, lookaround: str) -> str:
-        return lookaround if re.match(r"\w", char) and not _IS_UNSPACED.match(char) else ""
+    def __init__(self, phrase: str) -> None:
+        letter = rf"[^\W_{_UNSPACED}]"
+        self.flat = _flat(phrase)
+        before = f"(?<!{letter})" if re.match(letter, self.flat[0]) else ""
+        after = f"(?!{letter})" if re.match(letter, self.flat[-1]) else ""
+        self.pattern = re.compile(before + re.escape(self.flat) + after)
 
-    return re.compile(edge(flat[0], r"(?<!\w)") + re.escape(flat) + edge(flat[-1], r"(?!\w)"))
+    def within(self, flat_text: str) -> bool:
+        return self.flat in flat_text and self.pattern.search(flat_text) is not None
 
 
 # --- the index ------------------------------------------------------------------------------------
@@ -427,20 +428,22 @@ class ScopedBM25:
 
     def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
                filters: Filters = Filters()) -> list[Hit]:
-        """Every word is optional, but a "quoted phrase" must appear in the chunk.
+        """Every word is optional, but a "quoted phrase" with at least one word must appear in the chunk.
 
         Filters select results; they never change scores. db must hold one snapshot, as Store.read() does.
         """
-        weights = _query_weights(query)
-        if limit <= 0 or not scope.containers or not weights:
+        if limit <= 0 or not scope.containers:
             return []
         phrases = []
         required: set[int] = set()
         for phrase in _PHRASE.findall(query):
             words = {_hash(t) for token in _TOKEN.findall(_normalise(phrase)) for t in _phrase_terms(token)}
             if words:
-                phrases.append(_phrase_pattern(phrase))
+                phrases.append(_Phrase(phrase))
                 required |= words
+        weights = _query_weights(query, required)
+        if not weights:
+            return []
 
         view = _ScopeView(db, scope)
         if not view.tokens:
@@ -457,7 +460,7 @@ class ScopedBM25:
                 norm = self.k1 * (1 - self.b + self.b * view.lengths[docs] / average)
                 scores[docs] += weight * idf * tf / (tf + norm)
 
-        allowed = scores > 0
+        allowed = np.ones(view.docs, bool) if phrases else scores > 0
         for term in required:
             has_term = np.zeros(view.docs, bool)
             has_term[postings[term][0]] = True
@@ -473,7 +476,7 @@ class ScopedBM25:
 
     @staticmethod
     def _verified(db: sqlite3.Connection, scope: Scope, ranked: list[tuple[int, float]],
-                  phrases: list[re.Pattern[str]], limit: int) -> list[Hit]:
+                  phrases: list[_Phrase], limit: int) -> list[Hit]:
         hits: list[Hit] = []
         start, size = 0, max(64, 2 * limit)
         while start < len(ranked) and len(hits) < limit:
@@ -562,14 +565,14 @@ def _run_starts(*columns: np.ndarray) -> np.ndarray:
     return np.flatnonzero(changed)
 
 
-def _query_weights(query: str) -> dict[int, int]:
+def _query_weights(query: str, in_phrases: set[int]) -> dict[int, int]:
     counts = Counter(tokenize(query))
-    content = [t for t in counts if t not in STOPWORDS] or list(counts)
+    content = [t for t in counts if t not in STOPWORDS or _hash(t) in in_phrases] or list(counts)
     return {_hash(t): counts[t] for t in content[:MAX_QUERY_TERMS]}
 
 
 def _hits(db: sqlite3.Connection, scope: Scope, ranked: list[tuple[int, float]],
-          phrases: list[re.Pattern[str]]) -> list[Hit]:
+          phrases: list[_Phrase]) -> list[Hit]:
     """Look up the chunks, keeping order. Rechecks the container, and any phrases against the text."""
     text = "prefix, text" if phrases else "'', ''"
     rows = {id: rest for id, *rest in db.execute(
@@ -581,6 +584,6 @@ def _hits(db: sqlite3.Connection, scope: Scope, ranked: list[tuple[int, float]],
         if container not in scope.containers:
             continue
         flat = (_flat(prefix), _flat(body)) if phrases else ()
-        if all(any(p.search(part) for part in flat) for p in phrases):
+        if all(any(p.within(part) for part in flat) for p in phrases):
             hits.append(Hit(id, item_id, score))
     return hits

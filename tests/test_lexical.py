@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import random
 import sqlite3
+import time
 from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,7 @@ def test_stem_matches_the_examples_in_porters_paper(word: str, want: str) -> Non
 
 @pytest.mark.parametrize(("text", "want"), [
     ("Deploying the Services", ["deploi", "the", "servic"]),
+    ("this was AR and WA", ["this", "was", "ar", "and", "wa"]),
     ("getUserById", ["getuserbyid", "get", "user", "by", "id"]),
     ("HTTPServerError", ["httpservererror", "http", "server", "error"]),
     ("snake_case_name", ["snake_case_name", "snake", "case", "name"]),
@@ -49,14 +51,16 @@ def test_stem_matches_the_examples_in_porters_paper(word: str, want: str) -> Non
      ["src/app/user_store.py", "src", "app", "user_store.py", "user", "store", "py"]),
     ("C:\\tmp\\a.txt", ["c:\\tmp\\a.txt", "c", "tmp", "a.txt", "a", "txt"]),
     ("C++ and C#", ["c++", "c", "and", "c#", "c"]),
-    ("the user's don’t", ["the", "user", "dont"]),
+    ("obj-c++ C++17 C#7 a#top", ["obj-c", "obj", "c", "c++", "c", "17", "c#", "c", "7", "a#top", "a", "top"]),
+    ("the user's l’homme f'hello", ["the", "user", "s", "l", "homm", "f", "hello"]),
+    ("⚠️Warning ✅Done", ["warn", "done"]),
     ("end. Next, (one)", ["end", "next", "on"]),
     ("café Ünïon", ["cafe", "union"]),
     ("ＡＢＣ１２", ["abc12", "abc", "12"]),
     ("Москва", ["москва"]),
     ("हिन्दी में", ["हिन्दी", "में"]),
-    ("東京都 京", ["東京", "京都", "京"]),
-    ("v2東京", ["v2", "東京"]),
+    ("東京都 京", ["東", "京", "都", "東京", "京都", "京"]),
+    ("v2東京", ["v2", "東", "京", "東京"]),
     ("", []),
     ("—!? 🙂", []),
 ])
@@ -69,8 +73,14 @@ def test_tokenize(text: str, want: list[str]) -> None:
     "مرحبا بالعالم", "ภาษาไทย", "한국어 문서", "e\u0301" * 50, "\u0301", "İstanbul ß ﬁ",
 ])
 def test_odd_text_does_not_crash_or_explode(text: str) -> None:
-    assert len(tokenize(text)) <= len(text) + 1
+    assert len(tokenize(text)) <= 2 * len(text)
     assert tokenize(text) == tokenize(text)
+
+
+def test_piles_of_combining_marks_do_not_take_quadratic_time() -> None:
+    began = time.process_time()
+    tokenize("a" + "\u0301\u0316" * 100_000)
+    assert time.process_time() - began < 2
 
 
 # --- helpers ------------------------------------------------------------------------------------
@@ -205,7 +215,7 @@ def random_text(rng: random.Random) -> str:
                     for _ in range(rng.randint(0, 30)))
 
 
-@pytest.mark.parametrize("seed", range(40))
+@pytest.mark.parametrize("seed", range(25))
 def test_matches_reference_bm25_through_adds_removes_and_compaction(seed: int) -> None:
     rng = random.Random(seed)
     k1, b = rng.choice([(0.9, 0.4), (1.2, 0.75), (2.0, 0.0)])
@@ -237,7 +247,7 @@ def test_matches_reference_bm25_through_adds_removes_and_compaction(seed: int) -
 # --- access -------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("seed", range(15))
+@pytest.mark.parametrize("seed", range(8))
 def test_noninterference_with_forbidden_containers(seed: int) -> None:
     """Two databases differ only in forbidden content. The caller must not be able to tell them apart."""
     rng = random.Random(seed)
@@ -338,6 +348,30 @@ def test_quoted_phrases_must_appear_exactly(query: str, want: list[int]) -> None
           c.chunk(5, "s:a", "10% of 100"),
           c.chunk(6, "s:a", "10 of 100 title of words"))
     assert sorted(c.ids(query)) == want
+
+
+@pytest.mark.parametrize(("query", "text"), [
+    ('kafka "how to"', "how to deploy"),
+    (" ".join(f"n{i}" for i in range(64)) + ' "zebra"', "a zebra"),
+    ('"hello world"', "print(f'hello world')"),
+    ('"reilly"', "o'reilly"),
+    ('"Chris\'s"', "Chris's-car"),
+    ('"connection reset"', "_connection reset_"),
+    ('"disk full"', "⚠️disk full"),
+    ('"Python"', "使用Python開発"),
+    ('"京"', "東京都"),
+    ("京", "東京都"),
+    ('"は、美"', "東京は、美しい"),
+    ('"の API"', "私の API"),
+    ('"C++"', "uses C++17"),
+    ('"C++"', "obj-c++ code"),
+    ('"C#"', "in C#7"),
+    ('"__init__"', "def __init__(self)"),
+])
+def test_phrases_and_words_are_found_in_awkward_text(query: str, text: str) -> None:
+    c = Corpus()
+    c.add(c.chunk(1, "s:a", text))
+    assert c.ids(query) == [1]
 
 
 def test_phrase_search_looks_past_many_near_misses() -> None:

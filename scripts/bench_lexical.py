@@ -48,11 +48,14 @@ class Text:
         ranks = np.searchsorted(self.cumulative, self.rng.random(count))
         return self.words[np.minimum(ranks, VOCABULARY - 1)].tolist()
 
-    def chunk(self) -> str:
-        words = self.draw(230)
-        for i in range(0, 230, 50):
-            words[i] = f"ENG-{self.rng.integers(100_000)}" if i % 100 else f"get{words[i].title()}ById"
-        return " ".join(words)[:int(self.rng.integers(300, 1501))]
+    def chunks(self, count: int) -> list[str]:
+        words = self.draw(230 * count)
+        tickets = self.rng.integers(100_000, size=len(words) // 100)
+        sizes = self.rng.integers(300, 1501, count)
+        for i, ticket in enumerate(tickets.tolist()):
+            words[100 * i] = f"ENG-{ticket}"
+            words[100 * i + 50] = f"get{words[100 * i + 50].title()}ById"
+        return [" ".join(words[230 * i:230 * (i + 1)])[:size] for i, size in enumerate(sizes.tolist())]
 
     def query(self) -> str:
         words = [w for w in self.draw(60) if w not in STOPWORDS]
@@ -71,8 +74,8 @@ def build(db: sqlite3.Connection, index: ScopedBM25, text: Text, containers: int
         source = ("slack", "github", "linear")[c % 3]
         name = f"{source}:c:{c}"
         for start in range(0, per, batch):
-            chunks = [Chunk(id + i, f"i{id + i}", name, 0, 0, f"Title {c}", text.chunk())
-                      for i in range(min(batch, per - start))]
+            chunks = [Chunk(id + i, f"i{id + i}", name, 0, 0, f"Title {c}", body)
+                      for i, body in enumerate(text.chunks(min(batch, per - start)))]
             id += len(chunks)
             chars += sum(len(c.text) for c in chunks)
             db.executemany("INSERT INTO items VALUES(?,?,?,?,?)", [
@@ -157,14 +160,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--containers", type=int, default=1000)
     parser.add_argument("--per-container", type=int, default=1000)
-    parser.add_argument("--batch", type=int, default=250, help="chunks per add() call and transaction")
+    parser.add_argument("--batch", type=int, default=1000, help="chunks per add() call and transaction")
     parser.add_argument("--queries", type=int, default=100)
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="bench_lexical_") as folder:
         path = Path(folder) / "bench.db"
         db = sqlite3.connect(path)
-        db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-256000;")
+        db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;"
+                         "PRAGMA cache_size=-256000;")
         index, text = ScopedBM25(), Text(seed=7)
 
         def report(name: str, value: object) -> None:
