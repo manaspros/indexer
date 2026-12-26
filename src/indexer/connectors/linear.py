@@ -44,7 +44,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError, Incomplete, RateLimited
+from .http import Api, HttpError, RateLimited, code, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -247,7 +247,8 @@ class _Run:
         self.api, self.now = api, api.now
         self.failures: list[tuple[str, HttpError]] = []     # content that could not be read
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         started = self.now()
         state = json.loads(cursor) if cursor else {
             "since": None, "started": started, "containers": {}, "shared": [], "places": {},
@@ -302,7 +303,7 @@ class _Run:
             yield batch
         yield SyncBatch("linear", self._at(), json.dumps(state))
         if self.failures:
-            raise Incomplete("Linear", self.failures)
+            raise unfinished(self.failures)
 
     def _readable_page(self, job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         """The next page of a list, without the records that cannot be read. Those are put aside."""
@@ -347,7 +348,7 @@ class _Run:
         if sweep and listing.all_projects:
             yield self._sweep(listing)
         if listing.failures:
-            raise Incomplete("Linear", listing.failures)
+            raise unfinished(listing.failures)
 
     # Containers and readers
 
@@ -429,7 +430,7 @@ class _Run:
             raise error
         if error.status is None or error.status >= 500:
             self._alive(error)
-        log.warning("linear: could not read %s: %s", what, error)
+        log.warning("Linear: could not read %s%s", what, code(error))
         failures.append((what, error))
 
     def _parents(self, listing: _Listing, teams: list[str]) -> frozenset[str]:

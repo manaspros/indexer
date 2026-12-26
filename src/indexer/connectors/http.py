@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from ..ports import Unfinished
+
 MINUTE = 60.0
 
 
@@ -33,18 +35,16 @@ class RateLimited(HttpError):
         self.retry_at = retry_at
 
 
-class Incomplete(HttpError):
-    """Raised at the end of a run: everything else was read, and `failed` names what was not.
+def code(error: HttpError) -> str:
+    """What may be shown of an error: its status. Its message can hold the names of private things."""
+    return f" ({error.status})" if error.status and error.status != 200 else ""
 
-    The message holds names an operator needs, such as private repositories, so callers must not see it.
-    """
 
-    def __init__(self, source: str, failed: Sequence[tuple[str, HttpError]]) -> None:
-        self.failed = list(dict.fromkeys(name for name, _ in failed))
-        shown = ", ".join(self.failed[:10])
-        more = f" and {len(self.failed) - 10} more" if len(self.failed) > 10 else ""
-        super().__init__(f"{source}: could not read {shown}{more}",
-                         next((e.status for _, e in failed if e.status), None))
+def unfinished(failed: Sequence[tuple[str, HttpError]]) -> Unfinished:
+    """The error for the end of a run that read everything but these."""
+    parts = list(dict.fromkeys(what + code(e) for what, e in failed))
+    more = f" and {len(parts) - 10} more" if len(parts) > 10 else ""
+    return Unfinished(f"could not read {', '.join(parts[:10])}{more}")
 
 
 class Etags:

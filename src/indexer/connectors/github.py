@@ -51,7 +51,7 @@ from typing import Any
 import httpx
 
 from ..models import Acl, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, Etags, HttpError, Incomplete, RateLimited, default_limited
+from .http import Api, Etags, HttpError, RateLimited, code, default_limited, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ class _Run:
             raise error
         if error.status is None or error.status >= 500:
             self._alive(error)
-        log.warning("GitHub: could not read %s: %s", what, error)
+        log.warning("GitHub: could not read %s%s", what, code(error))
         self._failed.append((what, error))
 
     def _alive(self, error: HttpError) -> None:
@@ -277,7 +277,7 @@ class _Run:
 
     def _finish(self) -> None:
         if self._failed:
-            raise Incomplete("GitHub", self._failed)
+            raise unfinished(self._failed)
 
     # Requests
 
@@ -355,7 +355,7 @@ class _Run:
                 found[org] = self._list(f"orgs/{org}/members")
                 batch.members = {group: [_user(u["id"]) for u in found[org]]}
             except HttpError as e:
-                self._fail(f"members of {org}", e)
+                self._fail(f"members of {group}", e)
                 batch.members = {group: None}
             yield batch
         batch = SyncBatch(self.source, self._clock())
@@ -376,7 +376,7 @@ class _Run:
                     if node and node.get("organizationVerifiedDomainEmails"):
                         emails[node["databaseId"]] = node["organizationVerifiedDomainEmails"][0]
         except HttpError as e:
-            self._fail(f"verified emails of {org}", e)
+            self._fail(f"verified emails of {self._org_groups[org]}", e)
         return emails
 
     def _principals(self, users: Iterable[dict | None],
@@ -402,7 +402,7 @@ class _Run:
             users = self._list(f"repos/{repo['full_name']}/collaborators", {"affiliation": "all"})
             complete = True
         except HttpError as e:
-            self._fail(f"readers of {repo['full_name']}", e)
+            self._fail(f"readers of github:repo:{repo['id']}", e)
             users, complete = [], False
         readers = {_user(u["id"]) for u in users if (u.get("permissions") or {}).get("pull") is True}
         public = repo.get("private") is False and repo.get("visibility", "public") == "public"
@@ -493,7 +493,7 @@ class _Run:
                     break
                 except HttpError as e:
                     if e.status not in EXPECTED:
-                        self._fail(f"{what} of {guard.repo['full_name']}", e)
+                        self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
                     continue
                 yield SyncBatch(self.source, observed, scans=[_scan(guard.repo["id"], prefix, ids)])
         self._finish()
@@ -525,7 +525,8 @@ class _Run:
 
     # Content
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """The cursor holds, per repository, the last update time seen in each list, the last file tree, and
         the incarnation of the stored container these belong to."""
         state = json.loads(cursor) if cursor else {"v": 1, "repos": {}}
@@ -553,7 +554,7 @@ class _Run:
                 yield SyncBatch(self.source, self._clock(), _dump(state),
                                 deleted_containers=[f"github:repo:{rid}"])
             except HttpError as e:
-                self._fail(f"repository {guard.repo['full_name']}", e)
+                self._fail(f"github:repo:{rid}", e)
         yield SyncBatch(self.source, self._clock(), _dump(state))
         self._finish()
 
@@ -586,7 +587,7 @@ class _Run:
                 if closed and (update := guard.confirm()):
                     yield update
                 if e.status not in EXPECTED:
-                    self._fail(f"{what} of {guard.repo['full_name']}", e)
+                    self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
                 if not closed:
                     continue
                 # The repository is there but this list is closed to us. We can not learn any more what is
@@ -637,7 +638,7 @@ class _Run:
             except HttpError as e:
                 if e.status not in GONE | {410}:
                     waiting[path] += 1
-                    self._fail(f"{path} of {guard.repo['full_name']}", e)
+                    self._fail(f"{path} of github:repo:{guard.repo['id']}", e)
                     continue
                 row = None
             if row and row["html_url"].startswith(guard.repo["html_url"] + "/"):
@@ -675,7 +676,7 @@ class _Run:
             break
         if error:
             retry[path] = retry.get(path, 0) + 1
-            self._fail(f"{path} of {guard.repo['full_name']}", error if isinstance(error, HttpError)
+            self._fail(f"{path} of github:repo:{guard.repo['id']}", error if isinstance(error, HttpError)
                        else HttpError(f"{type(error).__name__} in {path}", 200))
         else:
             retry.pop(path, None)
@@ -954,8 +955,8 @@ class _Run:
         """Returns the paths that could not be read."""
         found, bad = self._api.split(
             list(files), lambda part: self._read_files(repo, {p: files[p] for p in part}), self._alive)
-        for path in bad:
-            self._fail(f"{path} of {repo['full_name']}", GraphQLError("no content", 200))
+        if bad:
+            self._fail(f"{len(bad)} documents of github:repo:{repo['id']}", GraphQLError("no content", 200))
         for path, (blob, commit) in found.items():
             if not blob or blob["text"] is None:      # binary
                 batch.deleted_items.append(_doc(repo["id"], path))
@@ -991,7 +992,7 @@ class _Run:
                 teams = {f"@{org}/{t['slug']}".lower(): t
                          for t in self._list(f"repos/{repo['full_name']}/teams")}
             except HttpError as e:
-                log.warning("teams of repository %s could not be read: %s", repo["id"], e)
+                log.warning("GitHub: could not read teams of github:repo:%s%s", repo["id"], code(e))
         owners = []
         for name in names:
             if name in teams:

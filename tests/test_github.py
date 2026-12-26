@@ -21,7 +21,8 @@ from indexer.connectors.github import (
     is_document,
     parse_codeowners,
 )
-from indexer.connectors.http import HttpError, Incomplete
+from indexer.connectors.http import HttpError
+from indexer.ports import Unfinished
 
 SHAPES = {p.stem: json.loads(p.read_text(encoding="utf-8"))
           for p in (Path(__file__).parent / "fixtures" / "github").glob("*.json")}
@@ -492,7 +493,7 @@ def test_a_partial_reader_list_gives_nobody_access(hub):
     store, c = synced(hub)
     assert store.containers[API_REPO].acl.complete is False
     assert not store.can_open(ASHA, API_REPO) and store.visible(ASHA) == store.visible(BEN)
-    with pytest.raises(Incomplete, match="readers of acme/api"):
+    with pytest.raises(Unfinished, match="readers of github:repo:10"):
         store.run(c.access(sweep=False))
     assert not store.can_open(ASHA, API_REPO)
     hub.replies.clear()
@@ -510,7 +511,7 @@ def test_an_unreadable_member_list_makes_nobody_a_member(hub):
     store, c = synced(hub)
     assert store.can_open(BEN, SITE)
     hub.replies.append(("orgs/acme/members", lambda r: httpx.Response(403, json={})))
-    with pytest.raises(Incomplete, match="members of acme"):
+    with pytest.raises(Unfinished, match="members of github:org:"):
         store.run(c.access(sweep=False))
     assert not store.can_open(BEN, SITE) and store.can_open(ASHA, SITE)
 
@@ -923,7 +924,7 @@ def test_a_failed_page_is_read_again_later_not_skipped(hub):
         hub.issue(10, n, f"Bulk {n}")
     hub.replies.append(("graphql", broken_details))
     store, c = MiniStore(), hub.connector()
-    with pytest.raises(Incomplete, match="issues of acme/api"):
+    with pytest.raises(Unfinished, match="issues of github:repo:10"):
         store.run(c.sync(None, store.incarnation))
     assert "github:issue:10/1" not in store.items and "github:doc:10/README.md" in store.items
     hub.replies.clear()
@@ -941,7 +942,7 @@ def test_missing_details_are_asked_for_again(hub):
     hub.issue(10, 9, "Much newer, so the overlap does not reach the pull request")
     hub.replies.append(("graphql", details_missing))
     store, c = MiniStore(), hub.connector()
-    with pytest.raises(Incomplete, match="issues/2 of acme/api"):
+    with pytest.raises(Unfinished, match="issues/2 of github:repo:10"):
         store.run(c.sync(None, store.incarnation))
     assert "github:issue:10/2" in store.items and not any(x.rel == "closes" for x in store.links)
     hub.replies.clear()
@@ -955,9 +956,8 @@ def test_missing_details_are_asked_for_again(hub):
 def test_one_broken_repository_does_not_stop_the_others(hub, status):
     hub.replies.append((r"acme/api(/issues)?$", lambda r: httpx.Response(status, json={})))
     store = MiniStore()
-    with pytest.raises(Incomplete, match="acme/api") as e:      # the caller learns that it was not whole
+    with pytest.raises(Unfinished, match=rf"github:repo:10.* \({status}\)"):  # the caller learns of it
         store.run(hub.connector().sync(None, store.incarnation))
-    assert e.value.status == status
     assert "github:issue:20/1" in store.items and "github:issue:10/1" not in store.items
 
 
@@ -1004,9 +1004,9 @@ def test_one_issue_whose_details_fail_is_stored_without_them_and_tried_again(hub
     hub.replies.append(("graphql", one_fails))
     store, c = MiniStore(), hub.connector()
     for _ in range(3):      # it stays on the list, and nobody is told that all is well
-        with pytest.raises(Incomplete) as e:
+        with pytest.raises(Unfinished) as e:
             store.run(c.sync(store.cursor, store.incarnation))
-        assert e.value.failed == ["issues/220 of acme/api"]
+        assert str(e.value).split(" (")[0] == "could not read issues/220 of github:repo:10"
         assert sum(i.title.startswith("Bulk") for i in store.items.values()) == 250
         assert any(x.rel == "closes" for x in store.links)
         hub.tick(3600)
@@ -1020,7 +1020,7 @@ def test_one_issue_whose_details_fail_is_stored_without_them_and_tried_again(hub
 def test_a_failing_record_survives_a_crash_on_the_retry_list(hub):
     hub.replies.append(("graphql", lambda r: httpx.Response(502) if b'"I_10_2"' in r.content else None))
     store, c = MiniStore(), hub.connector()
-    with pytest.raises(Incomplete):
+    with pytest.raises(Unfinished):
         store.run(c.sync(None, store.incarnation))
     hub.replies.clear()
     hub.tick(7200)
@@ -1037,7 +1037,7 @@ def test_a_comment_we_cannot_make_sense_of_does_not_stop_the_others(hub):
     hub.comment(10, 1, "last one")
     del hub.repos[10]["comments"][cid]["issue_url"]
     store, c = MiniStore(), hub.connector()
-    with pytest.raises(Incomplete, match=f"issues/comments/{cid}"):
+    with pytest.raises(Unfinished, match=f"issues/comments/{cid}"):
         store.run(c.sync(None, store.incarnation))
     assert "last one" in store.visible_text(ASHA) and "github:doc:10/README.md" in store.items
 
@@ -1048,9 +1048,9 @@ def test_one_unreadable_document_is_tried_again_without_a_push(hub):
     hub.replies.append(("graphql", lambda r: httpx.Response(502) if bad.encode() in r.content else None))
     store, c = MiniStore(), hub.connector()
     for _ in range(2):
-        with pytest.raises(Incomplete) as e:
+        with pytest.raises(Unfinished) as e:
             store.run(c.sync(store.cursor, store.incarnation))
-        assert e.value.failed == ["docs/07.md of acme/api"]
+        assert str(e.value) == "could not read 1 documents of github:repo:10"
         hub.tick(3600)
     assert sum(i.kind == "document" for i in store.items.values()) == 24
     hub.replies.clear()
@@ -1064,7 +1064,7 @@ def test_repositories_after_several_broken_ones_are_still_read(hub):
         hub.issue(30 + i, 1, "t")
     hub.replies.append((r"/repos/acme/r[0123]/issues$", lambda r: httpx.Response(502)))
     store = MiniStore()
-    with pytest.raises(Incomplete, match="issues of acme/r0, issues of acme/r1"):
+    with pytest.raises(Unfinished, match=r"issues of github:repo:30 \(502\), issues of github:repo:31"):
         store.run(hub.connector().sync(None, store.incarnation))
     assert {f"github:issue:{30 + i}/1" for i in range(4, 8)} <= set(store.items)
 
@@ -1194,6 +1194,6 @@ def test_the_operator_hears_of_a_check_that_takes_too_long(hub, caplog):
         hub.time += 1500
 
     hub.replies.append(("collaborators", slow))
-    with pytest.raises(Incomplete, match="reader lists in time"):
+    with pytest.raises(Unfinished, match="reader lists in time"):
         store.run(c.access(sweep=False))
     assert "2 of 2 repositories were checked" in caplog.text and store.can_open(ASHA, API_REPO)

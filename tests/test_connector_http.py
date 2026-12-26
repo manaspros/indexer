@@ -3,7 +3,8 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from indexer.connectors.http import Api, Etags, HttpError, Incomplete, RateLimited
+from indexer.connectors.http import Api, Etags, HttpError, RateLimited, unfinished
+from indexer.ports import Unfinished
 
 
 class Clock:
@@ -219,8 +220,8 @@ def test_answers_are_kept_only_when_asked_and_only_as_many_as_fit():
     assert not any("if-none-match" in r.headers for r in seen)
 
 
-def test_the_error_at_the_end_names_what_failed_once():
-    bad = HttpError("x", 502)
-    e = Incomplete("GitHub", [("a", HttpError("y")), ("b", bad), ("a", bad)])
-    assert str(e) == "GitHub: could not read a, b" and e.status == 502
-    assert str(Incomplete("GitHub", [(str(n), bad) for n in range(12)])).endswith("9 and 2 more")
+def test_the_error_at_the_end_names_what_failed_once_and_never_repeats_a_message():
+    bad = HttpError("GET /repos/acme/secret: HTTP 502", 502)
+    e = unfinished([("a", bad), ("b", HttpError("secret", 200)), ("a", bad)])
+    assert isinstance(e, Unfinished) and str(e) == "could not read a (502), b"
+    assert str(unfinished([(str(n), HttpError("x")) for n in range(12)])).endswith("9 and 2 more")
