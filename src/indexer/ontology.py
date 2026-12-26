@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .models import Item, Link, Scope
+from .models import Item, Scope
 from .ports import Store
 
 ONTOLOGY_VERSION = "0.1"
@@ -29,38 +29,22 @@ ENTITY_TYPES: dict[str, tuple[str, frozenset[str]]] = {
 }
 
 
-@dataclass(frozen=True)
-class Relation:
-    meaning: str
-    src: frozenset[str]
-    dst: frozenset[str]
-
-
-_ITEMS = frozenset(ENTITY_TYPES) - {"Person"}
-_PERSON = frozenset({"Person"})
-_WORK = frozenset({"WorkItem", "Project", "CodeChange"})
-
 # There is no "owned_by": assignee, lead, code owner and claimed owner are different facts.
-RELATIONS: dict[str, Relation] = {
-    "mentions": Relation("The first item refers to the second.", _ITEMS, _ITEMS),
-    "closes": Relation("Finishing the first closes the second.", frozenset({"CodeChange"}), _WORK),
-    "part_of": Relation("The first belongs to the second.", _ITEMS, _ITEMS),
-    "blocks": Relation("The second cannot finish before the first.", _WORK, _WORK),
-    "duplicates": Relation("The first repeats the second.", _WORK, _WORK),
-    "supersedes": Relation("The first replaces the second.", _ITEMS, _ITEMS),
-    "assigned_to": Relation("The person the source tool records as doing the work.", _WORK, _PERSON),
-    "leads": Relation("The person the source tool records as project lead.", _PERSON, _WORK),
+RELATIONS: dict[str, str] = {
+    "mentions": "The first item refers to the second.",
+    "closes": "Finishing the first item closes the second.",
+    "part_of": "The first item belongs to the second.",
+    "blocks": "The second item cannot finish before the first.",
+    "duplicates": "The first item repeats the second.",
+    "supersedes": "The first item replaces the second.",
+    "assigned_to": "The source tool records this person as doing the work.",
+    "led_by": "The source tool records this person as the lead.",
+    "code_owned_by": "The repository's code owner rules name this person or team.",
 }
 
 
 def entity_type(item: Item) -> str | None:
     return next((name for name, (_, kinds) in ENTITY_TYPES.items() if item.kind in kinds), None)
-
-
-def link_fits(link: Link, src_type: str | None, dst_type: str | None) -> bool:
-    """Whether the core allows this relation between these types. Unknown relations and types do not fit."""
-    relation = RELATIONS.get(link.rel)
-    return relation is not None and src_type in relation.src and dst_type in relation.dst
 
 
 class TermError(ValueError):
@@ -258,7 +242,7 @@ def term_text(term: Term) -> str:
 
 def core_facts() -> dict[str, dict[str, str]]:
     return {"types": {name: meaning for name, (meaning, _) in ENTITY_TYPES.items()},
-            "relations": {name: relation.meaning for name, relation in RELATIONS.items()}}
+            "relations": dict(RELATIONS)}
 
 
 def plain_text(glossary: Glossary, scope: Scope, store: Store) -> str:

@@ -4,14 +4,14 @@ from datetime import UTC, datetime
 
 import pytest
 
-from indexer.models import Caller, Item, Link, Scope
+from indexer.models import Caller, Item, Scope
 from indexer.ontology import (
+    RELATIONS,
     Glossary,
     Term,
     TermError,
     core_facts,
     entity_type,
-    link_fits,
     load_terms,
     plain_text,
     suggest_terms,
@@ -59,12 +59,9 @@ def test_core_types_come_from_the_recorded_kind():
     assert entity_type(item("a", kind="surprise")) is None
 
 
-def test_core_checks_relation_ends():
-    link = Link("a", "assigned_to", "p", "recorded", ("a",))
-    assert link_fits(link, "WorkItem", "Person")
-    assert not link_fits(link, "Person", "WorkItem")
-    assert not link_fits(link, None, "Person")
-    assert not link_fits(Link("a", "owned_by", "p", "recorded", ("a",)), "WorkItem", "Person")
+def test_core_keeps_ownership_facts_apart():
+    assert {"assigned_to", "led_by", "code_owned_by"} <= set(RELATIONS)
+    assert "owned_by" not in RELATIONS
 
 
 def test_loaded_term_is_usable_by_its_audience(tmp_path):
