@@ -463,6 +463,12 @@ class SqliteStore:
             row = db.execute("SELECT cursor FROM sync_state WHERE source = ?", (source,)).fetchone()
             return row[0] if row else None
 
+    def reply_threads(self, container_id: str) -> set[str]:
+        with self._snapshot() as db:
+            return {row[0] for row in db.execute(
+                "SELECT DISTINCT thread_id FROM items WHERE container_id = ? AND thread_id IS NOT NULL"
+                " AND thread_id != id", (container_id,))}
+
     def incarnation(self, container_id: str) -> int | None:
         with self._snapshot() as db:
             row = db.execute(
