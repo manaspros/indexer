@@ -1,4 +1,4 @@
-"""A tiny in-memory store for connector tests. It follows the batch rules in models.py that connectors rely on."""
+"""An in-memory store for connector tests, following the batch rules in models.py."""
 from __future__ import annotations
 
 from collections.abc import Iterable
