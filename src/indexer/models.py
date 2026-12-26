@@ -75,6 +75,10 @@ class Link:
     dst: str
     basis: Literal["recorded", "stated", "inferred"]
     evidence: tuple[str, ...]   # item ids, never empty
+    # "source": sent by a connector. Whenever a batch contains an item, that batch's source links are the
+    # complete set evidenced by the item, and replace the stored ones, even if the item itself is unchanged.
+    # "text": extracted from title or body. Dropped only when either changes, then extracted again.
+    origin: Literal["source", "text"] = "source"
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,13 @@ class Grant:
 
 
 @dataclass(frozen=True)
+class AdminRules:
+    """Content no agent or person may get through this system, whatever the source allows."""
+    excluded_sources: frozenset[str] = frozenset()
+    excluded_containers: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Caller:
     person_id: str
     grant: Grant = Grant()
@@ -143,7 +154,7 @@ class Chunk:
 class Filters:
     sources: frozenset[str] | None = None
     kinds: frozenset[str] | None = None
-    after: datetime | None = None       # compared with Item.updated_at
+    after: datetime | None = None       # after <= Item.updated_at < before
     before: datetime | None = None
 
 

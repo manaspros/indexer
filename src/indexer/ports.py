@@ -16,7 +16,9 @@ class ChunkIndex(Protocol):
       items(id TEXT PRIMARY KEY, source, container_id, kind, updated_at REAL)   -- UTC epoch seconds
       chunks(id INTEGER PRIMARY KEY, item_id, container_id, ord, start, prefix, text)
     Both may have more columns. Rows exist before add() is called and until remove() has returned.
-    Chunk ids are never reused. An index prefixes its own tables with its module name, such as lexical_.
+    The store calls remove() then add() when an item's kind, source, updated_at, container, title or body
+    changes, so an index may copy those fields. Chunk ids are never reused.
+    An index prefixes its own tables with its module name, such as lexical_.
     """
 
     def create(self, db: sqlite3.Connection) -> None: ...
