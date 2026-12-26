@@ -1,11 +1,13 @@
 """A fake source through the real scheduler, store, indexes, tools and MCP server."""
 import json
 import sqlite3
+import zipfile
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import anyio
 import pytest
+from fixtures.slack import fake
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -236,3 +238,29 @@ def test_the_administrator_can_list_container_ids(company, capsys):
     company.config.save()
     assert cli.main(["--home", str(company.config.home), "containers"]) == 0
     assert f"{LEADS}  channel  leads  private" in capsys.readouterr().out
+
+
+def test_a_slack_export_is_imported_only_for_channels_the_app_is_in(tmp_path, monkeypatch, capsys):
+    slack = fake.FakeSlack()
+    slack.channel("CPUB", "payments", ["UBOT", "UASHA"])
+    day = [{"type": "message", "user": "UASHA", "text": "queue plan",
+            "ts": fake.ts(fake.NOW - timedelta(days=3))}]
+    files = {"users.json": [fake.person("UASHA", "Asha")],
+             "channels.json": [{"id": "CPUB", "name": "payments", "members": ["UASHA"]}],
+             "groups.json": [{"id": "CPRIV", "name": "leads", "members": ["UASHA"]}],
+             "payments/2026-11-27.json": day, "leads/2026-11-27.json": day}
+    with zipfile.ZipFile(tmp_path / "export.zip", "w") as archive:
+        for name, value in files.items():
+            archive.writestr(zipfile.ZipInfo(name, (2026, 11, 30, 10, 0, 0)), json.dumps(value))
+    config = Config(tmp_path, server_id="server-a", sources={"slack": True})
+    config.save()
+    config.save_secret("slack", "xoxb-1")
+    monkeypatch.setattr(cli, "make_connector", lambda config, source, secret: slack.connector())
+    run = ["--home", str(tmp_path), "import-slack"]
+
+    assert cli.main([*run, str(tmp_path)]) == 1
+    assert "not a file" in capsys.readouterr().err
+    assert cli.main([*run, str(tmp_path / "export.zip")]) == 0
+    assert "Imported 1 messages. Skipped 1 channels" in capsys.readouterr().out
+    with closing(sqlite3.connect(config.db_path)) as db:
+        assert db.execute("SELECT container_id FROM items").fetchall() == [("slack:channel:CPUB",)]
