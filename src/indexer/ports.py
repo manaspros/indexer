@@ -10,7 +10,14 @@ from .models import Caller, Change, Chunk, Filters, Hit, Item, Link, Scope, Sync
 
 
 class ChunkIndex(Protocol):
-    """A search index stored in the same SQLite file, updated inside the store's transaction."""
+    """A search index stored in the same SQLite file, updated inside the store's transaction.
+
+    The store guarantees these tables, which an index may join but never write:
+      items(id TEXT PRIMARY KEY, source, container_id, kind, updated_at REAL)   -- UTC epoch seconds
+      chunks(id INTEGER PRIMARY KEY, item_id, container_id, ord, start, prefix, text)
+    Both may have more columns. Rows exist before add() is called and until remove() has returned.
+    Chunk ids are never reused. An index prefixes its own tables with its module name, such as lexical_.
+    """
 
     def create(self, db: sqlite3.Connection) -> None: ...
     def remove(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None: ...
