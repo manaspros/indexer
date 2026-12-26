@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from itertools import pairwise
 from typing import NamedTuple
 
 from .models import Item
 
 MAX_CHARS = 1500
+MIN_SECTION_CHARS = 100  # a shorter section, such as a lone heading, joins the next one
 CONVERSATION_KINDS = frozenset({"message", "comment"})
 
 _HEADING = re.compile(r" {0,3}(#{1,6})[ \t]+(\S.*)")
@@ -71,9 +73,9 @@ def _sections(body: str) -> Iterator[tuple[int, int, list[str]]]:
             elif fence == marker[1]:
                 fence = None
         elif fence is None and (heading := _HEADING.match(line)):
-            if position > start:
+            if position - start >= MIN_SECTION_CHARS:
                 yield start, position, [name for _, name in path]
-            start = position
+                start = position
             level = len(heading[1])
             name = _shorten(heading[2].rstrip().rstrip("#"), 100)
             path = [(depth, text) for depth, text in path if depth < level] + [(level, name)]
@@ -94,14 +96,14 @@ def _split(body: str, start: int, end: int, strength: int = 0) -> Iterator[tuple
         for cut in range(start, end, MAX_CHARS):
             yield cut, min(cut + MAX_CHARS, end)
         return
-    cuts = [match.end() for match in _BOUNDARIES[strength].finditer(body, start, end)]
-    packed_start = packed_end = start
-    for cut in [*cuts, end]:
-        part = _trim(body, packed_start, cut)
-        if part and part[1] - part[0] > MAX_CHARS and packed_end > packed_start:
+    cuts = [start, *(match.end() for match in _BOUNDARIES[strength].finditer(body, start, end)), end]
+    parts = [part for left, right in pairwise(cuts) if (part := _trim(body, left, right))]
+    packed_start, packed_end = parts[0]
+    for part_start, part_end in parts[1:]:
+        if part_end - packed_start > MAX_CHARS:
             yield from _split(body, packed_start, packed_end, strength + 1)
-            packed_start = packed_end
-        packed_end = cut
+            packed_start = part_start
+        packed_end = part_end
     yield from _split(body, packed_start, packed_end, strength + 1)
 
 
