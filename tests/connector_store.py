@@ -1,9 +1,24 @@
-"""An in-memory store for connector tests, following the batch rules in models.py."""
+"""The store that connector tests use. It keeps every record in plain dictionaries, easy to inspect, and gives
+each batch to the real SqliteStore as well. Both must agree on what is stored and on who can open it."""
 from __future__ import annotations
 
+import sqlite3
+import tempfile
+import weakref
 from collections.abc import Iterable
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
 
-from indexer.models import Change, Container, Item, Link, Principal, SyncBatch
+from indexer.models import Caller, Change, Container, Grant, Item, Link, Principal, Scope, SyncBatch
+from indexer.store import SqliteStore
+
+FOREVER = timedelta(days=36500)     # tests of staleness belong to the store
+
+
+def _close(real: SqliteStore, folder: tempfile.TemporaryDirectory) -> None:
+    real.close()
+    folder.cleanup()
 
 
 class MiniStore:
@@ -17,13 +32,28 @@ class MiniStore:
         self.cursor: str | None = None
         self.item_seen: dict = {}
         self.incarnations: dict[str, int] = {}
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = Path(folder.name) / "store.db"
+        self.real = SqliteStore(self.path, max_age_restricted=FOREVER, max_age_members=FOREVER)
+        weakref.finalize(self, _close, self.real, folder)
 
     def run(self, batches: Iterable[SyncBatch]) -> MiniStore:
         for batch in batches:
             self.apply(batch)
+        self.check()
         return self
 
+    def check(self) -> None:
+        """The real store holds the same containers and items."""
+        with closing(sqlite3.connect(self.path)) as db:
+            items = dict(db.execute("SELECT id, container_id FROM items"))
+            containers = {i for (i,) in db.execute("SELECT id FROM containers")}
+        assert items == {i.id: i.container_id for i in self.items.values()}
+        assert containers == set(self.containers)
+
     def apply(self, b: SyncBatch) -> None:
+        self.real.apply(b)
+        assert self.real.rejected == ()
         for cid in b.deleted_containers:
             self._drop_container(cid)
         if b.all_containers is not None:
@@ -64,7 +94,9 @@ class MiniStore:
             self.cursor = b.cursor
 
     def incarnation(self, container_id: str) -> int | None:
-        return self.incarnations[container_id] if container_id in self.containers else None
+        number = self.incarnations[container_id] if container_id in self.containers else None
+        assert number == self.real.incarnation(container_id)
+        return number
 
     def _drop_item(self, iid: str) -> None:
         self.items.pop(iid, None)
@@ -77,7 +109,20 @@ class MiniStore:
             if item.container_id == cid:
                 self._drop_item(item.id)
 
+    def scope(self, user: str) -> Scope:
+        """What the real store lets this account read, with every private container granted."""
+        person = self.real.person_of(user)
+        if person is None:
+            person = self.real.add_person(user, f"{user}@people.test")
+            self.real.link_person(person, user)
+        return self.real.resolve_scope(Caller(person, Grant(private=True)))
+
     def can_open(self, user: str, container_id: str) -> bool:
+        answer = self._can_open(user, container_id)
+        assert answer == (container_id in self.scope(user).containers), "the two stores disagree"
+        return answer
+
+    def _can_open(self, user: str, container_id: str) -> bool:
         c, p = self.containers.get(container_id), self.principals.get(user)
         if not c or not p or not p.active or not c.acl.complete:
             return False
@@ -94,7 +139,10 @@ class MiniStore:
         return False
 
     def visible(self, user: str) -> set[str]:
-        return {i.id for i in self.items.values() if self.can_open(user, i.container_id)}
+        open_now = {c for c in self.containers if self.can_open(user, c)}
+        ids = {i.id for i in self.items.values() if i.container_id in open_now}
+        assert set(self.real.items(self.scope(user), list(self.items))) == ids
+        return ids
 
     def visible_text(self, user: str) -> str:
         """Everything a reader could see on their items, to search for things that must not be there."""
@@ -104,5 +152,8 @@ class MiniStore:
 
     def visible_links(self, user: str) -> set[tuple[str, str, str]]:
         ids = self.visible(user)
-        return {(x.src, x.rel, x.dst) for x in self.links
-                if set(x.evidence) <= ids and all(e in ids or e in self.principals for e in (x.src, x.dst))}
+        scope = self.scope(user)
+        links = {(x.src, x.rel, x.dst) for x in self.links
+                 if set(x.evidence) <= ids and all(e in ids or e in self.principals for e in (x.src, x.dst))}
+        assert {(x.src, x.rel, x.dst) for i in ids for x in self.real.links(scope, i)} == links
+        return links
