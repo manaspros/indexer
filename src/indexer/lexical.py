@@ -25,7 +25,7 @@ from itertools import chain, groupby, pairwise, repeat
 
 import numpy as np
 
-from .models import Chunk, Filters, Hit, Scope
+from .models import Chunk, Filters, Hit, Hits, Scope
 
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
 PARTITION_BITS = 5          # 32 segments to a partition
@@ -272,12 +272,6 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY, segment INTEGER NOT NULL, doc INTEGER NOT NULL)""",
 )
 _IN = "IN (SELECT value FROM json_each(?))"
-
-
-class Hits(list[Hit]):
-    """Ranked hits. complete is False if phrase checking stopped at MAX_PHRASE_CHECKS, so that more matches
-    may exist. It depends on readable chunks only."""
-    complete = True
 
 
 class ScopedBM25:

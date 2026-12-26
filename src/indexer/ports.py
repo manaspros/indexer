@@ -12,7 +12,7 @@ from .models import (
     Change,
     Chunk,
     Filters,
-    Hit,
+    Hits,
     Item,
     Link,
     Person,
@@ -41,7 +41,7 @@ class ChunkIndex(Protocol):
     def add(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None: ...
 
     def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
-               filters: Filters = Filters()) -> list[Hit]:
+               filters: Filters = Filters()) -> Hits:
         """Rank only chunks in scope.containers. Statistics must not depend on anything outside the scope."""
         ...
 
