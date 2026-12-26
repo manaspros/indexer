@@ -64,21 +64,32 @@ class Item:
     url: str | None = None
     thread_id: str | None = None    # id of the thread's first item
     status: str | None = None
-    properties: dict[str, Any] = field(default_factory=dict)  # assignee, lead, labels, due date, ...
+    # Known names: key ("ENG-1423", "owner/repo#12"), assignee and lead (one principal id each),
+    # code_owners (principal ids), due_date, priority, labels, project. Change.field uses the same names.
+    properties: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class Link:
     """A relation between two items or an item and a principal. Needs both ends and all evidence visible."""
     src: str
-    rel: str                    # mentions, closes, part_of, blocks, duplicates, supersedes, assigned_to
+    # Between items: mentions, closes, part_of, blocks, duplicates, supersedes.
+    # From an item to a principal: assigned_to, led_by, code_owned_by. Never merged into one "owner".
+    rel: str
     dst: str
     basis: Literal["recorded", "stated", "inferred"]
     evidence: tuple[str, ...]   # item ids, never empty
     # "source": sent by a connector. Whenever a batch contains an item, that batch's source links are the
     # complete set evidenced by the item, and replace the stored ones, even if the item itself is unchanged.
-    # "text": extracted from title or body. Dropped only when either changes, then extracted again.
+    # "text": resolved by the store from a Ref in the title or body.
     origin: Literal["source", "text"] = "source"
+
+
+@dataclass(frozen=True)
+class Ref:
+    """A reference found in an item's text. The store resolves it to a Link when read, within the scope."""
+    rel: str
+    key: str                    # matched, ignoring case, against Item.url and properties["key"]
 
 
 @dataclass(frozen=True)
@@ -94,12 +105,18 @@ class Change:
 
 @dataclass
 class SyncBatch:
-    """Everything a connector learned in one step. Applied in one transaction, restrictions first."""
+    """Everything a connector learned in one step. Applied in one transaction, restrictions first.
+
+    observed_at is when the source was read (or the event's own time), not when the batch is applied.
+    Data observed before what is stored never grants access, reopens a container or restores a deleted item.
+    """
     source: str
+    observed_at: datetime
     cursor: str | None = None
     containers: list[Container] = field(default_factory=list)
     principals: list[Principal] = field(default_factory=list)
-    # Full member list per group. A list replaces the stored one; None means it could not be read,
+    # Full member list per group; a member may be another group.
+    # A list replaces the stored one; None means it could not be read,
     # which removes the group's access until it can.
     members: dict[str, list[str] | None] = field(default_factory=dict)
     items: list[Item] = field(default_factory=list)
@@ -126,7 +143,7 @@ class AdminRules:
 
 @dataclass(frozen=True)
 class Caller:
-    person_id: str
+    person_id: str              # from Store.person_for_email or Store.person_of
     grant: Grant = Grant()
     session_sources: frozenset[str] | None = None
 

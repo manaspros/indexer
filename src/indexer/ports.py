@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from datetime import datetime
 from typing import Protocol
 
-from .models import Caller, Change, Chunk, Filters, Hit, Item, Link, Scope, SyncBatch
+from .models import Caller, Change, Chunk, Filters, Hit, Item, Link, Ref, Scope, SyncBatch
 
 
 class ChunkIndex(Protocol):
@@ -31,6 +31,13 @@ class ChunkIndex(Protocol):
         ...
 
 
+class RefExtractor(Protocol):
+    """Finds references in an item's title and body. Pure: no lookups. knowledge.py provides it, and
+    the store calls it inside apply() for new and changed items."""
+
+    def __call__(self, item: Item) -> list[Ref]: ...
+
+
 class Store(Protocol):
     def apply(self, batch: SyncBatch) -> None:
         """One transaction: removals and restrictions, then grants, then content and index updates."""
@@ -48,7 +55,16 @@ class Store(Protocol):
 
     def chunks(self, scope: Scope, ids: Sequence[int]) -> dict[int, Chunk]: ...
     def thread(self, scope: Scope, thread_id: str) -> list[Item]: ...
-    def links(self, scope: Scope, item_id: str) -> list[Link]: ...
+    def links(self, scope: Scope, item_id: str) -> list[Link]:
+        """Links in both directions, source and text."""
+        ...
+
+    def find(self, scope: Scope, keys: Sequence[str]) -> dict[str, list[str]]:
+        """Readable item ids per key or URL, ignoring case. Unknown and forbidden keys are both absent."""
+        ...
+
+    def person_for_email(self, email: str) -> str | None: ...
+    def person_of(self, principal_id: str) -> str | None: ...
     def changes(self, scope: Scope, item_id: str) -> list[Change]: ...
     def freshness(self, scope: Scope) -> dict[str, datetime]:
         """Last successful sync per source the caller has at least one readable container in."""
