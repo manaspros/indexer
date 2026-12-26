@@ -22,6 +22,13 @@ _BOUNDARIES = (
     re.compile(r"\s+"),
 )
 
+# A Slack channel mention, also when it was cut short. Hidden and made-up channels must be equally
+# impossible to find, so nothing searchable may contain an id.
+_CHANNEL_REF = re.compile(r"<#[A-Z0-9]*(?:\|[^>\n]*)?>?")
+# Used only while splitting: the first character of a mention, and the rest of it.
+_REF_START, _REF_REST = "\ue001", "\ue000"
+_OWN_MARKS = str.maketrans(_REF_START + _REF_REST, "\ufffd\ufffd")
+
 
 class Piece(NamedTuple):
     start: int
@@ -31,22 +38,26 @@ class Piece(NamedTuple):
 
 def chunk_item(item: Item, container_name: str, thread_root: Item | None = None) -> list[Piece]:
     """`thread_root` is ignored unless it is in the item's own container: its readers may differ."""
-    body = item.body
+    body = item.body.translate(_OWN_MARKS)
+    text = item.body
+    if item.source == "slack":
+        body = _CHANNEL_REF.sub(lambda m: _REF_START + _REF_REST * (len(m[0]) - 1), body)
+        text = _CHANNEL_REF.sub(_blank, text)
     conversation = item.kind in CONVERSATION_KINDS
     if conversation:
         location = _conversation_location(item, container_name, thread_root)
     else:
-        location = [_shorten(item.title, 200)]
+        location = [_shorten(_title(item), 200)]
 
     whole = _trim(body, 0, len(body))
     if whole is None:
-        return [Piece(0, _join(location), "")] if item.title.strip() else []
+        return [Piece(0, _join(location), "")] if _title(item).strip() else []
     if whole[1] - whole[0] <= MAX_CHARS or conversation:
         sections = [(0, len(body), [])]
     else:
         sections = list(_sections(body))
     return [
-        Piece(start, _join(location + path), body[start:end])
+        Piece(start, _join(location + path), text[start:end])
         for section_start, section_end, path in sections
         for start, end in _split(body, section_start, section_end)
     ]
@@ -55,11 +66,25 @@ def chunk_item(item: Item, container_name: str, thread_root: Item | None = None)
 def _conversation_location(item: Item, container_name: str, root: Item | None) -> list[str]:
     parts = [_shorten(container_name, 80)]
     if root is not None and root.id != item.id and root.container_id == item.container_id:
-        parts.append(_shorten(root.title or root.body, 180))
-    title = _shorten(item.title, 180)
+        parts.append(_shorten(_title(root) or _without_refs(root, root.body), 180))
+    title = _shorten(_title(item), 180)
     if title not in parts:
         parts.append(title)
     return parts
+
+
+def _title(item: Item) -> str:
+    return _without_refs(item, item.title)
+
+
+def _without_refs(item: Item, text: str) -> str:
+    return _CHANNEL_REF.sub(" ", text) if item.source == "slack" else text
+
+
+def _blank(ref: re.Match[str]) -> str:
+    """As long as the mention, with no searchable word. Spaces in the middle, because phrase search
+    collapses them: the length of an id cannot be told either."""
+    return "\u25a1" + " " * (len(ref[0]) - 2) + "\u25a1"
 
 
 def _sections(body: str) -> Iterator[tuple[int, int, list[str]]]:
@@ -77,7 +102,8 @@ def _sections(body: str) -> Iterator[tuple[int, int, list[str]]]:
                 yield start, position, [name for _, name in path]
                 start = position
             level = len(heading[1])
-            name = _shorten(heading[2].rstrip().rstrip("#"), 100)
+            name = heading[2].rstrip().rstrip("#").replace(_REF_START, " ").replace(_REF_REST, "")
+            name = _shorten(name, 100)
             path = [(depth, text) for depth, text in path if depth < level] + [(level, name)]
         position += len(line)
     yield start, len(body), [name for _, name in path]
@@ -93,8 +119,10 @@ def _split(body: str, start: int, end: int, strength: int = 0) -> Iterator[tuple
         yield span
         return
     if strength == len(_BOUNDARIES):
-        for cut in range(start, end, MAX_CHARS):
-            yield cut, min(cut + MAX_CHARS, end)
+        while start < end:
+            cut = _outside_ref(body, start, min(start + MAX_CHARS, end))
+            yield start, cut
+            start = cut
         return
     cuts = [start, *(match.end() for match in _BOUNDARIES[strength].finditer(body, start, end)), end]
     parts = [part for left, right in pairwise(cuts) if (part := _trim(body, left, right))]
@@ -105,6 +133,18 @@ def _split(body: str, start: int, end: int, strength: int = 0) -> Iterator[tuple
             packed_start = part_start
         packed_end = part_end
     yield from _split(body, packed_start, packed_end, strength + 1)
+
+
+def _outside_ref(body: str, start: int, cut: int) -> int:
+    """Move a cut inside a mention to its start, or to its end if the mention starts the chunk."""
+    before = cut
+    while before < len(body) and body[before] == _REF_REST:
+        before -= 1
+    if before > start:
+        return before
+    while cut < len(body) and body[cut] == _REF_REST:
+        cut += 1
+    return cut
 
 
 def _trim(body: str, start: int, end: int) -> tuple[int, int] | None:

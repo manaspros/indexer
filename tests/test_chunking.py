@@ -1,7 +1,13 @@
+import random
+import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
+
 from indexer.chunking import MAX_CHARS, chunk_item
+from indexer.lexical import tokenize
 from indexer.models import Item
 
 T = datetime(2026, 1, 1, tzinfo=UTC)
@@ -106,3 +112,83 @@ def test_nearly_empty_sections_join_the_next_one():
     assert pieces[0].prefix == "T > A > B"
     assert pieces[0].text.startswith("# A\n## B\ntext")
     assert len(pieces) < 50
+
+
+# --- Slack channel references -----------------------------------------------------------------------
+
+
+def slack(body, title="", kind="message", **kw):
+    return Item("slack:1", "slack", "s:c", kind, title, body, T, T, **kw)
+
+
+def test_channel_reference_is_masked_at_the_same_length():
+    body = "see <#C0SECRET> and <#C1|old name> now"
+    [piece] = chunk_item(slack(body), "general")
+    assert len(piece.text) == len(body)
+    assert tokenize(piece.text) == tokenize("see and now")
+    assert piece.text.startswith("see ") and piece.text.endswith(" now")
+
+
+def test_masks_look_the_same_whatever_the_length_of_the_id():
+    pieces = [chunk_item(slack(f"see <#{id}>"), "g")[0] for id in ("C1", "C0SECRETSECRET")]
+    texts = {" ".join(piece.text.split()) for piece in pieces}
+    assert len(texts) == 1
+
+
+def test_reference_at_the_edge_or_alone_stays_inside_the_chunk():
+    for body in ("<#C0SECRET>", "<#C0SECRET> hi <#C0SECRET>"):
+        [piece] = chunk_item(slack(body), "general")
+        assert (piece.start, len(piece.text)) == (0, len(body))
+
+
+def test_only_slack_text_is_masked():
+    [piece] = chunk_item(item("use <#C0SECRET> here"), "docs")
+    assert piece.text == "use <#C0SECRET> here"
+
+
+def test_references_are_removed_from_the_prefix_even_if_cut_short():
+    root = replace(slack("x", title="asha: moved to <#C0SECRET> today"), id="slack:root")
+    [piece] = chunk_item(slack("yes", title="ben <#C0SEC", thread_id="slack:root"), "general", root)
+    assert piece.prefix == "general > asha: moved to today > ben"
+    root = replace(root, title="", body="z " * 86 + "<#C0SECRET>")
+    assert "C0" not in chunk_item(slack("yes", thread_id="slack:root"), "general", root)[0].prefix
+    heading = chunk_item(slack("# About <#C0SECRET> x\n" + "word " * 500, kind="document"), "general")
+    assert {p.prefix for p in heading} == {"About x"}
+
+
+REFERENCE = re.compile(r"<#[A-Z0-9]+(?:\|[^>\n]*)?>")
+
+
+@pytest.mark.parametrize("seed", range(150))
+def test_body_slice_is_exact_for_every_chunk(seed):
+    rng = random.Random(seed)
+    parts = ["<#C0SECRET>", "<#C1|a name. With a stop>", "<#", "<#C0SECRET>" * 30, "word", " ", "\n",
+             "\n\n", ". ",
+             "\n# Head <#C2>\n", "```\n", "x" * 700, "é漢字。", "\ue000", "\ue001", "\u25a1",
+             "🙂", "\f", "a" * 1490]
+    source = rng.choice(["slack", "slack", "github"])
+    kind = rng.choice(["message", "comment", "issue", "document"])
+    body = "".join(rng.choices(parts, k=rng.randrange(1, 60)))
+    pieces = chunk_item(replace(item(body, "T", kind), source=source), "general")
+    references = [m.span() for m in REFERENCE.finditer(body)] if source == "slack" else []
+    end = 0
+    for piece in pieces:
+        shown = body[piece.start:piece.start + len(piece.text)]
+        assert len(shown) == len(piece.text) <= MAX_CHARS
+        assert body[end:piece.start].strip() == "", "nothing is left out between chunks"
+        end = piece.start + len(piece.text)
+        inside = [(a, b) for a, b in references if a < end and b > piece.start]
+        assert all(piece.start <= a and b <= end for a, b in inside), "a border cuts a reference"
+        if source == "slack":
+            assert "C0SECRET" not in piece.text and "C0" not in piece.prefix
+            assert tokenize(REFERENCE.sub(" □ ", shown)) == tokenize(piece.text)
+        else:
+            assert shown == piece.text
+    assert body[end:].strip() == ""
+
+
+def test_many_references_stay_fast():
+    started = time.process_time()
+    for body in ("<#C0SECRET>" * 20_000, "<#" * 100_000, "<#A|" * 50_000, "\ue000" * 200_000):
+        chunk_item(slack(body), "general")
+    assert time.process_time() - started < 10

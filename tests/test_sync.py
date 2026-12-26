@@ -1,4 +1,5 @@
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -247,7 +248,7 @@ def test_a_crashed_process_frees_its_job_after_the_lease(tmp_path, store, clock,
         scheduler.run_due(["access"])
     slack.access = original
     assert scheduler.run_due(["access"]) == 0
-    clock.advance(minutes=11)
+    clock.advance(minutes=3)
     assert scheduler.run_due(["access"]) == 1
 
 
@@ -420,3 +421,57 @@ def test_a_failed_run_and_access_syncs_do_not_count_as_synced(tmp_path, store, c
     slack.fail = {"content"}
     make(tmp_path, store, clock, slack).run_due()
     assert store.synced == []
+
+
+def test_nothing_is_stored_after_the_source_was_disconnected_mid_run(tmp_path, store, clock, slack):
+    clock.now = datetime.now(UTC)
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due(["access"])
+    store.applied.clear()
+
+    def sync(cursor, incarnation):
+        clock.advance(minutes=-5)       # as after a long sleep: the lease has run out
+        scheduler._renew("slack", "content")
+        assert forget_jobs(tmp_path / "index.db", "slack") is True
+        yield SyncBatch("slack", clock(), cursor="late")
+    slack.sync = sync
+    scheduler.run_due(["content"])
+    assert store.applied == []
+
+
+def test_a_quiet_job_keeps_its_lease(tmp_path, store, clock, slack, monkeypatch):
+    monkeypatch.setattr("indexer.sync.HEARTBEAT", 0.01)
+    clock.now, answers = datetime.now(UTC), []
+
+    def access(sweep):
+        clock.advance(minutes=-5)
+        time.sleep(0.05)                # the lease now ends in the past
+        clock.advance(minutes=5)
+        deadline = time.monotonic() + 10
+        while not answers or answers[-1] is not False:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+            with scheduler._db() as db:
+                until = db.execute("SELECT lease_until FROM sync_jobs WHERE kind = 'access'").fetchone()[0]
+            answers.append(until <= clock().timestamp())
+        yield SyncBatch("slack", clock())
+    slack.access = access
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due(["access"])
+    assert answers[-1] is False
+
+
+def test_stopping_frees_jobs_that_are_still_blocked(tmp_path, store, clock, slack):
+    entered, release = threading.Event(), threading.Event()
+
+    def access(sweep):
+        entered.set()
+        release.wait(10)
+        yield SyncBatch("slack", clock())
+    slack.access = access
+    scheduler = make(tmp_path, store, clock, slack, tick=0.01)
+    scheduler.start()
+    assert entered.wait(10)
+    scheduler.stop(timeout=0.05)
+    assert forget_jobs(tmp_path / "index.db", "slack") is True
+    release.set()

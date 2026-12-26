@@ -183,6 +183,10 @@ class Scope:
 
 @dataclass(frozen=True)
 class Chunk:
+    """A searchable piece of an item. `text` can differ from the body: Slack channel mentions are masked at
+    the same length, so that their ids cannot be searched for. To show a chunk, use
+    item.body[chunk.start : chunk.start + len(chunk.text)] and hide what this reader may not see.
+    """
     id: int
     item_id: str
     container_id: str
