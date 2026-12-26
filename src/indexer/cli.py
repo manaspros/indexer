@@ -62,8 +62,7 @@ def make_scheduler(app: App) -> Scheduler:
     return Scheduler(
         config.db_path, app.store, factories, listen=listening, embed=app.embed,
         content_every=timedelta(minutes=config.content_minutes),
-        access_every=timedelta(minutes=config.access_minutes),
-        max_age_restricted=config.max_age_restricted, max_age_members=config.max_age_members)
+        access_every=timedelta(minutes=config.access_minutes))
 
 
 # Commands. Each returns an exit code.
@@ -312,26 +311,31 @@ def _cause(source: str) -> str:
 
 def cmd_containers(args: argparse.Namespace) -> int:
     """For the administrator only: this list ignores everyone's access."""
+    from .store import _excluded  # the rule that is enforced, so that this list cannot disagree with it
     config = Config.load(args.home)
     build(config).close()       # makes sure the table exists
     with closing(sqlite3.connect(config.db_path)) as db:
         rows = db.execute("SELECT id, kind, name, acl_mode, source, acl_complete, observed_at"
                           " FROM containers ORDER BY id").fetchall()
+        excluded = _excluded(db, config.admin_rules, {row[0] for row in rows})
+        derived = {id for (id,) in db.execute("SELECT container_id FROM container_parents")}
     now = utc_now()
     oldest = {"members": now - config.max_age_members, "restricted": now - config.max_age_restricted}
     causes: set[str] = set()
     for id, kind, name, mode, source, complete, observed_at in rows:
-        excluded = "  EXCLUDED" if (id in config.excluded_containers
-                                    or id.partition(":")[0] in config.excluded_sources) else ""
-        hidden = ""
+        marks = ""
+        if id in config.excluded_containers or source in config.excluded_sources:
+            marks = "  EXCLUDED"
+        elif id in excluded:
+            marks = "  EXCLUDED: " + ("everything it comes from is" if id in derived else "by its earlier id")
         if not complete:
-            hidden = "  HIDDEN: reader list incomplete"
+            marks += "  HIDDEN: reader list incomplete"
             causes.add(f"{source}, incomplete: {_cause(source)}.")
         elif observed_at < oldest[mode].timestamp():
-            hidden = "  HIDDEN: reader list out of date"
+            marks += "  HIDDEN: reader list out of date"
             causes.add(f"Out of date: {OUT_OF_DATE}. See `indexer status`.")
         print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}"
-              f"{excluded}{hidden}")
+              f"{marks}")
     if causes:
         print("\nHidden from everyone until the reader list is good again.")
         print("\n".join(sorted(causes)))
@@ -502,7 +506,7 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
 
     with closing(build(config)) as app:
         try:
-            scheduler = make_scheduler(app)
+            make_scheduler(app)
         except ConfigError as error:        # such as a token file that others can read
             yield "FAIL", str(error)
             return

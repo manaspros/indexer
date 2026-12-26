@@ -487,3 +487,26 @@ def test_a_slack_export_says_what_it_could_not_finish(ready, tmp_path, capsys, m
     assert ready("import-slack", str(tmp_path / "x.zip")) == 1
     out, err = capsys.readouterr()
     assert "Imported 1 messages" in out and "but not C9 (fatal_error)" in out and "Unexpected" not in err
+
+
+def test_containers_marks_everything_an_exclusion_covers_and_says_why(ready, capsys):
+    now = datetime.now(UTC)
+
+    def team(name, **lineage):
+        return Container(f"linear:team:{name}", "linear", "team", name, Acl("restricted", frozenset(), now),
+                         **lineage)
+    with closing(SqliteStore(ready.home / "index.db")) as store:
+        store.apply(SyncBatch("linear", now, containers=[
+            team("hr"), team("open"), team("moved", formerly="linear:team:old"),
+            team("part", parents=frozenset({"linear:team:hr"})),
+            team("mixed", parents=frozenset({"linear:team:hr", "linear:team:open"}))]))
+    settings = Config.load(ready.home)
+    settings.excluded_containers = ["linear:team:hr", "linear:team:old"]
+    settings.save()
+    capsys.readouterr()
+    assert ready("containers") == 0
+    lines = {line.split("  ")[0]: line for line in capsys.readouterr().out.splitlines()}
+    assert lines["linear:team:hr"].endswith("EXCLUDED")
+    assert "EXCLUDED: by its earlier id" in lines["linear:team:moved"]
+    assert "EXCLUDED: everything it comes from is" in lines["linear:team:part"]
+    assert "EXCLUDED" not in lines["linear:team:open"] + lines["linear:team:mixed"]

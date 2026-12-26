@@ -53,8 +53,8 @@ SEARCH = (
     "Older documents may be out of date, so compare dates; `superseded_by` names a known replacement. "
     "Results are passages: `complete` is false when the source has more text, which read_source returns "
     "from `line`. Fields with nothing to say are left out, such as `updated` for an item never changed. "
-    "`coverage` lists the sources searched and when each was last checked, which does not mean that nothing is "
-    "missing. "
+    "`coverage` lists the sources searched and when each was last checked, which does not mean that "
+    "nothing is missing. "
     "`matches.exact` counts passages containing every `exact` term (`exact_at_least`: not all were checked). "
     "`matches.ranked` is how many were "
     "ranked, not how many are relevant.")

@@ -67,8 +67,6 @@ class Scheduler:
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
                  sweep_every: timedelta = timedelta(days=1),
-                 max_age_restricted: timedelta = timedelta(hours=1),
-                 max_age_members: timedelta = timedelta(hours=24),
                  clock: Callable[[], datetime] = utc_now,
                  jitter: Callable[[], float] = random.random,
                  tick: float = 1.0) -> None:
