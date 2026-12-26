@@ -71,7 +71,7 @@ class Item:
 class Link:
     """A relation between two items or an item and a principal. Needs both ends and all evidence visible."""
     src: str
-    rel: str                    # mentions, closes, part_of, blocks, duplicates, supersedes, assigned_to, leads
+    rel: str                    # mentions, closes, part_of, blocks, duplicates, supersedes, assigned_to
     dst: str
     basis: Literal["recorded", "stated", "inferred"]
     evidence: tuple[str, ...]   # item ids, never empty
@@ -110,7 +110,7 @@ class Grant:
     """What a person allowed one agent to use. Can only narrow the person's own access."""
     sources: frozenset[str] | None = None       # None: every source
     private: bool = False                       # allow containers whose ACL mode is "restricted"
-    containers: frozenset[str] = frozenset()    # restricted containers allowed by name, even if not private
+    containers: frozenset[str] = frozenset()    # restricted containers allowed by name
 
 
 @dataclass(frozen=True)
