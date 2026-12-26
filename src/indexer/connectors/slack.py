@@ -3,7 +3,13 @@
 The bot token reads only the channels the bot was invited to. Events (listen) are the fast path and only
 ever carry hints: for anything about access, the current state is read back from Slack. Polling (sync)
 and access() repair whatever an event missed. sync() never stops re-reading history: after the first pass
-it starts over, newest first, which is how lost edits and deletions of old messages are found.
+it starts over, newest first, which is how lost edits and deletions of old messages are found: within 15
+minutes for messages (and replies to messages) of the last two days, otherwise within 24 hours plus the time
+one pass takes. That time is set by the number of threads: at Slack's 50 requests a minute, 3,000 an hour.
+
+If Slack changes a channel's id (it does when a private channel is shared with another company), the event
+names both ids. If the event is lost, the API offers no way to ask for the former id, so sync() compares when
+and by whom the channels were created. Slack documents both fields, but not that they survive the change.
 
 Channel mentions are stored as "<#C123>", never with a name. Call show_channels() before showing text.
 
@@ -576,7 +582,7 @@ class SlackConnector:
     # ports.Connector
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
-             reply_threads: Callable[[str], set[str]] = lambda container: set()) -> Iterator[SyncBatch]:
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Cursor per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
         finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it,
         `inc` the store's incarnation of the container that this progress belongs to, `bad` what failed,
@@ -624,8 +630,15 @@ class SlackConnector:
 
         failed: set[str] = set()
 
+        held: dict[str, set[str]] = {}
+
         def roots(cid: str) -> set[str]:
-            return {thread.rpartition("/")[2] for thread in reply_threads(channel_id(cid))}
+            """The stored threads that hold a reply, by their root's ts. Asked once per run, because it reads
+            the whole channel. Threads stored during the run are checked by the next one."""
+            if cid not in held:
+                stored = reply_threads(channel_id(cid)) if reply_threads else ()
+                held[cid] = {thread.rpartition("/")[2] for thread in stored}
+            return held[cid]
 
         for cid, s in state.items():
             try:

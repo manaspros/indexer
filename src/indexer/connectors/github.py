@@ -171,7 +171,8 @@ class GitHubConnector:
     def _run(self, api: Api) -> _Run:
         return _Run(api, self._now, self._include, self._token().startswith("ghs_"))
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         return self._run(self._content_api).sync(cursor, incarnation)
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:

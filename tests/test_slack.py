@@ -1,6 +1,8 @@
 import json
+import sqlite3
 import threading
-from datetime import timedelta
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 
 import pytest
@@ -15,6 +17,8 @@ from indexer.connectors.slack import (
     show_channels,
 )
 from indexer.knowledge import extract_refs
+from indexer.store import SqliteStore
+from indexer.sync import Scheduler
 
 DAY = timedelta(days=1)
 
@@ -826,3 +830,33 @@ def test_a_reply_stored_by_an_event_is_removed_with_its_vanished_root(slack):
     assert mirror.bodies() == ["psst"]
     resync(slack, mirror)
     assert mirror.bodies() == []
+
+
+def test_the_scheduler_gives_sync_what_it_needs_to_remove_lost_replies(slack, tmp_path):
+    """With the real store and scheduler, so that an argument that is not passed on is noticed."""
+    slack.now = datetime.now(UTC)
+    alone, vanished = (slack.post("CPUB", f"root {n}", ago=(9 + n) * DAY) for n in range(2))
+    for root in (alone, vanished):
+        slack.post("CPUB", "password is hunter2", thread=root, ago=8 * DAY)
+    path, connector = tmp_path / "s.db", slack.connector()
+    store = SqliteStore(path, clock=lambda: slack.now)
+    scheduler = Scheduler(path, store, {"slack": lambda: connector}, clock=lambda: slack.now)
+
+    def bodies():
+        with closing(sqlite3.connect(path)) as db:
+            return sorted(row[0] for row in db.execute("SELECT body FROM items"))
+
+    assert scheduler.run_once() and len(bodies()) == 4
+    slack.messages["CPUB"] = {alone: slack.messages["CPUB"][alone]}
+    slack.now += timedelta(hours=25)
+    assert scheduler.run_once() and bodies() == ["root 0"]
+
+
+def test_stored_threads_are_looked_up_once_per_channel_and_run(slack):
+    slack.page = 1
+    for n in range(5):
+        slack.post("CPUB", f"m{n}", ago=(n + 1) * DAY)
+    asked = []
+    lookup = lambda container: asked.append(container) or set()  # noqa: E731
+    list(slack.connector().sync(None, lambda container: 1, lookup))
+    assert sorted(asked) == ["slack:channel:CPRIV", "slack:channel:CPUB"]

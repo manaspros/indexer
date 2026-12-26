@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Protocol
 
 from .models import (
+    AccessHealth,
     Caller,
     Change,
     Chunk,
@@ -62,6 +63,10 @@ class Store(Protocol):
     def record_sync(self, source: str, at: datetime) -> None:
         """Called once when a scheduled sync() run ends without error. `at` is when that run was due to
         start. Never the time of a batch, an event or the end of the run: those reveal hidden activity."""
+        ...
+
+    def reply_threads(self, container_id: str) -> set[str]:
+        """For syncing only. The thread ids in a container with at least one stored item besides the root."""
         ...
 
     def incarnation(self, container_id: str) -> int | None:
@@ -121,6 +126,10 @@ class PeopleAdmin(Protocol):
     def unlink_person(self, person_id: str, principal_id: str) -> None: ...
     def people(self) -> list[Person]: ...
 
+    def access_health(self) -> dict[str, AccessHealth]:
+        """Per source, how much is hidden for want of a good reader list."""
+        ...
+
     def forget_source(self, source: str) -> None:
         """Delete everything stored about a source, then shrink the files so its text is gone from disk.
         A later reconnect starts from nothing."""
@@ -151,13 +160,16 @@ class Connector(Protocol):
     with a lock, copy it before iterating, and never hold the lock while waiting or making a request."""
     source: str
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
         Containers and their ACLs come before, or with, the first item in them.
 
         The caller applies each batch before asking for the next. The cursor records, per container, the
         incarnation its content was fetched under, read after the container's batch was applied. If the
         store now reports another one, the content was deleted meanwhile: backfill that container again.
+
+        reply_threads is Store.reply_threads, for sources that do not say when a thread loses its last reply.
         """
         ...
 
