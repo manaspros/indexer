@@ -91,7 +91,18 @@ def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:
 
 
 # A change to any of these changes what an index holds, so an index built before it is not reused.
-_INDEX_MODULES = ("chunking", "claims", "dense", "lexical", "models", "models_local", "ontology", "store")
+_INDEX_MODULES = (
+    "chunking",
+    "claims",
+    "dense",
+    "identity",
+    "knowledge",
+    "lexical",
+    "models",
+    "models_local",
+    "ontology",
+    "store",
+)
 
 
 def _index_code() -> str:
