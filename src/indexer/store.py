@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -364,16 +364,21 @@ class SqliteStore:
 
     def links(self, scope: Scope, item_id: str) -> list[Link]:
         with self._view(scope) as (db, containers):
-            rows = db.execute(f"SELECT {_LINK} FROM links WHERE src = ?1 OR dst = ?1 ORDER BY id", (item_id,))
-            links = [_link(row) for row in rows]
-            ends = {end for link in links for end in (link.src, link.dst)}
-            readable = _readable_items(db, containers, ends.union(*(link.evidence for link in links)))
-            visible = readable | _appearing(db, containers, ends - readable)
-            return [
-                link
-                for link in links
-                if link.evidence and readable.issuperset(link.evidence) and {link.src, link.dst} <= visible
-            ] + _text_links(db, containers, item_id)
+            return _links(db, containers, [item_id])
+
+    def links_among(self, scope: Scope, item_ids: Sequence[str], rels: Collection[str]) -> list[Link]:
+        with self._view(scope) as (db, containers):
+            return _links(db, containers, item_ids, rels)
+
+    def with_replies(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
+        with self._view(scope) as (db, containers):
+            rows = db.execute(
+                "SELECT DISTINCT thread_id, container_id FROM items"
+                f" WHERE thread_id {_IN} AND id != thread_id",
+                (_json(item_ids),),
+            ).fetchall()
+            answered = {root for root, container_id in rows if container_id in containers}
+            return _readable_items(db, containers, answered)
 
     def find(self, scope: Scope, keys: Sequence[str]) -> dict[str, list[str]]:
         with self._view(scope) as (db, containers):
@@ -1086,23 +1091,53 @@ def _items_with_key(
     return {id for id, container_id in rows if container_id in containers}
 
 
-def _text_links(db: sqlite3.Connection, containers: frozenset[str] | _Containers, item_id: str) -> list[Link]:
-    if not _readable_items(db, containers, [item_id]):
-        return []
-    found = [
-        (item_id, rel, target, basis)
-        for rel, key, basis in db.execute("SELECT rel, key, basis FROM refs WHERE item_id = ?", (item_id,))
-        for target in _items_with_key(db, containers, key)
-    ]
-    incoming = db.execute(
-        "SELECT r.item_id, r.rel, r.basis FROM items i JOIN refs r ON r.key IN (i.key, i.url_key)"
-        " WHERE i.id = ?",
-        (item_id,),
+def _links(
+    db: sqlite3.Connection,
+    containers: frozenset[str] | _Containers,
+    ids: Iterable[str],
+    rels: Collection[str] | None = None,
+) -> list[Link]:
+    """Links from or to any of these, each once. Only these relations, unless rels is None."""
+    listed = _json(set(ids))
+    rows = db.execute(f"SELECT {_LINK} FROM links WHERE src {_IN} OR dst {_IN} ORDER BY id", (listed, listed))
+    links = [_link(row) for row in rows if rels is None or row[1] in rels]
+    ends = {end for link in links for end in (link.src, link.dst)}
+    readable = _readable_items(db, containers, ends.union(*(link.evidence for link in links)))
+    visible = readable | _appearing(db, containers, ends - readable)
+    return [
+        link
+        for link in links
+        if link.evidence and readable.issuperset(link.evidence) and {link.src, link.dst} <= visible
+    ] + _text_links(db, containers, listed, rels)
+
+
+def _text_links(
+    db: sqlite3.Connection,
+    containers: frozenset[str] | _Containers,
+    listed: str,
+    rels: Collection[str] | None,
+) -> list[Link]:
+    """Resolve references: from these items to whatever has the key, and from others to these."""
+    outgoing = db.execute(
+        "SELECT r.item_id, r.rel, r.basis, t.id FROM refs r JOIN items t ON t.key = r.key"
+        f" WHERE r.item_id {_IN} UNION"
+        " SELECT r.item_id, r.rel, r.basis, t.id FROM refs r JOIN items t ON t.url_key = r.key"
+        f" WHERE r.item_id {_IN}",
+        (listed, listed),
     ).fetchall()
-    sources = _readable_items(db, containers, {src for src, _, _ in incoming})
-    found += [(src, rel, item_id, basis) for src, rel, basis in incoming if src in sources]
+    incoming = db.execute(
+        "SELECT r.item_id, r.rel, r.basis, t.id FROM items t JOIN refs r ON r.key IN (t.key, t.url_key)"
+        f" WHERE t.id {_IN}",
+        (listed,),
+    ).fetchall()
+    found = [row for row in (*outgoing, *incoming) if rels is None or row[1] in rels]
+    readable = _readable_items(db, containers, {id for src, _, _, dst in found for id in (src, dst)})
     # Reversed, so that "recorded" is written last and wins.
-    strongest = {(src, rel, dst): basis for src, rel, dst, basis in sorted(found, reverse=True) if src != dst}
+    strongest = {
+        (src, rel, dst): basis
+        for src, rel, basis, dst in sorted(found, reverse=True)
+        if src != dst and src in readable and dst in readable
+    }
     return [
         Link(src, rel, dst, basis, (src,), "text") for (src, rel, dst), basis in sorted(strongest.items())
     ]
