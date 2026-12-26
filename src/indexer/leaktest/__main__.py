@@ -14,19 +14,20 @@ from .report import as_json, as_text
 from .suite import CATEGORIES, run_suite
 from .target import MakeTarget
 
-OURS = {"product": "indexer.leaktest.product:direct", "product-mcp": "indexer.leaktest.product:over_mcp"}
+OURS = {"product": "indexer.leaktest.product:direct", "product-mcp": "indexer.leaktest.product:over_mcp",
+        "product-http": "indexer.leaktest.product:over_http"}
 
 
 def find_target(name: str) -> MakeTarget:
-    """product (store and search), product-mcp (through the MCP server), reference, reference:bug,bug or
-    package.module:factory, where factory() returns a new Target."""
+    """product (store and search), product-mcp (through the MCP server), product-http (the same over HTTP),
+    reference, reference:bug,bug or package.module:factory, where factory() returns a new Target."""
     module, _, rest = OURS.get(name, name).partition(":")
     if module == "reference":
         bugs = [b for b in rest.split(",") if b]
         ReferenceTarget(*bugs)      # refuse an unknown bug before the run starts
         return lambda: ReferenceTarget(*bugs)
     if not rest:
-        raise ValueError("expected product, product-mcp, reference or package.module:factory")
+        raise ValueError("expected product, product-mcp, product-http, reference or package.module:factory")
     return getattr(importlib.import_module(module), rest)
 
 
