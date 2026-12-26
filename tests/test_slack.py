@@ -1,0 +1,508 @@
+import json
+import threading
+from datetime import timedelta
+from importlib.resources import files
+
+import pytest
+from fixtures.slack.fake import NOW, FakeSlack, FakeSocket, Mirror, person, ts
+
+from indexer.connectors.slack import (
+    HIDDEN_CHANNEL,
+    SlackError,
+    message_text,
+    plain_text,
+    show_channels,
+)
+
+DAY = timedelta(days=1)
+
+
+@pytest.fixture
+def slack():
+    fake = FakeSlack()
+    fake.channel("CPUB", "payments", ["UBOT", "UASHA", "UGUS"])
+    fake.channel("CPRIV", "leads", ["UBOT", "UASHA"], private=True)
+    return fake
+
+
+def synced(slack, **options):
+    connector, mirror = slack.connector(**options), Mirror()
+    mirror.run(connector.sync(None))
+    return connector, mirror
+
+
+def event(body, eid="Ev1", at=None):
+    return {"event_id": eid, "event": {"event_ts": at or ts(NOW)} | body}
+
+
+def names(user):
+    return {"U1": "Asha"}.get(user, user)
+
+
+# Text
+
+@pytest.mark.parametrize("raw, shown", [
+    ("Hi <@U1>, ask <@U1|asha>", "Hi @Asha, ask @Asha"),
+    ("See <https://x.io/a?b=1&amp;c=2>", "See https://x.io/a?b=1&c=2"),
+    ("<https://x.io/a|the doc>", "[the doc](https://x.io/a)"),
+    ("<http://x.io|x.io>", "http://x.io"),
+    ("<!here> <!subteam^S1|@eng> <!subteam^S1>", "@here @eng @user-group"),
+    ("<!date^1^{date}|1 Jan>", "1 Jan"),
+    ("<mailto:a@x.io|a@x.io>", "a@x.io"),
+    ("a &lt; b &amp;&amp; c", "a < b && c"),
+    ("run ```x = 1 &lt; 2\n<http://x.io|x.io>``` ok", "run \n```\nx = 1 < 2\nx.io\n```\n ok"),
+    ("<https://acme.slack.com/archives/C1/p17?thread_ts=1.2&amp;cid=C1>",
+     "https://acme.slack.com/archives/C1/p17"),
+])
+def test_markup_becomes_readable(raw, shown):
+    assert plain_text(raw, names) == shown
+
+
+def test_channel_names_are_never_stored_and_are_resolved_per_reader():
+    text = plain_text("moved to <#CSECRET|project-falcon> from <#CPUB|payments>", names)
+    assert "falcon" not in text and "payments" not in text
+    shown = show_channels(text, {"slack:channel:CPUB": "#payments"})
+    assert shown == f"moved to {HIDDEN_CHANNEL} from #payments"
+    assert show_channels("<#CNONE>", {}) == show_channels("<#CSECRET>", {})
+
+
+def test_previews_and_quoted_messages_are_left_out():
+    text = message_text({"text": "look", "attachments": [
+        {"is_msg_unfurl": True, "channel_id": "CPRIV", "channel_name": "leads", "text": "secret"},
+        {"from_url": "https://docs.example.com/1", "title": "private plan"},
+        {"title": "Alert", "text": "disk full", "fields": [{"title": "host", "value": "db1"}]},
+    ]}, names)
+    assert text == "look\nAlert\ndisk full\nhost: db1"
+
+
+def test_blocks_are_used_when_there_is_no_text():
+    rich = {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+        {"type": "text", "text": "ask <b> "}, {"type": "user", "user_id": "U1"},
+        {"type": "text", "text": " in "}, {"type": "channel", "channel_id": "C9"}]}]}
+    assert message_text({"text": "", "blocks": [rich]}, names) == "ask <b> @Asha in <#C9>"
+
+
+# Records
+
+def test_items_carry_thread_author_time_and_canonical_url(slack):
+    root = slack.post("CPUB", "Should we <https://github.com/a/b/pull/123|merge>?", ago=2 * DAY)
+    slack.post("CPUB", "Yes", user="UBEN", thread=root, ago=DAY, edited={"user": "UBEN", "ts": ts(NOW)})
+    _, mirror = synced(slack)
+    first, reply = mirror.items[f"slack:msg:CPUB/{root}"], next(
+        i for i in mirror.items.values() if i.body == "Yes")
+    assert first.thread_id == first.id == reply.thread_id
+    assert first.title == "Asha: Should we merge?" and reply.title == "Ben"
+    assert first.url == f"https://acme.slack.com/archives/CPUB/p{root.replace('.', '')}"
+    assert reply.author_id == "slack:user:UBEN"
+    assert reply.updated_at > reply.created_at
+    assert first.created_at.microsecond == 100
+
+
+def test_join_messages_and_deletion_markers_are_not_items(slack):
+    slack.post("CPUB", "<@UBEN> has joined the channel", subtype="channel_join")
+    root = slack.post("CPUB", "This message was deleted.", subtype="tombstone")
+    slack.post("CPUB", "reply stays", thread=root, ago=timedelta(minutes=5))
+    assert synced(slack)[1].bodies() == ["reply stays"]
+
+
+# Access
+
+def test_public_channel_is_for_full_members_and_guests_inside_it(slack):
+    _, mirror = synced(slack)
+    assert mirror.containers["slack:channel:CPUB"].acl.mode == "members"
+    assert mirror.readers("CPUB") == {"UASHA", "UBEN", "UGUS"}
+    slack.members["CPUB"].remove("UGUS")
+    mirror.run(slack.connector().access())
+    assert mirror.readers("CPUB") == {"UASHA", "UBEN"}
+
+
+def test_private_channel_has_exactly_its_members(slack):
+    slack.page = 1      # the member list spans pages
+    assert synced(slack)[1].readers("CPRIV") == {"UASHA"}
+
+
+def test_outsiders_and_unclear_accounts_are_not_members_and_lose_their_email(slack):
+    unclear = person("UNEW", "New")
+    del unclear["is_restricted"]
+    slack.users["UNEW"] = unclear
+    slack.channels["CPUB"]["is_ext_shared"] = True
+    slack.members["CPUB"].append("UEXT")
+    _, mirror = synced(slack)
+    eve = mirror.people["slack:user:UEXT"]
+    assert not eve.is_member and eve.email is None and not eve.email_verified
+    assert not mirror.people["slack:user:UNEW"].is_member
+    assert mirror.readers("CPUB") == {"UASHA", "UBEN", "UGUS", "UEXT"}
+    assert mirror.people["slack:user:UASHA"].email_verified
+
+
+def test_unreadable_member_list_hides_a_private_channel(slack):
+    slack.fail["conversations.members", "CPRIV"] = "missing_scope"
+    slack.fail["conversations.members", "CPUB"] = "missing_scope"
+    _, mirror = synced(slack)
+    assert mirror.readers("CPRIV") == set()
+    assert not mirror.containers["slack:channel:CPRIV"].acl.complete
+    assert mirror.readers("CPUB") == {"UASHA", "UBEN"}      # guests only by a list we could not read
+
+
+def test_direct_messages_only_when_asked_for(slack):
+    slack.channel("DIM", None, ["UBOT", "UASHA"], private=True, is_im=True, user="UASHA")
+    assert "slack:channel:DIM" not in synced(slack)[1].containers
+    _, mirror = synced(slack, direct_messages=True)
+    assert mirror.readers("DIM") == {"UASHA"}
+    assert mirror.containers["slack:channel:DIM"].acl.mode == "restricted"
+
+
+def test_access_repairs_lost_conversion_leave_deactivation_and_removal(slack):
+    slack.channel("CGONE", "old", ["UBOT", "UASHA"])
+    slack.post("CGONE", "bye")
+    connector, mirror = synced(slack)
+    slack.channels["CPUB"]["is_private"] = True
+    slack.members["CPRIV"].remove("UASHA")
+    slack.members["CGONE"].remove("UBOT")
+    slack.users["UGUS"]["deleted"] = True
+    slack.now += timedelta(minutes=1)
+    mirror.run(slack.connector().access(sweep=False))        # a new process, which knows nothing
+    assert mirror.readers("CPUB") == {"UASHA"}
+    assert mirror.readers("CPRIV") == set()
+    assert "slack:channel:CGONE" not in mirror.containers and mirror.bodies() == []
+
+
+def test_access_lists_removals_first_and_restricted_channels_before_public(slack):
+    batches = list(slack.connector().access(sweep=False))
+    assert batches[1].all_containers == {"slack:channel:CPUB", "slack:channel:CPRIV"}
+    kinds = [c.kind for b in batches for c in b.containers]
+    assert kinds == ["private_channel", "public_channel"]
+    assert not any(b.items or b.scans for b in batches)
+
+
+def test_a_broken_listing_never_claims_to_be_complete(slack):
+    slack.fail["users.conversations"] = "missing_scope"
+    seen = []
+    with pytest.raises(SlackError):
+        for batch in slack.connector().access():
+            seen.append(batch)
+    assert all(b.all_containers is None for b in seen)
+
+
+def test_sweep_finds_deleted_messages_without_sending_content(slack):
+    root = slack.post("CPUB", "keep")
+    reply = slack.post("CPUB", "reply", thread=root, ago=timedelta(minutes=9))
+    slack.post("CPUB", "reply 2", thread=root, ago=timedelta(minutes=8))
+    lone = slack.post("CPUB", "lone")
+    _, mirror = synced(slack)
+    del slack.messages["CPUB"][reply], slack.messages["CPUB"][lone]
+    slack.now += timedelta(minutes=1)
+    batches = mirror.run(slack.connector().access())
+    assert not any(b.items for b in batches)
+    assert mirror.bodies() == ["keep", "reply 2"]
+
+
+# Sync
+
+def test_backfill_is_newest_first_across_channels(slack):
+    slack.page = 2
+    for cid in ("CPUB", "CPRIV"):
+        for days in (1, 30, 80, 100, 300, 500):
+            slack.post(cid, f"{cid} {days}", ago=days * DAY)
+    batches = list(slack.connector().sync(None))
+    ages = [[(NOW - i.created_at).days for i in b.items] for b in batches if b.items]
+    first_old = next(n for n, page in enumerate(ages) if min(page) >= 90)
+    assert not [page for page in ages[first_old:] if min(page) < 90]
+    assert sum(map(len, ages)) == 12
+
+
+def test_containers_come_before_their_items(slack):
+    slack.post("CPUB", "a")
+    seen = set()
+    for batch in slack.connector().sync(None):
+        seen |= {c.id for c in batch.containers}
+        assert {i.container_id for i in batch.items} <= seen
+
+
+def test_interrupted_backfill_resumes_without_starting_over(slack):
+    slack.page = 5
+    for n in range(40):
+        slack.post("CPUB", f"m{n:02}", ago=timedelta(hours=n + 1))
+    mirror = Mirror()
+    for batch in slack.connector().sync(None):
+        mirror.apply(batch)
+        if len(mirror.items) >= 20:
+            break
+    slack.calls.clear()
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert len(mirror.items) == 40
+    assert slack.calls["conversations.history"] <= 5
+
+
+def test_a_budget_ends_a_long_backfill_and_the_next_call_continues(slack):
+    slack.page = 1
+    for n in range(150):
+        slack.post("CPUB", f"m{n}", ago=timedelta(hours=n + 1))
+    mirror, calls = Mirror(), 0
+    while len(mirror.items) < 150:
+        mirror.run(slack.connector(budget=timedelta(minutes=1)).sync(mirror.cursor))
+        calls += 1
+        assert calls < 20
+    assert calls > 1
+
+
+def test_poll_finds_new_edited_deleted_and_late_replies(slack):
+    root = slack.post("CPUB", "root", ago=20 * timedelta(hours=1))
+    edited = slack.post("CPUB", "before", ago=timedelta(hours=9))
+    gone = slack.post("CPUB", "gone", ago=timedelta(hours=8))
+    _, mirror = synced(slack)
+    slack.now += timedelta(minutes=30)
+    slack.messages["CPUB"][edited] |= {"text": "after", "edited": {"ts": ts(slack.now)}}
+    del slack.messages["CPUB"][gone]
+    slack.post("CPUB", "new", ago=timedelta(minutes=1))
+    slack.post("CPUB", "late reply", thread=root, ago=timedelta(minutes=1))
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert mirror.bodies() == ["after", "late reply", "new", "root"]
+
+
+def test_interrupted_poll_leaves_no_gap(slack):
+    _, mirror = synced(slack)
+    slack.now += 5 * DAY
+    slack.page = 3
+    for n in range(12):
+        slack.post("CPUB", f"n{n:02}", ago=timedelta(hours=n + 1))
+    for batch in slack.connector().sync(mirror.cursor):
+        mirror.apply(batch)
+        if batch.items:
+            break
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert len(mirror.items) == 12
+
+
+def test_rereading_finds_old_deletions_and_edited_replies(slack):
+    root = slack.post("CPUB", "root", ago=200 * DAY)
+    reply = slack.post("CPUB", "draft", thread=root, ago=199 * DAY)
+    gone = slack.post("CPUB", "gone", ago=150 * DAY)
+    _, mirror = synced(slack)
+    del slack.messages["CPUB"][gone]
+    slack.messages["CPUB"][reply]["text"] = "final"
+    slack.now += timedelta(hours=1)
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert "gone" in mirror.bodies()        # not due yet
+    slack.now += DAY
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert mirror.bodies() == ["final", "root"]
+
+
+def test_channel_that_left_and_returned_is_read_again(slack):
+    slack.post("CPRIV", "deal", ago=10 * DAY)
+    connector, mirror = synced(slack)
+    slack.members["CPRIV"].remove("UBOT")
+    slack.now += timedelta(minutes=20)
+    mirror.run(connector.sync(mirror.cursor))
+    assert mirror.bodies() == [] and "CPRIV" not in json.loads(mirror.cursor)
+    slack.members["CPRIV"].append("UBOT")
+    slack.now += timedelta(minutes=20)
+    mirror.run(connector.sync(mirror.cursor))
+    assert mirror.bodies() == ["deal"]
+
+
+def test_return_between_two_syncs_is_read_again_when_access_removed_it(slack):
+    slack.post("CPRIV", "deal", ago=10 * DAY)
+    connector, mirror = synced(slack)
+    slack.members["CPRIV"].remove("UBOT")
+    slack.now += timedelta(minutes=1)
+    mirror.run(connector.access(sweep=False))
+    slack.members["CPRIV"].append("UBOT")
+    slack.now += timedelta(minutes=1)
+    mirror.run(connector.sync(mirror.cursor))
+    assert mirror.bodies() == ["deal"]
+
+
+def test_sync_itself_notices_a_conversion_and_a_rename(slack):
+    _, mirror = synced(slack)
+    slack.channels["CPUB"] |= {"is_private": True, "name": "payments-core"}
+    slack.now += timedelta(minutes=1)
+    mirror.run(slack.connector().sync(mirror.cursor))
+    assert mirror.readers("CPUB") == {"UASHA", "UGUS"}
+    assert mirror.containers["slack:channel:CPUB"].name == "#payments-core"
+
+
+def test_archived_channels_stay_readable(slack):
+    slack.post("CPUB", "still here")
+    slack.channels["CPUB"]["is_archived"] = True
+    _, mirror = synced(slack)
+    assert mirror.bodies() == ["still here"] and "UBEN" in mirror.readers("CPUB")
+
+
+def test_rate_limits_are_respected(slack):
+    slack.page = 1
+    slack.limit_once = {"conversations.history"}
+    for n in range(60):
+        slack.post("CPUB", f"m{n}", ago=timedelta(hours=n + 1))
+    _, mirror = synced(slack, budget=timedelta(hours=1))
+    assert len(mirror.items) == 60
+    assert slack.waited >= 60       # 50 a minute, plus Slack's own 30 seconds
+
+
+# Events
+
+def test_message_events_add_edit_and_delete(slack):
+    connector, mirror = synced(slack)
+    stamp = ts(NOW)
+    new = {"type": "message", "channel": "CPUB", "user": "UBEN", "text": "v1", "ts": stamp}
+    mirror.run(connector.on_event(event(new, at=stamp)))
+    assert mirror.bodies() == ["v1"]
+    changed = {"type": "message", "subtype": "message_changed", "channel": "CPUB",
+               "message": new | {"text": "v2", "edited": {"ts": ts(NOW, 500)}}}
+    mirror.run(connector.on_event(event(changed, at=ts(NOW, 500))))
+    assert mirror.bodies() == ["v2"]
+    mirror.run(connector.on_event(event(new, at=stamp)))        # delivered again, late
+    assert mirror.bodies() == ["v2"]
+    slack.now += timedelta(seconds=5)
+    deleted = {"type": "message", "subtype": "message_deleted", "channel": "CPUB", "deleted_ts": stamp}
+    mirror.run(connector.on_event(event(deleted, at=ts(slack.now))))
+    mirror.run(connector.on_event(event(new, at=stamp)))
+    mirror.run(connector.on_event(event(changed, at=ts(NOW, 500))))
+    assert mirror.bodies() == []
+
+
+def test_leave_event_wins_over_a_lagging_member_list(slack):
+    connector, mirror = synced(slack)
+    slack.now += timedelta(seconds=1)
+    left = {"type": "member_left_channel", "channel": "CPRIV", "user": "UASHA"}
+    mirror.run(connector.on_event(event(left)))     # the fake still lists UASHA
+    assert mirror.readers("CPRIV") == set()
+
+
+def test_repeated_join_event_cannot_reopen_access(slack):
+    slack.members["CPRIV"].append("UBEN")
+    connector, mirror = synced(slack)
+    assert "UBEN" in mirror.readers("CPRIV")
+    slack.members["CPRIV"].remove("UBEN")
+    slack.now += timedelta(seconds=1)
+    joined = {"type": "member_joined_channel", "channel": "CPRIV", "user": "UBEN"}
+    mirror.run(connector.on_event(event(joined)))
+    assert mirror.readers("CPRIV") == {"UASHA"}
+
+
+def test_conversion_to_private_wins_over_lagging_channel_info(slack):
+    connector, mirror = synced(slack)
+    slack.now += timedelta(seconds=1)
+    mirror.run(connector.on_event(event(
+        {"type": "message", "subtype": "channel_convert_to_private", "channel": "CPUB"})))
+    assert mirror.readers("CPUB") == {"UASHA", "UGUS"}
+
+
+def test_when_state_cannot_be_read_after_an_event_nobody_has_access(slack):
+    connector, mirror = synced(slack)
+    slack.now += timedelta(seconds=1)
+    slack.fail["conversations.info"] = "internal_error"
+    mirror.run(connector.on_event(event(
+        {"type": "member_left_channel", "channel": "CPRIV", "user": "UBEN"})))
+    assert mirror.readers("CPRIV") == set()
+    slack.fail.clear()
+    slack.now += timedelta(minutes=1)
+    mirror.run(connector.access(sweep=False))
+    assert mirror.readers("CPRIV") == {"UASHA"}
+
+
+def test_channel_id_change_moves_the_channel_and_rereads_it(slack):
+    slack.post("CPRIV", "deal")
+    connector, mirror = synced(slack)
+    slack.now += timedelta(minutes=1)
+    for part in (slack.channels, slack.members, slack.messages):
+        part["CNEW"] = part.pop("CPRIV")
+    slack.channels["CNEW"] = slack.channels["CNEW"] | {"id": "CNEW", "is_ext_shared": True}
+    mirror.run(connector.on_event(event(
+        {"type": "channel_id_changed", "old_channel_id": "CPRIV", "new_channel_id": "CNEW"})))
+    assert "slack:channel:CPRIV" not in mirror.containers and mirror.readers("CNEW") == {"UASHA"}
+    mirror.run(connector.sync(mirror.cursor))
+    assert [i.container_id for i in mirror.items.values()] == ["slack:channel:CNEW"]
+
+
+def test_removing_the_bot_or_the_channel_deletes_the_copy(slack):
+    for body in ({"type": "channel_deleted", "channel": "CPUB"}, {"type": "channel_left", "channel": "CPUB"},
+                 {"type": "member_left_channel", "channel": "CPUB", "user": "UBOT"}):
+        connector, mirror = synced(slack)
+        mirror.run(connector.on_event(event(body)))
+        assert "slack:channel:CPUB" not in mirror.containers
+
+
+def test_user_change_deactivates_and_an_older_event_does_not_undo_it(slack):
+    connector, mirror = synced(slack)
+    gone = slack.users["UASHA"] | {"deleted": True, "updated": 9}
+    mirror.run(connector.on_event(event({"type": "user_change", "user": gone})))
+    assert "UASHA" not in mirror.readers("CPUB")
+    assert list(connector.on_event(event({"type": "user_change", "user": slack.users["UASHA"]}))) == []
+
+
+def test_message_in_an_unknown_channel_brings_its_container_first(slack):
+    connector = slack.connector()
+    list(connector._start())
+    batches = list(connector.on_event(event(
+        {"type": "message", "channel": "CPRIV", "user": "UASHA", "text": "x", "ts": ts(NOW)})))
+    assert batches[0].containers and batches[1].items
+    unknown = connector.on_event(event(
+        {"type": "message", "channel": "CNOWHERE", "user": "UASHA", "text": "x", "ts": ts(NOW)}))
+    assert not any(b.items or b.containers for b in unknown)
+
+
+# Socket Mode
+
+def envelope(n, body, eid=None):
+    return {"type": "events_api", "envelope_id": f"e{n}", "payload": event(body, eid or f"Ev{n}")}
+
+
+def test_events_are_acknowledged_only_after_they_were_applied(slack):
+    stop, message = threading.Event(), {"type": "message", "channel": "CPUB", "user": "UBEN", "text": "hi",
+                                        "ts": ts(NOW)}
+    socket = FakeSocket({"type": "hello"}, envelope(1, message), then=stop.set)
+    slack.sockets = [socket]
+    batches = slack.connector().listen(stop)
+    for batch in batches:
+        if batch.items:
+            assert socket.acks == []
+            break
+    list(batches)
+    assert socket.acks == ["e1"]
+
+
+def test_redelivered_event_after_a_reconnect_is_only_acknowledged(slack):
+    stop, message = threading.Event(), {"type": "message", "channel": "CPUB", "user": "UBEN", "text": "hi",
+                                        "ts": ts(NOW)}
+    first = FakeSocket(envelope(1, message), {"type": "disconnect", "reason": "refresh_requested"})
+    second = FakeSocket(envelope(2, message, "Ev1"), then=stop.set)
+    slack.sockets = [first, second]
+    batches = list(slack.connector().listen(stop))
+    assert sum(len(b.items) for b in batches) == 1
+    assert first.acks == ["e1"] and second.acks == ["e2"]
+
+
+def test_event_that_was_not_applied_is_not_acknowledged(slack):
+    socket = FakeSocket(envelope(1, {"type": "message", "channel": "CPUB", "user": "UBEN", "text": "hi",
+                                     "ts": ts(NOW)}))
+    slack.sockets = [socket]
+    batches = slack.connector().listen(threading.Event())
+    next(b for b in batches if b.items)
+    batches.close()
+    assert socket.acks == []
+
+
+def test_a_dropped_connection_is_reopened_but_a_bad_token_is_reported(slack):
+    stop = threading.Event()
+    stop.wait = lambda seconds: False
+    slack.sockets = [FakeSocket(ConnectionResetError()), FakeSocket(then=stop.set)]
+    list(slack.connector().listen(stop))
+    assert slack.sockets == []
+    slack.fail["apps.connections.open"] = "invalid_auth"
+    with pytest.raises(SlackError):
+        list(slack.connector().listen(threading.Event()))
+
+
+def test_errors_and_manifest_reveal_and_request_no_more_than_needed(slack):
+    slack.fail["auth.test"] = "invalid_auth"
+    with pytest.raises(SlackError) as error:
+        list(slack.connector().sync(None))
+    assert "xoxb" not in str(error.value)
+    manifest = json.loads(files("indexer.connectors").joinpath("slack_manifest.json").read_text())
+    assert set(manifest["oauth_config"]["scopes"]) == {"bot"}
+    assert set(manifest["oauth_config"]["scopes"]["bot"]) == {
+        "channels:read", "channels:history", "groups:read", "groups:history", "users:read",
+        "users:read.email"}
+    assert manifest["settings"]["socket_mode_enabled"]
