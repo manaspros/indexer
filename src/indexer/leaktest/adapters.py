@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import re
+import tempfile
+import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mcp import Client
 
@@ -35,6 +41,7 @@ class ProductTarget:
         self.make_store, self.make_searcher = make_store, make_searcher
         self.rules = AdminRules()
         self.applied: list[SyncBatch] = []
+        self.folder: tempfile.TemporaryDirectory[str] | None = None
 
     def exclude(self, rules: AdminRules) -> None:
         self.rules = rules
@@ -127,6 +134,23 @@ class ProductTarget:
         return frozenset(self.store.freshness(scope)) if scope else frozenset()
 
 
+def product() -> ProductTarget:
+    """Our product with keyword search only: --target indexer.leaktest.adapters:product"""
+    from ..lexical import ScopedBM25
+    from ..rank import SearchPipeline
+    from ..store import SqliteStore
+
+    folder = tempfile.TemporaryDirectory(prefix="leaktest-", ignore_cleanup_errors=True)
+    lexical = ScopedBM25()
+
+    def make_store(rules: AdminRules) -> Store:
+        return SqliteStore(Path(folder.name) / f"{uuid4().hex}.db", indexes=[lexical], admin=rules)
+
+    target = ProductTarget(make_store, lambda store: SearchPipeline(store, lexical))
+    target.folder = folder      # deleted with the target
+    return target
+
+
 class _DiesWhenRead(list):
     """A list of items that kills the reader after the first one, wherever the store reads it."""
 
@@ -165,6 +189,7 @@ class McpTarget:
         self.records: dict[str, Record] = {}
         self.owner: dict[str, str] = {}
         self.loaded = False
+        self.connections: dict[Identity, _Connection] = {}
 
     def _know(self, records: Any) -> None:
         for record in records:
@@ -210,7 +235,7 @@ class McpTarget:
         return self._call(identity, tool, {self.tools.fetch_argument: item_id}, asked=item_id)
 
     def _call(self, identity: Identity, tool: str, arguments: dict[str, Any], asked: str) -> Response:
-        failed, raw = asyncio.run(self._send(identity, tool, arguments))
+        failed, raw = self._connection(identity).call(tool, arguments)
         if self.ignore:
             raw = self.ignore.sub("", raw)
         # The question may be echoed, which says nothing about what was found.
@@ -218,16 +243,64 @@ class McpTarget:
         results = tuple(Result(item_id) for item_id in found)
         return Response(results, error="tool error" if failed else None, raw=raw)
 
-    async def _send(self, identity: Identity, tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-        async with Client(self.connect(identity), cache=None) as client:
-            reply = await client.call_tool(tool, arguments)
-        parts = [getattr(block, "text", "") or "" for block in reply.content]
-        if reply.structured_content is not None:
-            parts.append(json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False))
-        return reply.is_error, "\n".join(parts)
+    def _connection(self, identity: Identity) -> _Connection:
+        if identity not in self.connections:
+            self.connections[identity] = _Connection(self.connect(identity))
+        return self.connections[identity]
+
+    def close(self) -> None:
+        for connection in self.connections.values():
+            connection.close()
+        self.connections.clear()
 
     def _items_in(self, text: str) -> list[str]:
         """Items whose tokens appear, in order of appearance, then items named by id only."""
         words = [self.owner[w] for w in re.findall(r"\w+", text.lower()) if w in self.owner]
         named = [i for i in self.records if mentions_whole(text, i)]
         return list(dict.fromkeys(words + named))
+
+
+class _Connection:
+    """One open MCP session, used from ordinary code. Kept open because connecting is slow, and because a
+    server's session memory is part of what is tested."""
+
+    def __init__(self, server: Any) -> None:
+        self.calls: queue.Queue[tuple[str, dict[str, Any], Future[tuple[bool, str]]] | None] = queue.Queue()
+        self.failure: BaseException | None = None
+        self.thread = threading.Thread(target=self._run, args=(server,), daemon=True)
+        self.thread.start()
+
+    def call(self, tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        reply: Future[tuple[bool, str]] = Future()
+        self.calls.put((tool, arguments, reply))
+        while True:
+            try:
+                return reply.result(timeout=1)
+            except TimeoutError:
+                if not self.thread.is_alive():
+                    raise ConnectionError(f"the MCP session ended: {self.failure!r}") from self.failure
+
+    def close(self) -> None:
+        self.calls.put(None)
+
+    def _run(self, server: Any) -> None:
+        try:
+            asyncio.run(self._serve(server))
+        except BaseException as problem:  # noqa: BLE001 - handed to the next caller
+            self.failure = problem
+
+    async def _serve(self, server: Any) -> None:
+        async with Client(server, cache=None) as client:
+            while (job := await asyncio.to_thread(self.calls.get)) is not None:
+                tool, arguments, reply = job
+                try:
+                    reply.set_result(_text_of(await client.call_tool(tool, arguments)))
+                except Exception as problem:  # noqa: BLE001 - raised again in call()
+                    reply.set_exception(problem)
+
+
+def _text_of(reply: Any) -> tuple[bool, str]:
+    parts = [getattr(block, "text", "") or "" for block in reply.content]
+    if reply.structured_content is not None:
+        parts.append(json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False))
+    return reply.is_error, "\n".join(parts)
