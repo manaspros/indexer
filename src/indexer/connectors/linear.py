@@ -226,7 +226,8 @@ class LinearConnector:
             Api("https://api.linear.app", auth, client=client, now=now, sleep=sleep, limited=_limited,
                 reserve=reserve) for reserve in (0.1, 0.1, 0.0))
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         return _Run(self._content).sync(cursor, incarnation)
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:

@@ -86,6 +86,7 @@ def test_finds_the_closest_chunk_after_embedding(db, dense):
     report = dense.embed(db)
     assert (report.embedded, report.remaining, report.error) == (2, 0, None)
     hits = dense.search(db, scope("a"), "billing retries", 5)
+    assert hits.complete        # dense search never stops early
     assert ids(hits) == [1, 2]
     assert hits[0].item_id == "i1"
     assert -1 <= hits[1].score < hits[0].score <= 1

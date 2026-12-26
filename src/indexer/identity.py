@@ -11,6 +11,8 @@ account now". So a token issued before two accounts were joined, or separated, k
 
 from __future__ import annotations
 
+import hmac
+import secrets
 import sqlite3
 import string
 import uuid
@@ -22,6 +24,9 @@ LOCAL_SOURCE = "indexer"
 _PREFIX = "person:"
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
+# id, source, kind, email, email_verified, active of a principal
+_Holder = tuple[str, str, str, str | None, int, int]
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS email_holders(
     email TEXT, source TEXT, principal_id TEXT, PRIMARY KEY(email, principal_id)) WITHOUT ROWID;
@@ -29,8 +34,14 @@ CREATE TABLE IF NOT EXISTS email_joins(principal_id TEXT PRIMARY KEY, email TEXT
 CREATE INDEX IF NOT EXISTS email_joins_email ON email_joins(email);
 CREATE TABLE IF NOT EXISTS admin_links(a TEXT, b TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS admin_links_b ON admin_links(b);
+-- These three tables outlive the source of the account, or disconnecting and reconnecting it would join
+-- accounts again that were kept apart. They hold account ids and hashes, no names or addresses.
 -- Accounts an administrator took away from a person: no longer joined by email.
 CREATE TABLE IF NOT EXISTS admin_separated(principal_id TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Keyed hashes of emails that a forgotten source had shown to be unsafe for joining. The key is in this
+-- file too, so whoever has the file can test a guessed address, but nobody else can.
+CREATE TABLE IF NOT EXISTS blocked_emails(hash BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS email_hash_key(key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS person_principals(
     seq INTEGER PRIMARY KEY, principal_id TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL);
 -- People named after an account whose source was forgotten, and one of the accounts they have left.
@@ -43,6 +54,8 @@ CREATE INDEX IF NOT EXISTS person_principals_person ON person_principals(person_
 def create(db: sqlite3.Connection) -> None:
     for statement in _SCHEMA.split(";"):
         db.execute(statement)
+    if db.execute("SELECT 1 FROM email_hash_key").fetchone() is None:
+        db.execute("INSERT INTO email_hash_key VALUES (?)", (secrets.token_bytes(32),))
 
 
 def person_of(db: sqlite3.Connection, principal_id: str) -> str | None:
@@ -155,7 +168,13 @@ def _named_after(db: sqlite3.Connection, person_id: str) -> str:
 
 
 def forget(db: sqlite3.Connection, source: str, principal_ids: set[str]) -> None:
-    """Drop these accounts, all of one source. Their people keep the accounts they have elsewhere."""
+    """Drop these accounts, all of one source. Their people keep the accounts they have elsewhere.
+
+    What kept accounts apart stays: admin_separated, and a hash of each email that must not join.
+    """
+    for email in _column(db, "SELECT email FROM email_holders WHERE source = ?", source):
+        if _is_blocked(email, [holder for holder in _holders(db, email) if holder[1] == source]):
+            db.execute("INSERT OR IGNORE INTO blocked_emails VALUES (?)", (_hash(db, email),))
     left: set[str] = set()
     for principal_id in principal_ids:
         names = {_PREFIX + principal_id} | _column(
@@ -170,7 +189,7 @@ def forget(db: sqlite3.Connection, source: str, principal_ids: set[str]) -> None
             )
     for principal_id in principal_ids:
         db.execute("DELETE FROM admin_links WHERE a = ?1 OR b = ?1", (principal_id,))
-        for table in ("email_joins", "admin_separated", "person_principals"):
+        for table in ("email_joins", "person_principals"):
             db.execute(f"DELETE FROM {table} WHERE principal_id = ?", (principal_id,))
     db.execute("DELETE FROM email_holders WHERE source = ?", (source,))
     _regroup(db, left)
@@ -206,22 +225,44 @@ def refresh(db: sqlite3.Connection, principal_ids: Iterable[str]) -> bool:
 
 
 def _joined_by(db: sqlite3.Connection, email: str, already_joined: set[str]) -> set[str]:
-    holders = db.execute(
-        "SELECT p.id, p.source, p.kind, p.email, p.email_verified, p.active"
-        " FROM email_holders h JOIN principals p ON p.id = h.principal_id WHERE h.email = ?",
-        (email,),
-    ).fetchall()
-    sources = [source for _, source, *_ in holders]
-    if len(set(sources)) < len(sources):
+    holders = _holders(db, email)
+    if _held_twice(holders):
         return set()
     verified = {
         id for id, _, kind, current, ok, _ in holders if kind == "user" and ok and _normal(current) == email
     }
     verified -= {id for (id,) in db.execute("SELECT principal_id FROM admin_separated")}
-    # Some sources drop the email of a deactivated account, so a missing one still counts as held.
-    if any(not active and _normal(current) in (email, None) for *_, current, _, active in holders):
+    remembered = db.execute("SELECT 1 FROM blocked_emails WHERE hash = ?", (_hash(db, email),)).fetchone()
+    if remembered or _is_blocked(email, holders):
         return verified & already_joined
     return verified
+
+
+def _holders(db: sqlite3.Connection, email: str) -> list[_Holder]:
+    return db.execute(
+        "SELECT p.id, p.source, p.kind, p.email, p.email_verified, p.active"
+        " FROM email_holders h JOIN principals p ON p.id = h.principal_id WHERE h.email = ?",
+        (email,),
+    ).fetchall()
+
+
+def _held_twice(holders: list[_Holder]) -> bool:
+    """Two accounts of one source had the email, so it may have passed from one person to another."""
+    sources = [source for _, source, *_ in holders]
+    return len(set(sources)) < len(sources)
+
+
+def _is_blocked(email: str, holders: list[_Holder]) -> bool:
+    """No further account may join by this email."""
+    # Some sources drop the email of a deactivated account, so a missing one still counts as held.
+    return _held_twice(holders) or any(
+        not active and _normal(current) in (email, None) for *_, current, _, active in holders
+    )
+
+
+def _hash(db: sqlite3.Connection, email: str) -> bytes:
+    [(key,)] = db.execute("SELECT key FROM email_hash_key")
+    return hmac.digest(key, email.encode("utf-8", "surrogatepass"), "sha256")
 
 
 def _regroup(db: sqlite3.Connection, principal_ids: set[str]) -> bool:

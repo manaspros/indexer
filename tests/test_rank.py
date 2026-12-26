@@ -1,11 +1,32 @@
 import logging
 import re
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from indexer.models import Caller, Chunk, Filters, Hit, Scope, SearchRequest
+from indexer import lexical as lexical_module
+from indexer.knowledge import extract_refs
+from indexer.lexical import ScopedBM25
+from indexer.models import (
+    Acl,
+    Caller,
+    Chunk,
+    Container,
+    Filters,
+    Grant,
+    Hit,
+    Hits,
+    Item,
+    Principal,
+    Scope,
+    SearchRequest,
+    SyncBatch,
+)
 from indexer.rank import SearchConfig, SearchPipeline, fuse
+from indexer.store import SqliteStore
+
+NOW = datetime.now(UTC).replace(microsecond=0)
 
 
 def scope(*containers):
@@ -17,10 +38,11 @@ def ask(*queries, **kwargs):
 
 
 class FakeStore:
-    """chunks: {chunk id: (item id, container, text)}"""
+    """chunks: {chunk id: (item id, container, text)}, threads: {item id: thread id}"""
 
-    def __init__(self, chunks):
+    def __init__(self, chunks, threads=None):
         self.rows = chunks
+        self.threads = threads or {}
         self.revoked: set[str] = set()
         self.connections: list[sqlite3.Connection] = []
 
@@ -34,6 +56,13 @@ class FakeStore:
     def chunks(self, scope, ids):
         return {i: Chunk(i, *self.rows[i][:2], i, 0, f"title {self.rows[i][0]}", self.rows[i][2])
                 for i in ids if i in self.rows and self.rows[i][1] in scope.containers}
+
+    def items(self, scope, ids):
+        return {i: Item(i, "s", c, "message", "", "", NOW, NOW, thread_id=self.threads.get(i))
+                for i, c, _ in self.rows.values() if i in ids and c in scope.containers}
+
+    def find(self, scope, keys):
+        return {}
 
     def recheck(self, scope, item_ids):
         readable = {item for item, container, _ in self.rows.values() if container in scope.containers}
@@ -54,7 +83,8 @@ class FakeIndex:
         if self.error:
             raise self.error
         phrases = re.findall('"([^"]+)"', query)
-        return [h for h in self.hits if all(p in self.store.rows[h.chunk_id][2] for p in phrases)][:limit]
+        found = [h for h in self.hits if all(p in self.store.rows[h.chunk_id][2] for p in phrases)]
+        return Hits(found[:limit])
 
 
 class FakeEmbedder:
@@ -80,7 +110,7 @@ class FakeDense(FakeIndex):
         self.calls.append((vector, limit, filters))
         if self.error:
             raise self.error
-        return [hit for hit in self.hits if only is None or hit.chunk_id in only][:limit]
+        return Hits([hit for hit in self.hits if only is None or hit.chunk_id in only][:limit])
 
     def incomplete(self, db, scope):
         return self.waiting
@@ -147,7 +177,8 @@ def test_fusion_handles_empty_and_zero_scores(fusion):
 
 
 @pytest.mark.parametrize("bad", [dict(fusion="magic"), dict(dense_weight=1.5), dict(per_item=0),
-                                 dict(candidates=0), dict(rrf_k=-1), dict(rerank_depth=0)])
+                                 dict(per_thread=0), dict(candidates=0), dict(rrf_k=-1),
+                                 dict(rerank_depth=0)])
 def test_bad_config_is_rejected(bad):
     with pytest.raises(ValueError):
         SearchConfig(**bad)
@@ -320,6 +351,250 @@ def test_within_keeps_to_earlier_results_even_below_the_candidate_limit():
                               config=SearchConfig(candidates=1))
     assert order(pipeline.search(scope("a"), ask(within=frozenset({"i6", "unknown"})))) == [6]
     assert pipeline.search(scope("a"), ask(within=frozenset())).hits == []
+
+
+# Items named by id, key or URL, with the real store and keyword index
+
+def issue(key, body="nothing here", container="open", at=NOW, **kw):
+    return Item(f"linear:issue:{key}", "linear", container, kw.pop("kind", "issue"), kw.pop("title", "Title"),
+                body, at, at, url=f"https://linear.app/acme/issue/{key}", properties={"key": key}, **kw)
+
+
+def note(n, body, container="open", at=NOW, **kw):
+    return Item(f"linear:comment:{n}", "linear", container, "comment", "Note", body, at, at, **kw)
+
+
+@pytest.fixture
+def world(tmp_path):
+    """world(items, config) -> search(queries, exact, ...) as asha, who cannot read the container "hidden"."""
+    stores = []
+
+    def build(items, config=SearchConfig(), **parts):
+        lexical = ScopedBM25()
+        store = SqliteStore(tmp_path / f"{len(stores)}.db", indexes=[lexical], extract_refs=extract_refs)
+        stores.append(store)
+        asha = Principal("linear:user:asha", "linear", "user", "Asha")
+        nobody = Acl("restricted", frozenset(), NOW)
+        store.apply(SyncBatch(
+            "linear", NOW, items=items, principals=[asha],
+            containers=[Container("open", "linear", "team", "Open", Acl("members", frozenset(), NOW)),
+                        Container("hidden", "linear", "team", "Hidden", nobody)]))
+        scope = store.resolve_scope(Caller(store.person_of(asha.id), Grant(private=True)))
+        assert scope.containers == {"open"}
+        pipeline = SearchPipeline(store, lexical, config=config, **parts)
+
+        def search(*queries, **kw):
+            return pipeline.search(scope, SearchRequest(queries, **kw))
+
+        search.store, search.pipeline = store, pipeline
+        return search
+
+    yield build
+    for store in stores:
+        store.close()
+
+
+def names(page):
+    return [hit.item_id.rsplit(":", 1)[1] for hit in page.hits]
+
+
+@pytest.mark.parametrize("name", ["PAY-12", "pay-12", '"PAY-12"', "linear:issue:PAY-12",
+                                  "https://linear.app/acme/issue/PAY-12/some-title"])
+def test_an_exact_term_finds_the_item_it_names_and_those_that_mention_it(world, name):
+    search = world([issue("PAY-12"), issue("PAY-13"), note(1, "see PAY-12 PAY-12"), note(2, "other")])
+    page = search(exact=(name,))
+    assert names(page)[0] == "PAY-12"
+    assert page.exact_matches == page.candidates == len(page.hits)
+    if name.strip('"').upper() == "PAY-12":
+        assert names(page) == ["PAY-12", "1"]
+
+
+def test_items_named_in_queries_come_first_in_the_order_named(world):
+    search = world([issue("PAY-12"), issue("PAY-13"), issue("PAY-14"), note(1, "PAY-13 or PAY-12 or status")])
+    page = search("status of PAY-13 or https://linear.app/acme/issue/PAY-12?")
+    assert names(page) == ["PAY-13", "PAY-12", "1"]
+    assert names(search("PAY-14", "status PAY-12"))[:2] == ["PAY-14", "PAY-12"]
+    page = search("PAY-12")
+    assert (names(page), page.candidates, page.exact_matches) == (["PAY-12", "1"], 2, None)
+
+
+def test_a_phrase_that_contains_a_key_is_still_a_phrase(world):
+    search = world([issue("PAY-12"), note(1, "this fixes PAY-12 today")])
+    page = search(exact=("fixes PAY-12",))
+    assert (names(page), page.exact_matches) == (["1"], 1)
+
+
+def test_every_exact_term_must_match_a_named_item_too(world):
+    search = world([issue("PAY-12", "checkout is slow"), issue("PAY-13", "refunds"),
+                    note(1, "checkout, see PAY-12"), note(2, "see PAY-12"), note(3, "checkout")])
+    page = search(exact=("PAY-12", "checkout"))
+    assert (names(page), page.exact_matches) == (["PAY-12", "1"], 2)
+    assert names(search(exact=("PAY-12", "refunds"))) == []
+    assert search(exact=("PAY-12", "PAY-13")).exact_matches == 0
+    # A query that names an item cannot get it past an exact term.
+    assert set(names(search("PAY-13", exact=("checkout",)))) == {"PAY-12", "1", "3"}
+
+
+def test_a_named_item_shows_its_best_chunk_or_else_its_first(world):
+    long = "\n\n".join(f"Part {i}. " + f"filler{i} " * 150 for i in range(6)) + "\n\nthe zebra answer"
+    search = world([issue("PAY-12", long), note(1, "zebra zebra")])
+    first, best = search("PAY-12").hits[0], search("PAY-12 zebra").hits[0]
+    assert first.item_id == best.item_id == "linear:issue:PAY-12"
+    assert first.chunk_id < best.chunk_id
+    page = search(exact=("PAY-12",))
+    assert page.exact_matches == page.candidates > 2      # every chunk belongs to the named item
+    assert len(page.hits) == 2                            # per_item still applies
+
+
+def test_filters_and_within_apply_to_named_items(world):
+    old = NOW - timedelta(days=9)
+    search = world([issue("PAY-12", at=old), note(1, "PAY-12")])
+    for kw in ({"filters": Filters(kinds=frozenset({"comment"}))},
+               {"within": frozenset({"linear:comment:1"})},
+               {"filters": Filters(after=old + timedelta(seconds=1))}):
+        for page in (search("PAY-12", **kw), search(exact=("PAY-12",), **kw)):
+            assert (names(page), page.candidates) == (["1"], 1)
+            assert page.exact_matches in (None, 1)
+    for filters in (Filters(before=old), Filters(sources=frozenset({"slack"})), Filters(kinds=frozenset())):
+        page = search(exact=("PAY-12",), filters=filters)
+        assert (page.hits, page.candidates, page.exact_matches) == ([], 0, 0)
+    kept = Filters(sources=frozenset({"linear"}), kinds=frozenset({"issue"}), after=old, before=NOW)
+    page = search(exact=("PAY-12",), filters=kept, within=frozenset({"linear:issue:PAY-12"}))
+    assert (names(page), page.exact_matches) == (["PAY-12"], 1)
+
+
+def test_pages_with_named_items_join_up(world):
+    search = world([issue("PAY-12"), issue("PAY-13"), *(note(n, "PAY-12 again") for n in range(5))])
+    whole = search("PAY-12 PAY-13", limit=50)
+    assert names(whole)[:2] == ["PAY-12", "PAY-13"] and len(whole.hits) == 7
+    pages = [search("PAY-12 PAY-13", limit=2, offset=n) for n in range(0, 8, 2)]
+    assert [hit for page in pages for hit in page.hits] == whole.hits
+
+
+def test_a_hidden_key_behaves_like_a_made_up_one(world):
+    items = [issue("PAY-12"), note(1, "blocked by PAY-66 and PAY-77"), note(2, "status")]
+    secret = [issue("PAY-66", "secret", "hidden"), note(3, "PAY-66 PAY-12 secret", "hidden")]
+    with_secret, without = world([*items, *secret]), world(items)
+    forms = ["{}", "status of {}", "linear:issue:{}", "https://linear.app/acme/issue/{}", "PAY-12 {}"]
+
+    def answers(search, key):
+        pages = [search(*queries, exact=exact, within=within) for form in forms
+                 for text in [form.format(key)]
+                 for queries, exact in (((text,), ()), ((), (text,)), (("PAY-12",), (text,)),
+                                        ((text,), ("PAY-12",)), ((), ("PAY-12", text)))
+                 for within in (None, frozenset({"linear:issue:PAY-66", "linear:comment:1"}))]
+        return [(names(page), page.candidates, page.exact_matches) for page in pages]
+
+    assert answers(with_secret, "PAY-66") == answers(with_secret, "PAY-77") == answers(without, "PAY-66")
+
+
+@pytest.mark.parametrize("queries, exact, count", [
+    ((), ("red blue",), 1),
+    ((), ("PAY-12", "red blue"), 0),            # the lookup that joins a named item with the other term
+    (("red blue",), ("red blue",), 1),
+    (('"red blue"',), (), None),
+    (("PAY-12", 'why "red blue"'), (), None),
+])
+def test_an_unfinished_phrase_check_is_reported_from_readable_chunks_only(
+        world, monkeypatch, queries, exact, count):
+    monkeypatch.setattr(lexical_module, "MAX_PHRASE_CHECKS", 10)
+    items = [issue("PAY-12"), note("yes", "red blue")]
+    noise = [note(f"n{n}", "blue red red") for n in range(20)]          # both words, never the phrase
+    hidden = [note(f"h{n}", text, "hidden") for n, text in enumerate(["blue red red", "red blue"] * 20)]
+
+    def answer(rows):
+        page = world(rows)(*queries, exact=exact)
+        return names(page), page.candidates, page.exact_matches, page.exact_complete    # chunk ids differ
+
+    assert answer(items)[2:] == (count, True)
+    assert answer(items + hidden) == answer(items)
+    assert answer(items + noise)[3] is False
+    assert answer(items + noise + hidden) == answer(items + noise)
+
+
+def test_unquoted_queries_are_always_complete(world, monkeypatch):
+    monkeypatch.setattr(lexical_module, "MAX_PHRASE_CHECKS", 10)
+    search = world([issue("PAY-12"), *(note(n, "blue red") for n in range(20))])
+    assert search("red blue").exact_complete and search("PAY-12").exact_complete
+
+
+@pytest.mark.parametrize("incomplete", range(4))
+def test_any_unfinished_lookup_makes_the_page_incomplete(world, incomplete):
+    """Exact terms together, then "checkout" alone for the named item, then each query."""
+    search = world([issue("PAY-12", "checkout"), note(1, "PAY-12 checkout")])
+    index = search.pipeline.lexical
+    real, calls = index.search, []
+
+    def counted(*args):
+        hits = real(*args)
+        hits.complete = len(calls) != incomplete
+        calls.append(args[2])
+        return hits
+
+    index.search = counted
+    page = search("one", "two", exact=("PAY-12", "checkout"))
+    assert calls == ['"PAY-12" "checkout"', '"checkout"', "one", "two"]
+    assert (page.exact_matches, page.exact_complete) == (2, False)
+
+
+def test_access_to_a_named_item_is_rechecked(world):
+    search = world([issue("PAY-12"), note(1, "PAY-12")])
+    store = search.store
+    real = store.recheck
+    store.recheck = lambda scope, ids: real(scope, ids) - {"linear:issue:PAY-12"}
+    page = search("PAY-12", exact=("PAY-12",))
+    assert (names(page), page.candidates, page.exact_matches) == (["1"], 1, 1)
+
+
+def test_named_items_can_be_switched_off(world):
+    items = [issue("PAY-12"), note(1, "PAY-12")]
+    page = world(items, SearchConfig(named_items=False))("PAY-12", exact=("PAY-12",))
+    assert (names(page), page.exact_matches) == (["1"], 1)
+
+
+def test_a_reranker_cannot_move_a_named_item_down(world):
+    search = world([issue("PAY-12"), note(1, "PAY-12 best")],
+                   reranker=FakeReranker(lambda text: float("best" in text)))
+    assert names(search("PAY-12")) == ["PAY-12", "1"]
+
+
+# Long threads
+
+def thread_store():
+    """Items 1 to 6 are one thread, whose root is item 1. Items 7 to 9 stand alone."""
+    return FakeStore({i: (f"i{i}", "a", f"text {i}") for i in range(1, 10)},
+                     {f"i{i}": "i1" for i in range(2, 7)})
+
+
+def test_a_long_thread_leaves_room_and_its_rest_comes_last():
+    store = thread_store()
+    index = FakeIndex(store, {i: 10.0 - i for i in range(1, 10)})
+    pipeline = SearchPipeline(store, index)
+    page = pipeline.search(scope("a"), ask())
+    assert order(page) == [1, 2, 3, 7, 8, 9, 4, 5, 6]
+    assert [hit.score for hit in page.hits] == [1 / n for n in range(1, 10)]
+    paged = [hit for n in range(0, 10, 2) for hit in pipeline.search(scope("a"), ask(limit=2, offset=n)).hits]
+    assert paged == page.hits
+    assert page.candidates == 9
+
+
+@pytest.mark.parametrize("limit, expected", [(1, [1, 7, 8, 9, 2, 3, 4, 5, 6]), (None, list(range(1, 10)))])
+def test_the_thread_limit_is_a_setting(limit, expected):
+    store = thread_store()
+    index = FakeIndex(store, {i: 10.0 - i for i in range(1, 10)})
+    config = SearchConfig(per_thread=limit)
+    assert order(SearchPipeline(store, index, config=config).search(scope("a"), ask())) == expected
+
+
+def test_an_issue_and_its_comments_are_one_thread_and_named_items_stay_first(world):
+    root = "linear:issue:PAY-12"
+    items = [issue("PAY-12", "zebra"), *(note(n, "zebra zebra", thread_id=root) for n in range(4)),
+             note(9, "a longer text that mentions one zebra")]
+    search = world(items, SearchConfig(per_thread=2))
+    found = names(search("PAY-12 zebra"))
+    assert (found[0], found[2], len(found)) == ("PAY-12", "9", 6)
+    named = names(search("linear:comment:3", "linear:comment:1", "linear:comment:0"))
+    assert named[:3] == ["3", "1", "0"]
 
 
 # Access

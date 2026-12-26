@@ -12,7 +12,7 @@ from .models import (
     Change,
     Chunk,
     Filters,
-    Hit,
+    Hits,
     Item,
     Link,
     Person,
@@ -41,7 +41,7 @@ class ChunkIndex(Protocol):
     def add(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None: ...
 
     def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
-               filters: Filters = Filters()) -> list[Hit]:
+               filters: Filters = Filters()) -> Hits:
         """Rank only chunks in scope.containers. Statistics must not depend on anything outside the scope."""
         ...
 
@@ -63,6 +63,10 @@ class Store(Protocol):
     def record_sync(self, source: str, at: datetime) -> None:
         """Called once when a scheduled sync() run ends without error. `at` is when that run was due to
         start. Never the time of a batch, an event or the end of the run: those reveal hidden activity."""
+        ...
+
+    def reply_threads(self, container_id: str) -> set[str]:
+        """For syncing only. The thread ids in a container with at least one stored item besides the root."""
         ...
 
     def incarnation(self, container_id: str) -> int | None:
@@ -150,19 +154,27 @@ class Reranker(Protocol):
     def scores(self, query: str, texts: Sequence[str]) -> list[float]: ...
 
 
+class Unfinished(RuntimeError):
+    """Raised by a connector at the end of a run that did everything except the parts it names. The message is
+    shown to the operator: source ids, counts and error codes only, never names, text, URLs or tokens."""
+
+
 class Connector(Protocol):
     """One instance per source and process. sync, access and Slack's listen run at the same time in separate
     threads, at most one call of each kind (access with and without sweep count as two). Guard shared state
     with a lock, copy it before iterating, and never hold the lock while waiting or making a request."""
     source: str
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
         Containers and their ACLs come before, or with, the first item in them.
 
         The caller applies each batch before asking for the next. The cursor records, per container, the
         incarnation its content was fetched under, read after the container's batch was applied. If the
         store now reports another one, the content was deleted meanwhile: backfill that container again.
+
+        reply_threads is Store.reply_threads, for sources that do not say when a thread loses its last reply.
         """
         ...
 

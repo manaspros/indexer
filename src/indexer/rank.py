@@ -4,14 +4,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
+import sqlite3
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from .dense import ExactDense
-from .models import Chunk, Hit, Scope, SearchPage, SearchRequest
+from .knowledge import exact_items, text_keys
+from .models import Chunk, Filters, Hit, Hits, Scope, SearchPage, SearchRequest
 from .ports import ChunkIndex, Embedder, Reranker, Store
 
 log = logging.getLogger(__name__)
@@ -33,14 +36,26 @@ class SearchConfig:
     dense_weight: float = 0.5       # weighted fusion only: 0 is keyword only, 1 is dense only
     rerank_depth: int = 50
     per_item: int = 2               # chunks per item in the results
+    per_thread: int | None = 3      # results per thread before its rest moves to the end. None: no limit
+    named_items: bool = True        # put items named by id, key or URL first, and let exact terms name them
 
     def __post_init__(self) -> None:
         if self.fusion not in ("rrf", "weighted"):
             raise ValueError(f"unknown fusion {self.fusion!r}")
         if not 0 <= self.dense_weight <= 1:
             raise ValueError("dense_weight must be between 0 and 1")
-        if min(self.candidates, self.rerank_depth, self.per_item) < 1 or self.rrf_k < 0:
-            raise ValueError("candidates, rerank_depth and per_item must be at least 1, rrf_k at least 0")
+        per_thread = 1 if self.per_thread is None else self.per_thread
+        if min(self.candidates, self.rerank_depth, self.per_item, per_thread) < 1 or self.rrf_k < 0:
+            raise ValueError("candidates, rerank_depth, per_item and per_thread must be at least 1, "
+                             "rrf_k at least 0")
+
+
+class _Candidates(NamedTuple):
+    lexical: list[list[Hit]]        # one ranking per query, and one for the exact terms
+    dense: list[list[Hit]]
+    matches: list[Hit] | None       # every chunk that matches all exact terms, if any were asked
+    named: list[Hit]                # the first acceptable chunk of each named item, in the order named
+    complete: bool                  # no keyword lookup stopped before checking every possible phrase match
 
 
 class SearchPipeline:
@@ -75,28 +90,36 @@ class SearchPipeline:
         if len(queries) > _MAX_QUERIES:
             raise ValueError(f"at most {_MAX_QUERIES} queries")
         degraded: list[str] = []
-        lexical, dense, matches = self._candidates(scope, request, queries, exact, degraded)
+        lexical, dense, matches, named, complete = self._candidates(scope, request, queries, exact, degraded)
 
         # Dropped before fusion, so a hit outside the scope cannot affect the order either.
-        chunks = self._readable(scope, [hit for hits in (*lexical, *dense) for hit in hits])
+        chunks = self._readable(scope, [hit for hits in (*lexical, *dense, named) for hit in hits])
         lexical, dense = ([[hit for hit in hits if hit.chunk_id in chunks] for hits in lists]
                           for lists in (lexical, dense))
         ranked = [chunks[hit.chunk_id] for hit in fuse(lexical, dense, self.config)]
         ranked = self._rerank("\n".join(queries or exact), ranked, degraded)
+        first = _best_chunks([hit.item_id for hit in named],
+                             [*ranked, *(chunks[hit.chunk_id] for hit in named if hit.chunk_id in chunks)])
+        ranked = [*first, *(chunk for chunk in ranked if chunk not in first)]
+        threads = self._threads(scope, ranked)
 
         # Last, because reranking takes long enough for access to change.
         allowed = self.store.recheck(
             scope, list({chunk.item_id for chunk in ranked} | {hit.item_id for hit in matches or ()}))
         ranked = [chunk for chunk in ranked if chunk.item_id in allowed]
         return SearchPage(
-            hits=self._page(ranked, request.offset, request.limit),
+            hits=self._page(ranked, {chunk.id for chunk in first}, threads, request.offset, request.limit),
             candidates=len(ranked),
             exact_matches=None if matches is None else sum(hit.item_id in allowed for hit in matches),
+            exact_complete=complete,
             degraded=tuple(degraded))
 
     def _candidates(self, scope: Scope, request: SearchRequest, queries: list[str], exact: list[str],
-                    degraded: list[str]) -> tuple[list[list[Hit]], list[list[Hit]], list[Hit] | None]:
-        """Rankings from keyword and dense search, and every chunk with all exact terms if any were asked."""
+                    degraded: list[str]) -> _Candidates:
+        named_by = [self._named(scope, text) for text in (*queries, *exact)]
+        # A term can match an item by name only if the whole term is the name, not a phrase around it.
+        exact_named = [{id for id in ids if _is_name(term, id)}
+                       for term, ids in zip(exact, named_by[len(queries):], strict=True)]
         vectors = self._query_vectors(scope, request, queries, degraded)
         limit = self.config.candidates
         filters = request.filters
@@ -104,13 +127,24 @@ class SearchPipeline:
         dense: list[list[Hit]] = []
         matches: list[Hit] | None = None
         only: Collection[int] | None = None
+        complete = True
         with closing(self.store.read()) as db:
+
+            def find(query: str, limit: int) -> Hits:
+                nonlocal complete
+                hits = self.lexical.search(db, scope, query, limit, filters)
+                complete = complete and hits.complete
+                return hits
+
+            named = _item_chunks(db, list(dict.fromkeys(id for ids in named_by for id in ids)),
+                                 filters, request.within)
             if exact:
-                quoted = " ".join(f'"{term}"' for term in exact)
-                matches = self.lexical.search(db, scope, quoted, _ALL, filters)
+                matches = find(" ".join(f'"{term}"' for term in exact), _ALL)
                 if request.within is not None:
                     matches = [hit for hit in matches if hit.item_id in request.within]
+                matches = [*matches, *_matched_by_name(find, exact, exact_named, named, matches)]
                 only = {hit.chunk_id for hit in matches}
+                named = [hit for hit in named if hit.chunk_id in only]
                 lexical.append(matches[:limit])
             elif request.within is not None:
                 rows = db.execute("SELECT id FROM chunks WHERE item_id IN (SELECT value FROM json_each(?))",
@@ -119,10 +153,9 @@ class SearchPipeline:
 
             for query in queries:
                 if only is None:
-                    lexical.append(self.lexical.search(db, scope, query, limit, filters))
+                    lexical.append(find(query, limit))
                 elif only:
-                    hits = self.lexical.search(db, scope, query, _ALL, filters)
-                    lexical.append([hit for hit in hits if hit.chunk_id in only][:limit])
+                    lexical.append([hit for hit in find(query, _ALL) if hit.chunk_id in only][:limit])
             if vectors:
                 try:
                     dense = [self.dense.search_vector(db, scope, vector, limit, filters, only)
@@ -132,7 +165,17 @@ class SearchPipeline:
                 except Exception as exc:
                     dense = []
                     _failed(DENSE, exc, degraded)
-        return lexical, dense, matches
+        return _Candidates(lexical, dense, matches, _first_per_item(named), complete)
+
+    def _named(self, scope: Scope, text: str) -> list[str]:
+        """Readable items the text names, in the order named."""
+        if not self.config.named_items:
+            return []
+        found = exact_items(self.store, scope, text)
+        if len(found) > 1:      # exact_items promises no order, but keys and URLs have no spaces
+            in_order = [id for word in text.split() for id in exact_items(self.store, scope, word)]
+            found = list(dict.fromkeys([*(id for id in in_order if id in found), *found]))
+        return found
 
     def _query_vectors(self, scope: Scope, request: SearchRequest, queries: list[str],
                        degraded: list[str]) -> list[Sequence[float]]:
@@ -177,15 +220,83 @@ class SearchPipeline:
         order = sorted(range(len(top)), key=lambda i: (-scores[i], i))
         return [top[i] for i in order] + rest
 
-    def _page(self, ranked: list[Chunk], offset: int, limit: int) -> list[Hit]:
-        taken: Counter[str] = Counter()
-        hits: list[Hit] = []
+    def _threads(self, scope: Scope, ranked: list[Chunk]) -> dict[str, str]:
+        if self.config.per_thread is None or not ranked:
+            return {}
+        items = self.store.items(scope, list({chunk.item_id for chunk in ranked}))
+        return {id: item.thread_id or id for id, item in items.items()}
+
+    def _page(self, ranked: list[Chunk], first: set[int], threads: dict[str, str],
+              offset: int, limit: int) -> list[Hit]:
+        """What a thread has beyond per_thread moves behind everything else, so paging still reaches it."""
+        per_item: Counter[str] = Counter()
+        per_thread: Counter[str] = Counter()
+        shown: list[Chunk] = []
+        later: list[Chunk] = []
         for chunk in ranked:
-            taken[chunk.item_id] += 1
-            if taken[chunk.item_id] <= self.config.per_item:
-                hits.append(Hit(chunk.id, chunk.item_id, 1 / (len(hits) + 1)))
+            per_item[chunk.item_id] += 1
+            if per_item[chunk.item_id] > self.config.per_item:
+                continue
+            thread = threads.get(chunk.item_id, chunk.item_id)
+            per_thread[thread] += 1
+            fits = self.config.per_thread is None or per_thread[thread] <= self.config.per_thread
+            (shown if fits or chunk.id in first else later).append(chunk)
+        hits = [Hit(chunk.id, chunk.item_id, 1 / n) for n, chunk in enumerate(shown + later, 1)]
         start = max(offset, 0)
         return hits[start:start + max(limit, 0)]
+
+
+def _matched_by_name(find: Callable[[str, int], Hits], exact: list[str], exact_named: list[set[str]],
+                     named: list[Hit], matches: list[Hit]) -> list[Hit]:
+    """Chunks that meet every exact term, but at least one only because the term names their item."""
+    have = {hit.chunk_id for hit in matches}
+    extra = [hit for hit in named
+             if hit.chunk_id not in have and any(hit.item_id in ids for ids in exact_named)]
+    for term, ids in zip(exact, exact_named, strict=True):
+        if any(hit.item_id not in ids for hit in extra):
+            with_term = {hit.chunk_id for hit in find(f'"{term}"', _ALL)}
+            extra = [hit for hit in extra if hit.item_id in ids or hit.chunk_id in with_term]
+    return extra
+
+
+def _is_name(term: str, item_id: str) -> bool:
+    return (term == item_id or text_keys(term, any_case=True) == [term]
+            or re.fullmatch(r"https?://\S+", term) is not None)
+
+
+def _item_chunks(db: sqlite3.Connection, ids: list[str], filters: Filters,
+                 within: Collection[str] | None) -> list[Hit]:
+    """Every chunk of these items that passes the filters, in the order of `ids`, then of the text."""
+    wanted = [id for id in ids if within is None or id in within]
+    if not wanted:
+        return []
+    sql = ("SELECT c.id, c.item_id FROM json_each(?) w JOIN items i ON i.id = w.value"
+           " JOIN chunks c ON c.item_id = i.id WHERE 1")
+    values: list[str | float] = [json.dumps(wanted)]
+    for column, allowed in (("source", filters.sources), ("kind", filters.kinds)):
+        if allowed is not None:
+            sql += f" AND i.{column} IN (SELECT value FROM json_each(?))"
+            values.append(json.dumps(sorted(allowed)))
+    for comparison, moment in ((">=", filters.after), ("<", filters.before)):
+        if moment is not None:
+            sql += f" AND i.updated_at {comparison} ?"
+            values.append(moment.timestamp())
+    return [Hit(id, item, 0.0) for id, item in db.execute(sql + " ORDER BY w.key, c.ord", values)]
+
+
+def _first_per_item(hits: Sequence[Hit]) -> list[Hit]:
+    first: dict[str, Hit] = {}
+    for hit in hits:
+        first.setdefault(hit.item_id, hit)
+    return list(first.values())
+
+
+def _best_chunks(item_ids: Sequence[str], chunks: Sequence[Chunk]) -> list[Chunk]:
+    """The earliest of `chunks` for each item."""
+    best: dict[str, Chunk] = {}
+    for chunk in chunks:
+        best.setdefault(chunk.item_id, chunk)
+    return [best[id] for id in item_ids if id in best]
 
 
 def fuse(lexical: Sequence[Sequence[Hit]], dense: Sequence[Sequence[Hit]], config: SearchConfig) -> list[Hit]:

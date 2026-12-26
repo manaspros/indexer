@@ -100,30 +100,40 @@ def timed(run: Callable[[], object]) -> float:
     return 1000 * (time.perf_counter() - began)
 
 
-def queries(path: Path, index: ScopedBM25, text: Text, names: list[str], count: int) -> dict:
+def queries(path: Path, index: ScopedBM25, text: Text, names: list[str], count: int, mmap: bool) -> dict:
     db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    if mmap:
+        db.execute(f"PRAGMA mmap_size={2**33}").fetchone()
     recent = Filters(kinds=frozenset({"issue"}), after=datetime.fromtimestamp(NOW - 7 * 86_400, UTC))
     last = db.execute("SELECT max(id) FROM chunks").fetchone()[0]
     picker = random.Random(1)
-    cases = [(f"{share:g}", share, False, Filters()) for share in (0.001, 0.01, 0.1, 1.0)]
-    cases += [("1 filtered", 1.0, False, recent), ("1 phrase", 1.0, True, Filters())]
+    stopwords = f'"{text.words[0]} {text.words[1]}"'      # adjacent in some chunks, both present in most
+    cases = [(f"{share:g}", share, "", Filters()) for share in (0.001, 0.01, 0.1, 1.0)]
+    cases += [("1 filtered", 1.0, "", recent), ("1 phrase", 1.0, "real", Filters()),
+              ("1 stopword phrase, no limit", 1.0, stopwords, Filters())]
     result = {}
     for label, share, phrase, filters in cases:
-        times = []
+        times, cpus = [], []
         for i in range(count + 5):
             readable = frozenset(picker.sample(names, max(1, round(share * len(names)))))
             query = text.query()
-            if phrase:      # two words that do occur next to each other
+            limit = 20
+            if phrase == "real":        # two words that do occur next to each other
                 [body] = db.execute("SELECT text FROM chunks WHERE id=?",
                                     (picker.randint(0, last),)).fetchone()
                 query = f'"{" ".join(body.split()[5:7])}" {query}'
+            elif phrase:
+                query, limit = phrase, 1_000_000
             scope = Scope(Caller("p"), readable, 1)
-            took = timed(lambda s=scope, q=query, f=filters: index.search(db, s, q, 20, f))
+            cpu = time.process_time()
+            took = timed(lambda s=scope, q=query, n=limit, f=filters: index.search(db, s, q, n, f))
             if i >= 5:      # the first few only warm the file cache
                 times.append(took)
+                cpus.append(1000 * (time.process_time() - cpu))
         result[label] = {"p50_ms": round(float(np.percentile(times, 50)), 1),
                          "p95_ms": round(float(np.percentile(times, 95)), 1),
-                         "max_ms": round(max(times), 1)}
+                         "cpu_p50_ms": round(float(np.percentile(cpus, 50)), 1),
+                         "cpu_p95_ms": round(float(np.percentile(cpus, 95)), 1)}
     db.close()
     return result
 
@@ -168,7 +178,7 @@ def main() -> None:
         path = Path(folder) / "bench.db"
         db = sqlite3.connect(path)
         db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;"
-                         "PRAGMA cache_size=-256000;")
+                         "PRAGMA cache_size=-65536;")
         index, text = ScopedBM25(), Text(seed=7)
 
         def report(name: str, value: object) -> None:
@@ -184,11 +194,15 @@ def main() -> None:
         def segments() -> int:
             return db.execute("SELECT count(*) FROM lexical_segments").fetchone()[0]
 
-        report(f"queries, {segments()} segments", queries(path, index, text, names, args.queries))
+        for mmap in (False, True):
+            report(f"queries, {segments()} segments, mmap {mmap}",
+                   queries(path, index, text, names, args.queries, mmap))
         report("single_chunk_edits", updates(db, index, args.queries))
         report("compact_seconds", round(timed(lambda: compact(db, index, names)) / 1000, 1))
         report("size_mb_after_compact", megabytes(db, path))
-        report(f"queries, {segments()} segments", queries(path, index, text, names, args.queries))
+        for mmap in (False, True):
+            report(f"queries, {segments()} segments, mmap {mmap}",
+                   queries(path, index, text, names, args.queries, mmap))
         db.close()
 
 
