@@ -1,4 +1,4 @@
-"""python -m indexer.leaktest --size small --target reference"""
+"""python -m indexer.leaktest --size small --target product"""
 from __future__ import annotations
 
 import argparse
@@ -14,22 +14,25 @@ from .report import as_json, as_text
 from .suite import CATEGORIES, run_suite
 from .target import MakeTarget
 
+OURS = {"product": "indexer.leaktest.product:direct", "product-mcp": "indexer.leaktest.product:over_mcp"}
+
 
 def find_target(name: str) -> MakeTarget:
-    """"reference", "reference:bug,bug", or "package.module:factory" where factory() returns a new Target."""
-    module, _, rest = name.partition(":")
+    """product (store and search), product-mcp (through the MCP server), reference, reference:bug,bug or
+    package.module:factory, where factory() returns a new Target."""
+    module, _, rest = OURS.get(name, name).partition(":")
     if module == "reference":
         bugs = [b for b in rest.split(",") if b]
         ReferenceTarget(*bugs)      # refuse an unknown bug before the run starts
         return lambda: ReferenceTarget(*bugs)
     if not rest:
-        raise ValueError(f"{name!r} is neither 'reference' nor 'module:factory'")
+        raise ValueError("expected product, product-mcp, reference or package.module:factory")
     return getattr(importlib.import_module(module), rest)
 
 
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m indexer.leaktest", description=__doc__)
-    parser.add_argument("--target", default="reference", help=find_target.__doc__)
+    parser.add_argument("--target", default="product", help=find_target.__doc__)
     parser.add_argument("--size", choices=list(SIZES), default="small")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--only", action="append", choices=CATEGORIES, help="run this category; repeatable")

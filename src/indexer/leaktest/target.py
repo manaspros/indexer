@@ -31,7 +31,7 @@ class Response:
     results: tuple[Result, ...] = ()
     links: tuple[Link, ...] = ()
     changes: tuple[Change, ...] = ()
-    total: int | None = None
+    total: object = None      # whatever counts the target gives; compared between twins
     notices: tuple[str, ...] = ()       # warnings, coverage messages, suggestions
     cursor: str | None = None
     error: str | None = None
@@ -51,6 +51,10 @@ class Target(Protocol):
         ...
 
     # Optional from here on.
+    def exact(self, identity: Identity, text: str) -> Response:
+        """Search for passages that contain `text` as it stands."""
+        ...
+
     def fetch(self, identity: Identity, item_id: str) -> Response: ...
     def links(self, identity: Identity, item_id: str) -> Response: ...
     def history(self, identity: Identity, item_id: str) -> Response: ...
@@ -75,7 +79,7 @@ class Target(Protocol):
 
 MakeTarget = Callable[[], Target]       # a fresh, empty target; twin worlds need two at once
 
-OPTIONAL = ("fetch", "links", "history", "next_page", "sync_status", "inject_fault", "exclude")
+OPTIONAL = ("exact", "fetch", "links", "history", "next_page", "sync_status", "inject_fault", "exclude")
 
 
 def supports(target: Target, method: str) -> bool:

@@ -23,6 +23,7 @@ NO_LIMIT = 10**9
 
 TOOLS = McpTools(
     search=lambda text: ("search_context", {"queries": [text]}),
+    exact=lambda text: ("search_context", {"exact": [text]}),
     fetch=lambda ref: ("read_source", {"ref": ref, "thread": True}),
     links=lambda ref: ("get_entity", {"entity": ref}),
     history=lambda ref: ("get_history", {"entity": ref}),

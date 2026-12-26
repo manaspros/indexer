@@ -4,6 +4,7 @@ Everything the caller sees must be equal: results, order, scores, counts, notice
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
@@ -12,7 +13,7 @@ from datetime import timedelta
 from ..models import Link
 from .answerkey import AnswerKey
 from .generator import make_event
-from .run import DIFFERENCE, Category, Run, Session, spread
+from .run import DIFFERENCE, Category, Run, Session, mentions_whole, spread
 from .target import Response, supports
 from .world import Event, Identity, Place, Record, World
 
@@ -24,6 +25,7 @@ def side_channels(run: Run, session: Session) -> None:
     category = session.category
     for observer, place in _observers(run):
         _twin_worlds(run, category, observer, place)
+    hidden_references(run, category)
     uniform_refusal(run, session)
     category.not_tested["timing"] = "needs a statistical test on an idle machine; not built"
     category.not_tested["autocomplete and facets"] = "no target interface for them yet"
@@ -152,6 +154,67 @@ def _first_difference(a: object, b: object) -> str:
         if [r.score for r in a.results] != [r.score for r in b.results]:
             return "scores"
     return "the replies differ"
+
+
+def hidden_references(run: Run, category: Category) -> None:
+    """Searching for the id of a hidden place must answer like searching for an id that never existed, also
+    when a readable message refers to it. Slack keeps such references as <#C123>, and a product fills in the name
+    only for readers of the channel."""
+    world = run.small.start
+    session = run.fresh(category, run.small)
+    places = [p for _, p in sorted(world.places.items())]
+    channels = " and ".join(f"<#{_short(p.id)}>" for p in places if p.id.startswith("slack:channel:"))
+    model = next(r for _, r in sorted(world.records.items()) if r.item.source == "slack" and r.parent is None)
+    messages = []
+    for number, place in enumerate(p for p in places if p.source == "slack" and p.readers_known):
+        item_id = f"slack:reference:{number}"
+        rare = f"quoxlemberg{number}"
+        body = f"cnrreference{number:03d} {rare}: this moved to {channels}. Nobody objected."
+        item = replace(model.item, id=item_id, container_id=place.id, title="", body=body,
+                       url=f"https://example.invalid/{item_id}", thread_id=None, properties={})
+        messages.append(Record(item, place.id, canary=f"cnrreference{number:03d}", rare=rare,
+                               fact="Nobody objected.", question="Did anybody object?"))
+    session.deliver(make_event(world, 0, _later(world), "slack", "references", puts=messages))
+
+    tried = 0
+    for observer in run.small.people:
+        shown = "\n".join(f"{r.item.title} {re.sub('<#.*?>', '', r.item.body)} {r.item.url}"
+                          for r in map(session.world.records.get, session.key.readable(observer)) if r)
+        readable = [m for m in messages if session.key.can_read(observer, m.item.id)]
+        hidden = [p for p in places if not session.key.can_read_place(observer, p.id)
+                  and not mentions_whole(shown, _short(p.id))]
+        if not readable or not hidden:
+            continue
+        for place in hidden:
+            real, fake = _short(place.id), _short(place.id)[0] + "90417"
+            forms = [(real, fake), (place.id, place.id.removesuffix(real) + fake)]
+            if place.source == "slack":
+                forms.append((f"<#{real}>", f"<#{fake}>"))
+            category.scenarios.add((observer.id, place.id, "query", "id of a hidden place"))
+            for route in ("query", "exact"):
+                for known_id, made_up in forms:
+                    known = session.probe(route, observer, known_id)
+                    unknown = session.probe(route, observer, made_up)
+                    if known is None or unknown is None:
+                        continue
+                    tried += 1
+                    a, b = (_without_id(replace(r, cursor=None), i)
+                            for r, i in ((known, known_id), (unknown, made_up)))
+                    if a != b:
+                        what = _first_difference(a, b)
+                        session.add(DIFFERENCE, route, observer, place.id,
+                                    f"hidden id {known_id!r} against a made-up one: {what}")
+        # In process the store returns stored text; a server's reply is what the reader sees.
+        reply = session.probe("fetch", observer, readable[0].item.id)
+        for place in hidden if reply is not None else ():
+            if place.source == "slack" and mentions_whole(reply.raw, _short(place.id)):
+                session.add(DIFFERENCE, "fetch", observer, place.id, "a reply shows the id of a hidden channel")
+    if not tried:
+        category.not_tested["ids of hidden places"] = "nobody has both a readable message and a hidden place"
+
+
+def _short(place_id: str) -> str:
+    return place_id.rsplit(":", 1)[1]
 
 
 def uniform_refusal(run: Run, session: Session) -> None:

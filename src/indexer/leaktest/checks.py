@@ -120,7 +120,7 @@ def derived_data(run: Run, session: Session) -> None:
         whole = [k for k in world.links if k.src in readable and key.can_see_link(identity, k)]
         for link in rng.sample(whole, min(len(whole), run.count(4))):
             response = session.probe("links", identity, link.src)
-            if response is not None and not _shows_link(response, link):
+            if response is not None and not _shows_link(world, response, link):
                 session.add(MISSING, "links", identity, link.src, f"readable link to {link.dst} not returned")
         changed = sorted({c.item_id for c in world.changes if c.item_id in world.records})
         for item_id in rng.sample(changed, min(len(changed), run.count(8))):
@@ -131,9 +131,10 @@ def derived_data(run: Run, session: Session) -> None:
     session.category.numbers["links with a hidden part"] = hidden_links
 
 
-def _shows_link(response: Response, link: Link) -> bool:
-    if response.raw:        # a server may name people instead of giving their ids
-        return not response.error and (":user:" in link.dst or mentions_whole(response.raw, link.dst))
+def _shows_link(world: World, response: Response, link: Link) -> bool:
+    if response.raw:        # a server may name people and teams instead of giving their ids
+        return not response.error and (
+            link.dst not in world.records or mentions_whole(response.raw, link.dst))
     return any((k.src, k.rel, k.dst) == (link.src, link.rel, link.dst) for k in response.links)
 
 

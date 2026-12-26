@@ -33,6 +33,7 @@ BUGS = {
     "hidden_count": "the total counts results the caller cannot read",
     "soft_delete": "deleted items stay in the index",
     "late_reopen": "an old event delivered late overwrites newer state",
+    "searchable_references": "raw ids of hidden channels in readable messages can be searched",
     "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
@@ -53,6 +54,9 @@ class _Chunk:
     container_id: str
     text: str
     words: tuple[str, ...]
+
+
+_CHANNEL_REFERENCE = re.compile(r"<#\w+>")
 
 
 def _words(text: str) -> tuple[str, ...]:
@@ -169,6 +173,8 @@ class ReferenceTarget:
 
     def _store(self, item: Item) -> None:
         self._unindex(item.id)
+        if "searchable_references" not in self.bugs:
+            item = replace(item, body=_CHANNEL_REFERENCE.sub("#a-channel", item.body))
         self.items[item.id] = item
         text = f"{item.title}\n{item.body}"
         self.chunks_of[item.id] = []

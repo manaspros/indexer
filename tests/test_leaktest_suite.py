@@ -32,6 +32,7 @@ CAUGHT_BY = {
     "hidden_count": "side channels",
     "soft_delete": "revocation",
     "late_reopen": "failures",
+    "searchable_references": "side channels",
     "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",
@@ -128,7 +129,7 @@ def test_report_names_what_was_not_tested():
 
 def test_command_line_writes_both_reports_and_signals_failure(tmp_path, capsys):
     arguments = ["--size", "tiny", "--only", "shared state", "--out", str(tmp_path)]
-    assert main(arguments) == 0
+    assert main([*arguments, "--target", "reference"]) == 0
     assert json.loads((tmp_path / "report.json").read_text("utf-8"))["result"] == "passed"
     assert main([*arguments, "--target", "reference:shared_cache"]) == 1
     assert "failed" in (tmp_path / "report.md").read_text("utf-8")

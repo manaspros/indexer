@@ -117,12 +117,18 @@ class ProductTarget:
         return self.store.resolve_scope(Caller(person, grant, identity.session_sources))
 
     def query(self, identity: Identity, text: str) -> Response:
+        return self._search(identity, text, SearchRequest(queries=(text,)))
+
+    def exact(self, identity: Identity, text: str) -> Response:
+        return self._search(identity, text, SearchRequest(queries=(), exact=(text,)))
+
+    def _search(self, identity: Identity, text: str, request: SearchRequest) -> Response:
         if not text.strip():
             return Response(error="empty question")     # SearchPipeline refuses these for everyone alike
         scope = self._scope(identity)
         if scope is None:
             return Response(total=0)
-        page = self.searcher.search(scope, SearchRequest(queries=(text,)))
+        page = self.searcher.search(scope, request)
         chunks = self.store.chunks(scope, [hit.chunk_id for hit in page.hits])
         items = self.store.items(scope, [hit.item_id for hit in page.hits])
         results = []
@@ -131,7 +137,7 @@ class ProductTarget:
             chunk, item = chunks.get(hit.chunk_id), items.get(hit.item_id)
             shown = [chunk and chunk.prefix, chunk and chunk.text, item and item.title, item and item.url]
             results.append(Result(hit.item_id, "\n".join(filter(None, shown)), hit.score))
-        return Response(tuple(results), total=page.candidates, notices=page.degraded)
+        return Response(tuple(results), total=(page.candidates, page.exact_matches), notices=page.degraded)
 
     def fetch(self, identity: Identity, item_id: str) -> Response:
         scope = self._scope(identity)
@@ -171,6 +177,7 @@ Call = tuple[str, dict[str, Any]]      # a tool's name and its arguments
 class McpTools:
     """How to ask one server each kind of question. Leave out what it does not offer."""
     search: Callable[[str], Call]
+    exact: Callable[[str], Call] | None = None
     fetch: Callable[[str], Call] | None = None
     links: Callable[[str], Call] | None = None
     history: Callable[[str], Call] | None = None
@@ -227,6 +234,9 @@ class McpTarget:
 
     def query(self, identity: Identity, text: str) -> Response:
         return self._call(identity, self.tools.search, text)
+
+    def exact(self, identity: Identity, text: str) -> Response:
+        return self._call(identity, self.tools.exact, text)
 
     def fetch(self, identity: Identity, item_id: str) -> Response:
         return self._call(identity, self.tools.fetch, item_id)
