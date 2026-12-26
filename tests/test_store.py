@@ -964,6 +964,21 @@ def test_person_named_after_a_forgotten_account_keeps_their_other_accounts(store
     assert store.resolve_scope(Caller(other, ALL)).containers == frozenset()
 
 
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_forgetting_clears_the_file_even_if_readers_have_it_mapped(tmp_path, clock, elsewhere):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store, SqliteStore(path, clock=clock) as other_process:
+        fill(store, items=[msg(f"s:{n}", body="CANARYTEXT " * 300) for n in range(500)])
+        store._empty_log()
+        size = path.stat().st_size
+        assert len(store.items(scope(store), [f"s:{n}" for n in range(500)])) == 500
+        if elsewhere:
+            assert len(other_process.items(scope(store), [f"s:{n}" for n in range(500)])) == 500
+        store.forget_source("s")
+        assert b"CANARYTEXT" not in files(path)
+        assert elsewhere or path.stat().st_size < size / 2
+
+
 def test_forgetting_reports_a_full_disk_after_deleting(store, monkeypatch):
     fill(store, items=[msg("s:1")])
     monkeypatch.setattr("indexer.store.disk_free", lambda path: 10)

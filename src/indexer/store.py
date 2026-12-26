@@ -43,6 +43,7 @@ from .ports import ChunkIndex, RefExtractor
 log = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _BUSY_TIMEOUT = 30
+_MAPPED_BYTES = 2**31 - 2**16  # the most SQLite allows; searches over a big index read less from disk
 _SCAN_MEMORY = 24 * 3600.0
 _RENAME_STEP = 500
 # Seconds after a write until the write-ahead log is emptied. Deleted text is readable in it until then.
@@ -214,6 +215,7 @@ class SqliteStore:
         )
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = NORMAL")
+        self._db.execute("PRAGMA cache_size = -65536")  # 64 MB: updating the search index rereads many pages
         self._db.execute("PRAGMA secure_delete = ON")  # overwrite deleted text in the file
         with self._transaction() as db:
             for statement in _SCHEMA.split(";\n"):
@@ -304,6 +306,11 @@ class SqliteStore:
                     f"The data was deleted, but shrinking the file needs {needed:,} bytes"
                     " of free disk space. Free some and forget the source again."
                 )
+            # Windows cannot shrink a file that a connection has mapped. If another process has, the file
+            # stays long, so overwrite the deleted text first: a checkpoint skips pages past the new end.
+            while self._idle_readers:
+                self._idle_readers.pop().close()
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._db.execute("VACUUM")
             [(blocked, _, _)] = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         if blocked:
@@ -465,9 +472,14 @@ class SqliteStore:
 
     def reply_threads(self, container_id: str) -> set[str]:
         with self._snapshot() as db:
-            return {row[0] for row in db.execute(
-                "SELECT DISTINCT thread_id FROM items WHERE container_id = ? AND thread_id IS NOT NULL"
-                " AND thread_id != id", (container_id,))}
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT thread_id FROM items WHERE container_id = ? AND thread_id IS NOT NULL"
+                    " AND thread_id != id",
+                    (container_id,),
+                )
+            }
 
     def incarnation(self, container_id: str) -> int | None:
         with self._snapshot() as db:
@@ -495,9 +507,11 @@ class SqliteStore:
 
     def _open_reader(self) -> sqlite3.Connection:
         uri = self._path.as_uri() + "?mode=ro"
-        return sqlite3.connect(
+        db = sqlite3.connect(
             uri, uri=True, isolation_level=None, check_same_thread=False, timeout=_BUSY_TIMEOUT
         )
+        db.execute(f"PRAGMA mmap_size = {_MAPPED_BYTES}")
+        return db
 
     @contextmanager
     def _view(self, scope: Scope) -> Iterator[tuple[sqlite3.Connection, _Containers]]:
