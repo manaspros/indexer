@@ -1,0 +1,37 @@
+# Connect GitHub
+
+> Tested only against a fake GitHub API. If something differs on the real one, please report it.
+
+## Make a token
+
+Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens) for the organisation, limited to the repositories you want to index.
+
+| Permission | Access |
+|---|---|
+| Repository: Metadata, Contents, Issues, Pull requests | Read |
+| Organisation: Members | Read |
+
+**The token's owner needs write access to each repository.** GitHub shows a repository's list of collaborators only to people who can write to it. Without that list we can't tell who may read the repository, so it stays hidden from everyone.
+
+## Connect it
+
+```sh
+uv run indexer connect github --include your-org/your-repo
+```
+
+Repeat `--include` for more repositories, or give only `your-org` for all of them. Without it, everything the token can see is indexed.
+
+## Who can read what
+
+- **Private and internal repositories:** the people in GitHub's collaborator list, which includes teams and organisation owners. GitHub may let more people open an internal repository than it lists. They get nothing here.
+- **Public repositories:** every member of the organisation, plus collaborators.
+
+## Matching people
+
+GitHub reports a usable email only for addresses on a domain your organisation has verified. For everyone else, link the account yourself:
+
+```sh
+uv run indexer people link person@company.com github:user:12345
+```
+
+The number is the `id` shown at `https://api.github.com/users/THEIR-LOGIN`. Check that it's the right person: this link gives them everything that account can read.

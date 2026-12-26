@@ -1,0 +1,173 @@
+"""A fake source through the real scheduler, store, indexes, tools and MCP server."""
+from datetime import UTC, datetime, timedelta
+
+import anyio
+import pytest
+from mcp import Client
+
+from indexer.app import build
+from indexer.auth import AgentTokens
+from indexer.config import Config
+from indexer.models import Acl, AdminRules, Change, Container, Grant, Item, Principal, SyncBatch
+from indexer.server import token_session
+from indexer.sync import Scheduler
+
+PAYMENTS, LEADS = "slack:channel:C1", "slack:channel:C2"
+ASHA, BEN = "slack:user:U1", "slack:user:U2"
+
+
+class FakeSlack:
+    """Behaves like a source: it can lose a member, a message or its connection."""
+    source = "slack"
+
+    def __init__(self):
+        self.now = lambda: datetime.now(UTC)
+        self.members = {PAYMENTS: ("members", set()), LEADS: ("restricted", {ASHA})}
+        self.messages = {
+            "slack:msg:C1/1": (PAYMENTS, "Retry storm in the payment service, see <#C2>"),
+            "slack:msg:C1/2": (PAYMENTS, "Rolled back the retry change"),
+            "slack:msg:C2/1": (LEADS, "Retry budget is confidential: codename Zebra"),
+        }
+        self.down = False
+
+    def _containers(self):
+        return [Container(c, "slack", "channel", {PAYMENTS: "payments", LEADS: "leads"}[c],
+                          Acl(mode, frozenset(people), self.now()))
+                for c, (mode, people) in self.members.items()]
+
+    def access(self, sweep=True):
+        if self.down:
+            raise ConnectionError
+        people = [Principal(ASHA, "slack", "user", "Asha", "asha@example.com", True),
+                  Principal(BEN, "slack", "user", "Ben", "ben@example.com", True)]
+        yield SyncBatch("slack", self.now(), containers=self._containers(), principals=people,
+                        all_containers=frozenset(self.members))
+
+    def sync(self, cursor, incarnation):
+        at = self.now() - timedelta(days=1)
+        yield SyncBatch(
+            "slack", self.now(), cursor="1", containers=self._containers(),
+            items=[Item(id, "slack", container, "message", body[:30], body, at, at, ASHA,
+                        f"https://slack.example/{id}", thread_id="slack:msg:C1/1" if "C1" in id else None,
+                        properties={"key": id[-4:]})
+                   for id, (container, body) in self.messages.items()],
+            changes=[Change("slack:msg:C1/1", "status", None, "open", at, BEN)])
+
+
+class Company:
+    def __init__(self, home, **config):
+        self.slack = FakeSlack()
+        self.config = Config(home, server_id="server-a", extra_tools=True, **config)
+        self.app = build(self.config)
+        self.asha = self.app.store.add_person("Asha", "asha@example.com")
+        self.ben = self.app.store.add_person("Ben", "ben@example.com")
+        self.tokens = AgentTokens(self.config.db_path, "server-a")
+        self.scheduler = Scheduler(self.config.db_path, self.app.store, {"slack": lambda: self.slack})
+        assert self.scheduler.run_once() is True
+
+    def ask(self, person, tool, arguments, grant=Grant()):
+        _, token = self.tokens.issue(person, "agent", grant)
+        server = self.app.server(token_session(self.tokens, lambda: token))
+
+        async def main():
+            async with Client(server) as client:
+                return await client.call_tool(tool, arguments)
+        return anyio.run(main)
+
+    def search(self, person, query, grant=Grant(), **arguments):
+        result = self.ask(person, "search_context", {"queries": [query], **arguments}, grant)
+        assert not result.is_error, result.content
+        return result.structured_content
+
+    def found(self, *args, **kwargs):
+        return {r["ref"] for r in self.search(*args, **kwargs)["results"]}
+
+
+@pytest.fixture
+def company(tmp_path):
+    made = Company(tmp_path)
+    yield made
+    made.app.close()
+
+
+ALL = Grant(private=True)
+PUBLIC = {"slack:msg:C1/1", "slack:msg:C1/2"}
+
+
+def test_each_caller_finds_exactly_what_they_can_open(company):
+    assert company.found(company.asha, "retry", ALL) == PUBLIC | {"slack:msg:C2/1"}
+    assert company.found(company.asha, "retry") == PUBLIC
+    assert company.found(company.ben, "retry", ALL) == PUBLIC
+    assert company.found("person:unknown", "retry", ALL) == set()
+
+
+def test_hidden_message_changes_nothing_for_others(company, tmp_path):
+    before = company.search(company.ben, "retry zebra", ALL)
+    (tmp_path / "twin").mkdir()
+    twin = Company(tmp_path / "twin")
+    del twin.slack.messages["slack:msg:C2/1"], twin.slack.members[LEADS]
+    twin.scheduler.run_once()
+    after = twin.search(twin.ben, "retry zebra", ALL)
+    twin.app.close()
+    for answer in (before, after):
+        answer.pop("result_id"), answer.pop("coverage")
+        for result in answer["results"]:
+            result.pop("created"), result.pop("updated")
+    assert before == after
+    assert "Zebra" not in str(before) and "leads" not in str(before) and "C2" not in str(before)
+
+
+def test_channel_names_show_only_to_people_in_the_channel(company):
+    def text(person):
+        return company.ask(person, "read_source", {"ref": "slack:msg:C1/1"}, ALL
+                           ).structured_content["parts"][0]["text"]
+    assert "leads" in text(company.asha)
+    assert "leads" not in text(company.ben) and "C2" not in text(company.ben)
+
+
+def test_forbidden_and_unknown_look_the_same_in_every_tool(company):
+    for tool, name in (("read_source", "ref"), ("get_entity", "entity"), ("get_history", "entity")):
+        hidden = company.ask(company.ben, tool, {name: "slack:msg:C2/1"}, ALL)
+        unknown = company.ask(company.ben, tool, {name: "slack:msg:C9/9"}, ALL)
+        assert hidden.is_error and hidden.content == unknown.content
+        assert not company.ask(company.asha, tool, {name: "slack:msg:C2/1"}, ALL).is_error
+
+
+def test_thread_and_history_read_through_the_same_rules(company):
+    page = company.ask(company.ben, "read_source", {"ref": "slack:msg:C1/2", "thread": True})
+    assert {p["ref"] for p in page.structured_content["parts"]} == PUBLIC
+    answer = company.ask(company.ben, "get_history", {"entity": "slack:msg:C1/1"})
+    events = answer.structured_content["events"]
+    assert "open" in [e["new"] for e in events]
+
+
+def test_removed_member_loses_access_at_the_next_access_sync(company):
+    company.slack.members[LEADS] = ("restricted", set())
+    assert "slack:msg:C2/1" in company.found(company.asha, "zebra", ALL)
+    company.scheduler._claim = lambda source, kind, force, real=company.scheduler._claim: (
+        kind == "access" and real(source, kind, force))
+    company.scheduler.run_once()
+    assert company.found(company.asha, "zebra", ALL) == set()
+
+
+def test_failing_access_sync_hides_content_once_each_limit_passes(company):
+    company.slack.down = True
+    real = company.app.store._clock
+    assert company.scheduler.run_once() is False
+    for hours, visible in ((0.9, PUBLIC | {"slack:msg:C2/1"}), (1.1, PUBLIC), (23.9, PUBLIC), (24.1, set())):
+        company.app.store._clock = lambda h=hours: real() + timedelta(hours=h)
+        assert company.found(company.asha, "retry", ALL) == visible, hours
+    assert company.search(company.asha, "retry", ALL)["coverage"] == {}
+
+
+def test_administrator_exclusions_apply_to_everyone(tmp_path):
+    company = Company(tmp_path, excluded_containers=frozenset({LEADS}))
+    assert company.config.admin_rules == AdminRules(excluded_containers=frozenset({LEADS}))
+    assert company.found(company.asha, "retry", ALL) == PUBLIC
+    company.app.close()
+
+
+def test_agent_grant_by_source_and_by_named_container(company):
+    assert company.found(company.asha, "retry", Grant(sources=frozenset({"github"}))) == set()
+    assert "slack:msg:C2/1" in company.found(company.asha, "zebra", Grant(containers=frozenset({LEADS})))
+    assert company.found(company.ben, "zebra", Grant(containers=frozenset({LEADS}))) == set()
