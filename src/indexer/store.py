@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS items(
     url_key TEXT, key TEXT, observed_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS items_container_created ON items(container_id, created_at);
 CREATE INDEX IF NOT EXISTS items_container_id ON items(container_id, id);
+CREATE INDEX IF NOT EXISTS items_container_thread ON items(container_id, thread_id, id);
 DROP INDEX IF EXISTS items_container;
 CREATE INDEX IF NOT EXISTS items_thread_container ON items(thread_id, container_id, id);
 DROP INDEX IF EXISTS items_thread;
