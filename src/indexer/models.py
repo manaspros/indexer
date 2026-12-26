@@ -225,6 +225,12 @@ class Hit:
     score: float
 
 
+class Hits(list[Hit]):
+    """Ranked hits. complete is False if an index stopped checking phrases early, so that more
+    matches may exist. It depends on readable chunks only."""
+    complete = True
+
+
 @dataclass(frozen=True)
 class SearchRequest:
     queries: tuple[str, ...]                    # 1 to 3
@@ -242,6 +248,7 @@ class SearchPage:
     candidates: int                             # readable chunks ranked
     exact_matches: int | None = None            # readable chunks with every exact term; None if none asked
     degraded: tuple[str, ...] = ()              # optional parts that were unavailable, such as "reranker"
+    exact_complete: bool = True                 # False: exact_matches is a minimum, some were not checked
 
 
 @dataclass(frozen=True)

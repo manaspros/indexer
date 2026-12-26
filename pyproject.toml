@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 local-models = ["fastembed>=0.4"]
+evals = ["duckdb>=1"]   # reads the benchmark files; the product never needs it
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
