@@ -75,7 +75,8 @@ class ExactDense:
 
     # Run separately, on a writable connection with no open transaction.
 
-    def embed_pending(self, db: sqlite3.Connection, batch_size: int = 64, limit: int | None = None) -> EmbedReport:
+    def embed_pending(self, db: sqlite3.Connection, batch_size: int = 64,
+                      limit: int | None = None) -> EmbedReport:
         """Embed queued chunks, committing after each batch. Model failures are reported, not raised."""
         embedder = self._embedder()
         self._check_model(db, embedder.name, embedder.dim)
@@ -119,11 +120,14 @@ class ExactDense:
     def reset(self, db: sqlite3.Connection) -> None:
         """Drop all vectors and queue every chunk again, to change the model."""
         with db:
+            db.execute("BEGIN IMMEDIATE")
             for table in ("dense_model", "dense_int8", "dense_float16", "dense_pending"):
                 db.execute(f"DELETE FROM {table}")
-            db.execute("INSERT INTO dense_pending(chunk_id, container_id) SELECT id, container_id FROM chunks")
+            db.execute("""INSERT INTO dense_pending(chunk_id, container_id)
+                          SELECT id, container_id FROM chunks""")
 
-    def _save(self, db: sqlite3.Connection, embedder: Embedder, rows: list[tuple], vectors: np.ndarray) -> int:
+    def _save(self, db: sqlite3.Connection, embedder: Embedder, rows: list[tuple],
+              vectors: np.ndarray) -> int:
         small, exact = _to_int8(vectors), vectors.astype(np.float16)
         saved = 0
         with db:
@@ -134,7 +138,8 @@ class ExactDense:
                 if not db.execute("DELETE FROM dense_pending WHERE seq = ?", (seq,)).rowcount:
                     continue
                 db.execute("INSERT OR IGNORE INTO dense_containers(id) VALUES (?)", (container_id,))
-                number = db.execute("SELECT no FROM dense_containers WHERE id = ?", (container_id,)).fetchone()[0]
+                number, = db.execute("SELECT no FROM dense_containers WHERE id = ?",
+                                     (container_id,)).fetchone()
                 db.execute("INSERT INTO dense_int8 VALUES (?, ?, ?, ?)",
                            (number << _CHUNK_BITS | chunk_id, chunk_id, item_id, small[i].tobytes()))
                 db.execute("INSERT INTO dense_float16 VALUES (?, ?)", (chunk_id, exact[i].tobytes()))
@@ -175,8 +180,8 @@ class ExactDense:
 
     def incomplete(self, db: sqlite3.Connection, scope: Scope) -> bool:
         """Whether a readable chunk still waits for its vector. Says nothing about other containers."""
-        return any(db.execute("SELECT 1 FROM dense_pending WHERE container_id = ? LIMIT 1", (container,)).fetchone()
-                   for container in scope.containers)
+        sql = "SELECT 1 FROM dense_pending WHERE container_id = ? LIMIT 1"
+        return any(db.execute(sql, (container,)).fetchone() for container in scope.containers)
 
     def _scan(self, db: sqlite3.Connection, scope: Scope, query: np.ndarray,
               filters: Filters) -> Iterator[tuple[list[int], list[str], np.ndarray]]:
@@ -212,7 +217,8 @@ class ExactDense:
         scores: dict[int, float] = {}
         for start in range(0, len(ids), _LOOKUP_ROWS):
             part = ids[start:start + _LOOKUP_ROWS]
-            rows = db.execute(f"SELECT chunk_id, vector FROM dense_float16 WHERE chunk_id IN ({_marks(part)})", part)
+            rows = db.execute(
+                f"SELECT chunk_id, vector FROM dense_float16 WHERE chunk_id IN ({_marks(part)})", part)
             for chunk_id, blob in rows:
                 # Scored one at a time: a matrix product can differ in the last bit with the row's position.
                 scores[chunk_id] = float(np.frombuffer(blob, np.float16).astype(np.float32) @ query)
@@ -255,7 +261,7 @@ def _filter_sql(filters: Filters) -> tuple[str, str, list[object]]:
         if allowed is not None:
             conditions.append(f"AND i.{column} IN ({_marks(tuple(allowed))})")
             params += sorted(allowed)
-    for operator, moment in ((">=", filters.after), ("<=", filters.before)):
+    for operator, moment in ((">=", filters.after), ("<", filters.before)):
         if moment is not None:
             conditions.append(f"AND i.updated_at {operator} ?")
             params.append(_epoch(moment))

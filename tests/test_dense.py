@@ -52,7 +52,8 @@ def put(db, dense, rows, source="slack", kind="message", updated_at=0.0):
     chunks = []
     for chunk_id, container, text in rows:
         chunk = Chunk(chunk_id, f"i{chunk_id}", container, 0, 0, "", text)
-        db.execute("INSERT INTO items VALUES (?,?,?,?,?)", (chunk.item_id, source, container, kind, updated_at))
+        db.execute("INSERT INTO items VALUES (?,?,?,?,?)",
+                   (chunk.item_id, source, container, kind, updated_at))
         db.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)",
                    (chunk.id, chunk.item_id, container, 0, 0, "", text))
         chunks.append(chunk)
@@ -95,6 +96,7 @@ def test_prefix_is_embedded_with_the_text(db, dense):
     db.execute("INSERT INTO items VALUES ('i1','slack','a','message',0)")
     db.execute("INSERT INTO chunks VALUES (1,'i1','a',0,0,?,?)", (chunk.prefix, chunk.text))
     dense.add(db, [chunk])
+    db.commit()
     dense.embed_pending(db)
     assert "Payments runbook" in dense.embedder.seen[0] and "restart it" in dense.embedder.seen[0]
 
@@ -148,7 +150,8 @@ def test_noninterference_hidden_content_changes_nothing(tmp_path):
         dense.embed_pending(db, batch_size=7)
         reader = scope("open0", "open1", "open2")
         results.append((
-            [dense.search(db, reader, query, limit) for query in ("deploy service3", "note") for limit in (1, 5, 99)],
+            [dense.search(db, reader, query, limit)
+             for query in ("deploy service3", "note") for limit in (1, 5, 99)],
             dense.incomplete(db, reader),
         ))
         db.close()
@@ -172,6 +175,7 @@ def test_ties_are_ordered_by_item_then_chunk(db, dense):
 def test_removed_chunks_are_gone_before_and_after_embedding(db, dense):
     chunks = put(db, dense, [(1, "a", "one"), (2, "a", "two"), (3, "a", "three")])
     dense.remove(db, chunks[:1])
+    db.commit()
     dense.embed_pending(db)
     dense.remove(db, chunks[1:2])
     assert ids(dense.search(db, scope("a"), "one two", 9)) == [3]
@@ -228,7 +232,7 @@ def test_filters(db, dense):
     assert found(kinds=frozenset({"issue", "document"})) == [2]
     assert found(kinds=frozenset()) == []
     assert found(after=datetime.fromtimestamp(200, UTC)) == [2]
-    assert found(before=datetime.fromtimestamp(199, UTC)) == [1]
+    assert found(before=datetime.fromtimestamp(200, UTC)) == [1]
 
 
 def test_models_are_never_mixed(db, dense):
@@ -279,6 +283,7 @@ def test_adding_a_chunk_again_replaces_it(db, dense):
     chunks = put(db, dense, [(1, "a", "x")])
     dense.embed_pending(db)
     dense.add(db, chunks)
+    db.commit()
     assert dense.search(db, scope("a"), "x", 5) == []
     dense.embed_pending(db)
     assert ids(dense.search(db, scope("a"), "x", 5)) == [1]
