@@ -72,7 +72,7 @@ def problems(categories):
 
 # Found by the access review. Remove each mark when its fix is merged, so that the test blocks again.
 OPEN_LEAKS = {
-    "identity confusion": "an account taken away joins again after its source is disconnected and reconnected",
+    "identity confusion": "an account taken away joins again after its source is reconnected",
     "agent grants": "an exclusion misses shared issues of an excluded team and channels that got a new id",
 }
 
