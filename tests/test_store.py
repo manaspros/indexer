@@ -981,6 +981,51 @@ def test_ordinary_deletion_overwrites_the_text(tmp_path, clock):
     assert b"CANARYTEXT" not in files(path)
 
 
+# --- batched reads -------------------------------------------------------------------------------
+
+
+def test_links_among_is_links_for_many_items_and_some_relations(store):
+    ends = ["s:1", "s:2", "s:3", "s:h", "s:a", "s:b", "s:none"]
+    links = [
+        Link(src, rel, dst, basis, evidence)
+        for src in ends[:4]
+        for dst in ends
+        for rel, basis, evidence in (
+            ("blocks", "recorded", (src,)),
+            ("assigned_to", "inferred", (src,)),
+            ("closes", "recorded", (src, "s:h")),
+        )
+        if src != dst
+    ]
+    fill(store, links=links, items=[
+        msg("s:1", body="@k2 @kh", author_id="s:a"), msg("s:2", "s:both", "@k1", properties={"key": "k2"}),
+        msg("s:3", properties={"key": "k1"}), msg("s:h", "s:hidden", "@k2", properties={"key": "kh"})])
+    ids = ["s:1", "s:2", "s:h", "s:none", "s:1"]
+    for person in ("s:a", "s:b"):
+        view = scope(store, person)
+        for rels in ({"mentions"}, {"blocks", "assigned_to"}, {"closes", "mentions"}, set()):
+            expected = {link for id in ids for link in store.links(view, id) if link.rel in rels}
+            found = store.links_among(view, ids, rels)
+            assert len(found) == len(set(found)), "each link once"
+            assert set(found) == expected
+    assert store.links_among(scope(store), ["s:1"], {"mentions", "blocks"})
+    assert store.links_among(scope(store), [], {"mentions"}) == []
+
+
+def test_with_replies_counts_only_other_readable_items(store):
+    def reply(id, root, container="s:c"):
+        return msg(id, container, thread_id=root)
+
+    fill(store, items=[
+        reply("s:1", "s:1"), reply("s:1a", "s:1"),
+        reply("s:2", "s:2"), reply("s:2a", "s:2", "s:hidden"),
+        reply("s:3", "s:3"), msg("s:4"),
+        reply("s:5", "s:5", "s:hidden"), reply("s:5a", "s:5")])  # fmt: skip
+    ids = ["s:1", "s:1a", "s:2", "s:3", "s:4", "s:5", "s:none"]
+    assert store.with_replies(scope(store), ids) == {"s:1"}
+    assert store.with_replies(scope(store, "s:b"), ids) == set()
+
+
 # --- randomised ------------------------------------------------------------------------------------
 
 SOURCES = ("s", "g", "l")
