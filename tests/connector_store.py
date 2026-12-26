@@ -7,11 +7,10 @@ import tempfile
 import weakref
 from collections.abc import Iterable
 from contextlib import closing
-from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
-from indexer.models import Caller, Change, Container, Grant, Item, Link, Principal, Scan, Scope, SyncBatch
+from indexer.models import Caller, Change, Container, Grant, Item, Link, Principal, Scope, SyncBatch
 from indexer.store import SqliteStore
 
 FOREVER = timedelta(days=36500)     # tests of staleness belong to the store
@@ -54,7 +53,7 @@ class MiniStore:
         assert containers == set(self.containers)
 
     def apply(self, b: SyncBatch) -> None:
-        self.real.apply(replace(b, scans=[self._without_prefix(s) for s in b.scans]))
+        self.real.apply(b)
         assert self.real.rejected == ()
         for cid in b.deleted_containers:
             self._drop_container(cid)
@@ -96,13 +95,6 @@ class MiniStore:
         self.changes |= set(b.changes)
         if b.cursor is not None:
             self.cursor = b.cursor
-
-    def _without_prefix(self, scan: Scan) -> Scan:
-        """TEMPORARY: the real store does not know id_prefix yet. Say the same by listing the other items."""
-        if not scan.id_prefix:
-            return scan
-        others = {i for i in self.items if not i.startswith(scan.id_prefix)}
-        return replace(scan, ids=scan.ids | others, id_prefix=None)
 
     def incarnation(self, container_id: str) -> int | None:
         number = self.incarnations[container_id] if container_id in self.containers else None

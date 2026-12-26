@@ -515,6 +515,19 @@ def test_text_written_after_going_private_never_reaches_the_old_readers(hub, wai
     assert "Merger plan" in store.visible_text(ASHA)
 
 
+def test_a_name_that_changes_hands_does_not_bring_its_readers_along(hub):
+    def swap(request):
+        if hub.repos[10]["json"]["full_name"] == "acme/api":
+            hub.repos[10]["json"] |= {"full_name": "acme/api-old", "name": "api-old"}
+            hub.repo(40, "api", True, ["olu"])
+
+    store, c = synced(hub)
+    assert not store.can_open(OLU, API_REPO)
+    hub.replies.append(("api/collaborators", swap))
+    store.run(c.access(sweep=False))
+    assert not store.can_open(OLU, API_REPO) and store.can_open(ASHA, API_REPO)
+
+
 def test_a_slow_check_does_not_reopen_what_a_later_one_closed(hub):
     store, c = synced(hub)
     slow = c.access(sweep=False)
@@ -583,7 +596,8 @@ def test_a_repository_that_left_and_returned_between_syncs_of_two_processes_is_r
     assert set(store.items) == before
 
 
-def test_access_finishes_while_a_sync_waits_for_its_rate_limit(hub):
+@pytest.mark.parametrize("waits, runs", [("sync", "sweep"), ("sync", "light"), ("sweep", "light")])
+def test_access_finishes_while_something_else_waits_for_its_rate_limit(hub, waits, runs):
     store, c = synced(hub)
     waiting, resume = threading.Event(), threading.Event()
     main = threading.current_thread()
@@ -598,17 +612,18 @@ def test_access_finishes_while_a_sync_waits_for_its_rate_limit(hub):
     c = hub.connector()
     hub.replies.append(("api/issues$", httpx.Response(429, headers={"Retry-After": "1800"})))
     batches: list = []
-    thread = threading.Thread(target=lambda: batches.extend(c.sync(store.cursor, store.incarnation)))
+    slow = c.sync(store.cursor, store.incarnation) if waits == "sync" else c.access()
+    thread = threading.Thread(target=lambda: batches.extend(slow))
     thread.start()
     try:
         assert waiting.wait(20)
         hub.repos[10]["readers"] = ["asha"]
-        store.run(c.access())
+        store.run(c.access(sweep=runs == "sweep"))
         assert not store.can_open(CLEO, API_REPO)
     finally:
         resume.set()
         thread.join(20)
-    assert not thread.is_alive() and any(b.items for b in batches)
+    assert not thread.is_alive() and any(b.items or b.scans for b in batches)
 
 
 def test_a_repository_that_disappears_during_the_sync(hub):
@@ -698,19 +713,6 @@ def test_a_document_deleted_while_documents_are_read_is_gone_at_the_end(hub):
     hub.replies.append(("graphql", delete_one))
     store, _ = synced(hub)
     assert "github:doc:10/docs/29.md" in store.items and "github:doc:10/docs/30.md" not in store.items
-
-
-def test_a_sweep_does_not_hold_up_the_light_check(hub):
-    store, c = synced(hub)
-    spent = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "300",
-             "X-RateLimit-Reset": str(int(hub.time) + 3000)}
-    hub.replies.append(("api/issues$", httpx.Response(200, json=[], headers=spent)))
-    sweep = c.access()
-    while not next(sweep).scans:
-        pass
-    start = hub.time
-    store.run(c.access(sweep=False))
-    assert hub.time == start
 
 
 # Incremental sync
@@ -879,6 +881,8 @@ def test_missing_details_are_asked_for_again(hub):
             return httpx.Response(200, json={"data": {"nodes": [None, None]},
                                              "errors": [{"type": "NOT_FOUND", "path": ["nodes", 0]}]})
 
+    hub.time += 7200
+    hub.issue(10, 9, "Much newer, so the overlap does not reach the pull request")
     hub.replies.append(("graphql", details_missing))
     store, c = synced(hub)
     assert "github:issue:10/2" in store.items and not any(x.rel == "closes" for x in store.links)
