@@ -163,6 +163,7 @@ def test_a_full_run_scores_every_case_and_writes_both_reports(server, tmp_path):
     assert agent["withheld"]["cases"] == 2 and agent["withheld"]["no_evidence_left"]["cases"] == 1
     assert agent["abstention"]["refused_unanswerable"] == {"cases": 2, "refused": 0}
     assert run["arms"]["bm25"]["quality"]["recall@10"]["mean"] == 1
+    assert list(run["differences"]) == ["agent - oneshot"]
     assert run["differences"]["agent - oneshot"]["diff"] == 0
     text = markdown(run)
     assert "No leaks in 24 checked cases" in text and "Cost against quality" in text

@@ -213,7 +213,7 @@ def summarise(out: Path, dataset: Dataset, run_id: str) -> Row:
         for name, arm in arms.items():
             if name == baseline or baseline not in arms or arm["headline"] != field:
                 continue
-            if baseline == "oneshot" and name != "agent":
+            if name == "oneshot" or (baseline == "oneshot" and name != "agent"):  # each pair once
                 continue
             shared = rows[name].keys() & rows[baseline].keys()
             a, b = ({k: rows[n][k] for k in shared} for n in (name, baseline))

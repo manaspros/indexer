@@ -31,6 +31,20 @@ Repeat the `run` command to resume. Finished cases are kept and failed ones are 
 
 Add `--extra local-models` to `uv sync` for the reranker and dense arms.
 
+### Measured on a laptop
+
+On 27 December 2026, with the processor 77 to 84% busy, Haiku 5.5 answering and Sonnet 5.6 judging:
+
+| Step | Time | Peak memory | Disk or cost |
+|---|---|---|---|
+| Index `erb`, 13,343 documents | 11 to 17 minutes | 455 MB | 348 MB |
+| 27 cases: `bm25`, `oneshot` and `agent`, 9 each, 2 workers | 10 minutes | 442 MB for the runner; the server and the Claude sessions come on top and were not measured | $0.0075 for an answer, $0.03 to $0.13 to judge it |
+| `check-judge`, 15 calls | 2.4 minutes | not measured | not recorded |
+
+The judge accepted all 5 reference answers and rejected all 10 answers that were wrong on purpose. That is too few to say how often it errs.
+
+The run in [results/](results/) has three questions. It shows that every step works and says nothing about quality.
+
 ## Synthetic access
 
 The datasets have no permissions, so [access.py](../../src/indexer/evals/access.py) assigns them with a seed.
