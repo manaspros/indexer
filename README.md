@@ -102,7 +102,7 @@ All of them only read. There is no tool that writes to a source.
 - **We copy the source's rules.** A channel that is too open in Slack is too open here.
 - **Whoever runs the server can read everything in the index**, and so can anyone with that person's files.
 - **An answer can't be taken back** once an agent has it.
-- **Prompt injection isn't solved.** Results are marked as untrusted, hidden characters are removed, and images can't load, but a document you may read can still try to mislead your agent.
+- **Prompt injection isn't solved.** Results are marked as untrusted, hidden characters are removed, and image links are defused, but a document you may read can still try to mislead your agent.
 - **Timing** can vary slightly with load.
 
 The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-scopes.md).

@@ -180,14 +180,16 @@ def cmd_import_slack(args: argparse.Namespace) -> int:
     secret = config.secret("slack")
     if not config.sources.get("slack") or secret is None:
         raise ConfigError("Run `indexer connect slack` first, so only channels the app is in are imported.")
-    if not args.path.exists():
-        raise ConfigError(f"There is no file or folder at {args.path}.")
+    if not args.path.is_file():
+        raise ConfigError(f"{args.path} is not a file. Give the .zip file as Slack made it.")
     applied = 0
     with closing(build(config)) as app:
-        for batch in SlackExport(args.path, live=make_connector(config, "slack", secret)).batches():
+        export = SlackExport(args.path, live=make_connector(config, "slack", secret))
+        for batch in export.batches():
             app.store.apply(batch)
             applied += len(batch.items)
-    print(f"Imported {applied} messages. Next: indexer sync slack")
+    print(f"Imported {applied} messages. Skipped {len(export.skipped_channels)} channels the app is not in.\n"
+          "Next: indexer sync slack")
     return 0
 
 
