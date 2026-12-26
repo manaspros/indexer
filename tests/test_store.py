@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from indexer.models import (
+    AccessHealth,
     Acl,
     AdminRules,
     Caller,
@@ -1024,6 +1026,59 @@ def test_with_replies_counts_only_other_readable_items(store):
     ids = ["s:1", "s:1a", "s:2", "s:3", "s:4", "s:5", "s:none"]
     assert store.with_replies(scope(store), ids) == {"s:1"}
     assert store.with_replies(scope(store, "s:b"), ids) == set()
+
+
+# --- long work ------------------------------------------------------------------------------------
+
+
+def test_many_thread_scans_of_a_big_channel_are_quick(store):
+    fill(store)
+    for start in range(0, 20_000, 5000):
+        store.apply(batch(items=[
+            msg(f"s:{n}", thread_id=f"s:{n - n % 2}") for n in range(start, start + 5000)]))  # fmt: skip
+    threads = [Scan("s:c", frozenset({f"s:{n}"}), thread_id=f"s:{n}") for n in range(0, 200, 2)]
+    prefixes = [Scan("s:c", frozenset(), id_prefix=f"s:1999{n}", include_replies=True) for n in range(5)]
+    windows = [Scan("s:c", frozenset(), after=NOW + timedelta(minutes=n)) for n in range(1, 100)]
+    started = time.process_time()
+    store.apply(batch(scans=threads + prefixes + windows))
+    assert time.process_time() - started < 1
+    assert len(dump(store)["items"]) == 20_000 - 100 - 5
+
+
+def test_renaming_a_big_channel_does_not_hold_the_lock(store, monkeypatch):
+    fill(store, items=[msg(f"s:{n}") for n in range(1200)])
+    waits = []
+    monkeypatch.setattr("indexer.store.pause", lambda: waits.append(prefixes(store).count("new")))
+    store.apply(batch(containers=[box("s:c", "s:a", name="new")]))
+    assert waits == [500, 1000, 1200], "others can write between small steps"
+    assert set(prefixes(store)) == {"new"}
+
+
+def test_interrupted_rename_is_finished_by_the_next_batch(tmp_path, clock, monkeypatch):
+    class Crash(Exception):
+        pass
+
+    def crash():
+        raise Crash
+
+    with SqliteStore(tmp_path / "x.db", [CopyIndex()], clock=clock) as store:
+        fill(store, items=[msg(f"s:{n}") for n in range(1200)])
+        with monkeypatch.context() as patch, pytest.raises(Crash):
+            patch.setattr("indexer.store.pause", crash)
+            store.apply(batch(containers=[box("s:c", "s:a", name="new")]))
+        assert set(prefixes(store)) == {"s:c", "new"}
+    with SqliteStore(tmp_path / "x.db", [CopyIndex()], clock=clock) as store:
+        store.apply(batch(source="g"))
+        assert set(prefixes(store)) == {"new"}
+
+
+def test_access_health_counts_unusable_containers_per_source(store, clock):
+    clock.now = NOW + timedelta(hours=2)
+    store.apply(batch(clock.now, containers=[
+        box("s:1", at=clock.now), box("s:old", at=NOW), box("s:open", at=NOW, mode="members"),
+        box("s:bad", at=NOW, complete=False)]))  # fmt: skip
+    store.apply(batch(clock.now, source="g", containers=[box("g:1", at=clock.now)]))
+    assert store.access_health() == {"s": AccessHealth(4, 1, 1), "g": AccessHealth(1, 0, 0)}
 
 
 # --- randomised ------------------------------------------------------------------------------------

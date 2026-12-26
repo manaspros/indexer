@@ -11,6 +11,7 @@ import logging
 import shutil
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -41,6 +42,7 @@ from .ports import ChunkIndex, RefExtractor
 log = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SCAN_MEMORY = 24 * 3600.0
+_RENAME_STEP = 500
 
 # after, before, thread_id, include_replies, id_prefix of a Scan
 _Window = tuple[float, float, str | None, bool, str]
@@ -76,7 +78,9 @@ CREATE TABLE IF NOT EXISTS items(
     title TEXT NOT NULL, body TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
     author_id TEXT, url TEXT, thread_id TEXT, status TEXT, properties TEXT NOT NULL,
     url_key TEXT, key TEXT, observed_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS items_container ON items(container_id);
+CREATE INDEX IF NOT EXISTS items_container_created ON items(container_id, created_at);
+CREATE INDEX IF NOT EXISTS items_container_id ON items(container_id, id);
+DROP INDEX IF EXISTS items_container;
 CREATE INDEX IF NOT EXISTS items_thread ON items(thread_id);
 -- Author, assignee, lead and code owners.
 CREATE TABLE IF NOT EXISTS item_principals(
@@ -94,12 +98,17 @@ CREATE INDEX IF NOT EXISTS chunks_container ON chunks(container_id);
 CREATE TABLE IF NOT EXISTS tombstones(
     id TEXT PRIMARY KEY, observed_at REAL NOT NULL, moved_to TEXT) WITHOUT ROWID;
 
+-- Renamed containers whose chunks still quote the old name, done up to and including after_id.
+CREATE TABLE IF NOT EXISTS unfinished_renames(
+    container_id TEXT PRIMARY KEY, after_id TEXT NOT NULL) WITHOUT ROWID;
 -- Recent complete listings, and the ids they had that were not stored yet. An item read before such a
 -- listing but applied after it was deleted in between, unless the listing had it.
 CREATE TABLE IF NOT EXISTS scans(
     id INTEGER PRIMARY KEY, container_id TEXT NOT NULL, observed_at REAL NOT NULL, after REAL NOT NULL,
     before REAL NOT NULL, thread_id TEXT, include_replies INTEGER NOT NULL, id_prefix TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS scans_container ON scans(container_id, observed_at);
+CREATE INDEX IF NOT EXISTS scans_thread ON scans(container_id, thread_id, observed_at);
+CREATE INDEX IF NOT EXISTS scans_observed ON scans(observed_at);
+DROP INDEX IF EXISTS scans_container;
 CREATE TABLE IF NOT EXISTS scan_awaited(
     scan_id INTEGER, item_id TEXT, PRIMARY KEY(scan_id, item_id)) WITHOUT ROWID;
 
@@ -153,6 +162,11 @@ CROSS JOIN acl_principals a ON a.principal_id = mine.id
 CROSS JOIN usable c ON c.id = a.container_id
 WHERE mine.observed_at >= c.oldest
 """
+
+
+def pause() -> None:
+    """Between two steps of long work: SQLite gives a waiting writer no turn unless we leave a gap."""
+    time.sleep(0.05)
 
 
 class SqliteStore:
@@ -217,6 +231,29 @@ class SqliteStore:
                 len(rejected),
                 ", ".join(rejected[:20]),
             )
+
+        self._finish_renames()
+
+    def _finish_renames(self) -> None:
+        """In small transactions, so others can write in between. The next batch resumes after a crash."""
+        with self._snapshot() as db:
+            unfinished = db.execute("SELECT 1 FROM unfinished_renames").fetchone()
+        while unfinished:
+            with self._transaction() as db:
+                unfinished = _finish_rename_step(db, self._indexes)
+            if unfinished:
+                pause()
+
+    def access_health(self) -> dict[str, AccessHealth]:
+        """Per source, how many containers nobody can read for now. For the operator, never for a caller."""
+        oldest = self._oldest_allowed()
+        with self._snapshot() as db:
+            rows = db.execute(
+                "SELECT source, count(*), sum(NOT acl_complete), sum(acl_complete AND observed_at <"
+                " CASE acl_mode WHEN 'members' THEN ? ELSE ? END) FROM containers GROUP BY source",
+                (oldest["members"], oldest["restricted"]),
+            )
+            return {source: AccessHealth(*counts) for source, *counts in rows}
 
     def record_sync(self, source: str, at: datetime) -> None:
         with self._transaction() as db:
@@ -504,7 +541,6 @@ class _Apply:
         self.observed_at = min(_epoch(batch.observed_at), self.now)
         self.access_changed = False
         self.stale_threads: set[str] = set()  # first messages that changed, moved or went away
-        self.renamed_containers: set[str] = set()
 
     def run(self) -> list[str]:
         self._delete()
@@ -544,10 +580,19 @@ class _Apply:
             self.access_changed = True
 
     def _missing_from(self, scan: Scan) -> set[str]:
-        rows = self.db.execute(
-            "SELECT id, thread_id, created_at FROM items WHERE container_id = ? AND observed_at <= ?",
-            (scan.container_id, self.observed_at),
-        )
+        sql = "SELECT id, thread_id, created_at FROM items WHERE container_id = ? AND observed_at <= ?"
+        values: list[Any] = [scan.container_id, self.observed_at]
+        # Only narrows what is read, by an index: _covers() decides.
+        if scan.thread_id is not None:
+            sql += " AND id IN (SELECT id FROM items WHERE thread_id = ? UNION SELECT ?)"
+            values += [scan.thread_id, scan.thread_id]
+        elif scan.id_prefix:
+            sql += " AND id >= ? AND id <= ?"
+            values += [scan.id_prefix, scan.id_prefix + "\U0010ffff"]
+        else:
+            sql += " AND created_at >= ? AND created_at < ?"
+            values += _window(scan)[:2]
+        rows = self.db.execute(sql, values)
         window = _window(scan)
         return {
             id
@@ -557,7 +602,8 @@ class _Apply:
 
     def _remember_scans(self) -> None:
         """Runs before the batch's own items are stored. Keeps listings for a day: batches lag far less."""
-        self._forget_scans("observed_at < ?", self.now - _SCAN_MEMORY)
+        if self.batch.scans:
+            self._forget_scans("observed_at < ?", self.now - _SCAN_MEMORY)
         for scan in self.batch.scans:
             window = _window(scan)
             values = (scan.container_id, self.observed_at, *window)
@@ -583,13 +629,15 @@ class _Apply:
 
     def _deleted_before_applied(self, items: Iterable[Item]) -> set[str]:
         by_container = defaultdict(list)
+        threads = set()
         for item in items:
             by_container[item.container_id].append(item)
+            threads |= {item.id, item.thread_id}
         gone: set[str] = set()
         for scan_id, container_id, *window in self.db.execute(
             "SELECT id, container_id, after, before, thread_id, include_replies, id_prefix FROM scans"
-            f" WHERE container_id {_IN} AND observed_at > ?",
-            (_json(by_container), self.observed_at),
+            f" WHERE container_id {_IN} AND observed_at > ? AND (thread_id IS NULL OR thread_id {_IN})",
+            (_json(by_container), self.observed_at, _json(threads)),
         ).fetchall():
             covered = {
                 item.id
@@ -612,7 +660,7 @@ class _Apply:
         ids = set(ids)
         if not ids:
             return
-        self._drop_chunks(_chunks_of(self.db, ids))
+        _drop_chunks(self.db, self.indexes, _chunks_of(self.db, ids))
         listed = _json(ids)
         self._drop_links(
             _column(
@@ -715,7 +763,7 @@ class _Apply:
                 (c.id,),
             )
         if old and old[0] != c.name:
-            self.renamed_containers.add(c.id)
+            self.db.execute("INSERT OR REPLACE INTO unfinished_renames VALUES (?, '')", (c.id,))
         if old is None or old[1:] != (c.source, c.acl.mode, c.acl.complete):
             self.access_changed = True
         self.db.execute(
@@ -843,7 +891,7 @@ class _Apply:
                 self.stale_threads.add(id)
             if before is None or _referring(before) != _referring(item):
                 retext.add(id)
-        self._drop_chunks(_chunks_of(self.db, reindex))
+        _drop_chunks(self.db, self.indexes, _chunks_of(self.db, reindex))
         self.db.executemany(
             f"INSERT OR REPLACE INTO items VALUES ({', '.join('?' * 16)})",
             [_item_row(item, self.observed_at) for item in fresh.values()],
@@ -854,63 +902,11 @@ class _Apply:
             [(who, item.id) for item in fresh.values() for who in _people_on(item)],
         )
         self._unbury(fresh)
-        self._rechunk(reindex)
+        quoting = _column(self.db, f"SELECT id FROM items WHERE thread_id {_IN}", _json(self.stale_threads))
+        _write_chunks(self.db, self.indexes, reindex, quoting - reindex)
         self._store_refs([fresh[id] for id in retext])
         self._store_links(fresh, outdated | set(rejected))
         return sorted(rejected)
-
-    def _rechunk(self, changed: set[str]) -> None:
-        """Write chunks for changed items, and for others whose prefix quotes something that changed."""
-        quoting = (
-            _column(
-                self.db,
-                f"SELECT id FROM items WHERE thread_id {_IN} UNION"
-                f" SELECT id FROM items WHERE container_id {_IN}",
-                _json(self.stale_threads),
-                _json(self.renamed_containers),
-            )
-            - changed
-        )
-        items = _load_items(self.db, changed | quoting)
-        roots = _load_items(self.db, {item.thread_id for item in items.values() if item.thread_id})
-        names = dict(
-            self.db.execute(
-                f"SELECT id, name FROM containers WHERE id {_IN}",
-                (_json({item.container_id for item in items.values()}),),
-            )
-        )
-        stored = defaultdict(list)
-        for chunk in _chunks_of(self.db, quoting):
-            stored[chunk.item_id].append(chunk)
-
-        [(last_id,)] = self.db.execute(
-            "SELECT ifnull(max(seq), 0) FROM sqlite_sequence WHERE name = 'chunks'"
-        )
-        old: list[Chunk] = []
-        new: list[Chunk] = []
-        for id, item in items.items():
-            pieces = chunk_item(item, names[item.container_id], roots.get(item.thread_id or ""))
-            if id in quoting:
-                if [(c.start, c.prefix, c.text) for c in stored[id]] == pieces:
-                    continue
-                old += stored[id]
-            for ord, piece in enumerate(pieces):
-                last_id += 1
-                new.append(Chunk(last_id, id, item.container_id, ord, *piece))
-        self._drop_chunks(old)
-        self.db.executemany(
-            "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(c.id, c.item_id, c.container_id, c.ord, c.start, c.prefix, c.text) for c in new],
-        )
-        if new:
-            for index in self.indexes:
-                index.add(self.db, new)
-
-    def _drop_chunks(self, chunks: list[Chunk]) -> None:
-        if chunks:
-            for index in self.indexes:
-                index.remove(self.db, chunks)
-            self.db.execute(f"DELETE FROM chunks WHERE id {_IN}", (_json(c.id for c in chunks),))
 
     def _store_refs(self, items: list[Item]) -> None:
         self.db.execute(f"DELETE FROM refs WHERE item_id {_IN}", (_json(item.id for item in items),))
@@ -1022,6 +1018,7 @@ def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> N
         ("link_evidence", "link_id", links),
         ("acl_principals", "container_id", containers),
         ("acl_principals", "principal_id", principals),
+        ("unfinished_renames", "container_id", containers),
         ("containers", "id", containers),
         ("incarnations", "container_id", containers),
         ("tombstones", "id", items | containers),
@@ -1089,6 +1086,74 @@ def _items_with_key(
 ) -> set[str]:
     rows = db.execute("SELECT id, container_id FROM items WHERE key = ?1 OR url_key = ?1", (key,))
     return {id for id, container_id in rows if container_id in containers}
+
+
+def _finish_rename_step(db: sqlite3.Connection, indexes: list[ChunkIndex]) -> bool:
+    """Bring the next few items of a renamed container up to date. False if there was nothing to do."""
+    row = db.execute("SELECT container_id, after_id FROM unfinished_renames").fetchone()
+    if row is None:
+        return False
+    container_id, after_id = row
+    ids = [
+        id
+        for (id,) in db.execute(
+            "SELECT id FROM items WHERE container_id = ? AND id > ? ORDER BY id LIMIT ?",
+            (container_id, after_id, _RENAME_STEP),
+        )
+    ]
+    _write_chunks(db, indexes, set(), set(ids))
+    if len(ids) < _RENAME_STEP:
+        db.execute("DELETE FROM unfinished_renames WHERE container_id = ?", (container_id,))
+    else:
+        db.execute(
+            "UPDATE unfinished_renames SET after_id = ? WHERE container_id = ?", (ids[-1], container_id)
+        )
+    return True
+
+
+def _write_chunks(
+    db: sqlite3.Connection, indexes: list[ChunkIndex], new_items: set[str], quoting: set[str]
+) -> None:
+    """Chunk items that have no chunks, and replace those of others if what their prefix quotes changed."""
+    items = _load_items(db, new_items | quoting)
+    roots = _load_items(db, {item.thread_id for item in items.values() if item.thread_id})
+    names = dict(
+        db.execute(
+            f"SELECT id, name FROM containers WHERE id {_IN}",
+            (_json({item.container_id for item in items.values()}),),
+        )
+    )
+    stored = defaultdict(list)
+    for chunk in _chunks_of(db, quoting):
+        stored[chunk.item_id].append(chunk)
+
+    [(last_id,)] = db.execute("SELECT ifnull(max(seq), 0) FROM sqlite_sequence WHERE name = 'chunks'")
+    old: list[Chunk] = []
+    new: list[Chunk] = []
+    for id, item in items.items():
+        pieces = chunk_item(item, names[item.container_id], roots.get(item.thread_id or ""))
+        if id in quoting:
+            if [(c.start, c.prefix, c.text) for c in stored[id]] == pieces:
+                continue
+            old += stored[id]
+        for ord, piece in enumerate(pieces):
+            last_id += 1
+            new.append(Chunk(last_id, id, item.container_id, ord, *piece))
+    _drop_chunks(db, indexes, old)
+    db.executemany(
+        "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(c.id, c.item_id, c.container_id, c.ord, c.start, c.prefix, c.text) for c in new],
+    )
+    if new:
+        for index in indexes:
+            index.add(db, new)
+
+
+def _drop_chunks(db: sqlite3.Connection, indexes: list[ChunkIndex], chunks: list[Chunk]) -> None:
+    if chunks:
+        for index in indexes:
+            index.remove(db, chunks)
+        db.execute(f"DELETE FROM chunks WHERE id {_IN}", (_json(c.id for c in chunks),))
 
 
 def _links(
@@ -1235,8 +1300,8 @@ def _json(values: Iterable[Any]) -> str:
     return json.dumps(list(values))
 
 
-def _epoch(time: datetime) -> float:
-    return ((time if time.tzinfo else time.replace(tzinfo=UTC)) - _EPOCH).total_seconds()
+def _epoch(at: datetime) -> float:
+    return ((at if at.tzinfo else at.replace(tzinfo=UTC)) - _EPOCH).total_seconds()
 
 
 def _time(epoch: float) -> datetime:
