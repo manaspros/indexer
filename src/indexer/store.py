@@ -40,6 +40,10 @@ from .ports import ChunkIndex, RefExtractor
 
 log = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_SCAN_MEMORY = 24 * 3600.0
+
+# after, before, thread_id, include_replies, id_prefix of a Scan
+_Window = tuple[float, float, str | None, bool, str]
 
 # Times are UTC epoch seconds. `observed_at` is when the source was read; older data never overrides newer.
 _SCHEMA = """
@@ -89,6 +93,15 @@ CREATE INDEX IF NOT EXISTS chunks_container ON chunks(container_id);
 -- moved_to: the item was not deleted but seen in this container, which we did not know.
 CREATE TABLE IF NOT EXISTS tombstones(
     id TEXT PRIMARY KEY, observed_at REAL NOT NULL, moved_to TEXT) WITHOUT ROWID;
+
+-- Recent complete listings, and the ids they had that were not stored yet. An item read before such a
+-- listing but applied after it was deleted in between, unless the listing had it.
+CREATE TABLE IF NOT EXISTS scans(
+    id INTEGER PRIMARY KEY, container_id TEXT NOT NULL, observed_at REAL NOT NULL, after REAL NOT NULL,
+    before REAL NOT NULL, thread_id TEXT, include_replies INTEGER NOT NULL, id_prefix TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS scans_container ON scans(container_id, observed_at);
+CREATE TABLE IF NOT EXISTS scan_awaited(
+    scan_id INTEGER, item_id TEXT, PRIMARY KEY(scan_id, item_id)) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS links(
     id INTEGER PRIMARY KEY, src TEXT, rel TEXT, dst TEXT, basis TEXT, evidence TEXT, origin TEXT,
@@ -519,28 +532,72 @@ class _Apply:
             ]
         )
         self._bury(containers)
+        self._forget_scans(f"container_id {_IN}", gone)
+        self._remember_scans()
         self.db.execute(f"DELETE FROM acl_principals WHERE container_id {_IN}", (gone,))
         if self.db.execute(f"DELETE FROM containers WHERE id {_IN}", (gone,)).rowcount:
             self.access_changed = True
 
     def _missing_from(self, scan: Scan) -> set[str]:
-        if scan.thread_id is not None:
-            covered, values = "(thread_id = ? OR id = ?)", (scan.thread_id, scan.thread_id)
-        elif scan.include_replies:
-            covered, values = "1", ()
-        else:
-            covered, values = "(thread_id IS NULL OR thread_id = id)", ()
-        return _column(
-            self.db,
-            "SELECT id FROM items WHERE container_id = ? AND observed_at <= ?"
-            f" AND created_at >= ? AND created_at < ? AND id NOT {_IN} AND {covered}",
-            scan.container_id,
-            self.observed_at,
-            _epoch(scan.after) if scan.after else float("-inf"),
-            _epoch(scan.before) if scan.before else float("inf"),
-            _json(scan.ids),
-            *values,
+        rows = self.db.execute(
+            "SELECT id, thread_id, created_at FROM items WHERE container_id = ? AND observed_at <= ?",
+            (scan.container_id, self.observed_at),
         )
+        window = _window(scan)
+        return {
+            id
+            for id, thread_id, created_at in rows
+            if id not in scan.ids and _covers(window, id, thread_id, created_at)
+        }
+
+    def _remember_scans(self) -> None:
+        """Runs before the batch's own items are stored. Keeps listings for a day: batches lag far less."""
+        self._forget_scans("observed_at < ?", self.now - _SCAN_MEMORY)
+        for scan in self.batch.scans:
+            window = _window(scan)
+            values = (scan.container_id, self.observed_at, *window)
+            same = " AND ".join(
+                f"{column} IS ?"
+                for column in ("container_id", "after", "before", "thread_id", "include_replies", "id_prefix")
+            )
+            self._forget_scans(f"{same} AND observed_at <= ?", scan.container_id, *window, self.observed_at)
+            added = self.db.execute(
+                "INSERT INTO scans(container_id, observed_at, after, before, thread_id, include_replies,"
+                " id_prefix) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                values,
+            )
+            stored = _column(self.db, f"SELECT id FROM items WHERE id {_IN}", _json(scan.ids))
+            self.db.executemany(
+                "INSERT INTO scan_awaited VALUES (?, ?)", [(added.lastrowid, id) for id in scan.ids - stored]
+            )
+
+    def _forget_scans(self, condition: str, *values: Any) -> None:
+        old = _json(_column(self.db, f"SELECT id FROM scans WHERE {condition}", *values))
+        self.db.execute(f"DELETE FROM scan_awaited WHERE scan_id {_IN}", (old,))
+        self.db.execute(f"DELETE FROM scans WHERE id {_IN}", (old,))
+
+    def _deleted_before_applied(self, items: Iterable[Item]) -> set[str]:
+        by_container = defaultdict(list)
+        for item in items:
+            by_container[item.container_id].append(item)
+        gone: set[str] = set()
+        for scan_id, container_id, *window in self.db.execute(
+            "SELECT id, container_id, after, before, thread_id, include_replies, id_prefix FROM scans"
+            f" WHERE container_id {_IN} AND observed_at > ?",
+            (_json(by_container), self.observed_at),
+        ).fetchall():
+            covered = {
+                item.id
+                for item in by_container[container_id]
+                if _covers(tuple(window), item.id, item.thread_id, _epoch(item.created_at))
+            }
+            gone |= covered - _column(
+                self.db,
+                f"SELECT item_id FROM scan_awaited WHERE scan_id = ? AND item_id {_IN}",
+                scan_id,
+                _json(covered),
+            )
+        return gone
 
     def _delete_items(self, ids: Iterable[str]) -> None:
         """Always obeyed, even if an item was read after its deletion event: reads can lag behind.
@@ -759,6 +816,8 @@ class _Apply:
             for id, item in incoming.items()
             if self.observed_at < seen.get(id, self.observed_at) and moved_to.get(id) != item.container_id
         }
+        unseen = [item for id, item in incoming.items() if id not in seen]
+        outdated |= self._deleted_before_applied(unseen)
         fresh = {id: item for id, item in incoming.items() if id not in outdated}
         known = _column(
             self.db,
@@ -944,7 +1003,10 @@ def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> N
     )
     principals = _column(db, f"SELECT id FROM principals WHERE source = ? OR {named('id')}", source, prefix)
     identity.forget(db, source, principals)
+    scans = _column(db, f"SELECT id FROM scans WHERE container_id {_IN}", _json(containers))
     for table, column, ids in (
+        ("scans", "id", scans),
+        ("scan_awaited", "scan_id", scans),
         ("chunks", "item_id", items),
         ("refs", "item_id", items),
         ("item_principals", "item_id", items),
@@ -966,7 +1028,7 @@ def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> N
         ("principals", "id", principals),
     ):
         db.execute(f"DELETE FROM {table} WHERE {column} {_IN}", (_json(ids),))
-        if column != "link_id" and table not in ("links", "chunks"):
+        if table not in ("links", "link_evidence", "chunks", "scans", "scan_awaited"):
             db.execute(f"DELETE FROM {table} WHERE {named(column)}", (prefix,))
     db.execute("DELETE FROM sync_state WHERE source = ?", (source,))
 
@@ -1144,6 +1206,26 @@ def _epoch(time: datetime) -> float:
 
 def _time(epoch: float) -> datetime:
     return _EPOCH + timedelta(seconds=epoch)  # fromtimestamp() fails before 1970 on Windows
+
+
+def _window(scan: Scan) -> _Window:
+    return (
+        _epoch(scan.after) if scan.after else float("-inf"),
+        _epoch(scan.before) if scan.before else float("inf"),
+        scan.thread_id,
+        scan.include_replies,
+        scan.id_prefix or "",
+    )
+
+
+def _covers(window: _Window, id: str, thread_id: str | None, created_at: float) -> bool:
+    """Whether a listing of this window would have had the item, if it still existed."""
+    after, before, only_thread, include_replies, id_prefix = window
+    if not (after <= created_at < before and id.startswith(id_prefix)):
+        return False
+    if only_thread is not None:
+        return only_thread in (id, thread_id)
+    return bool(include_replies) or thread_id in (None, id)
 
 
 def _clean_batch(batch: SyncBatch) -> SyncBatch:

@@ -718,6 +718,42 @@ def test_scan_deletes_what_a_complete_listing_lacks(store, scan, gone):
     assert scanned(store, scan) == EVERYTHING - gone
 
 
+def test_scan_with_a_prefix_matches_it_literally(store):
+    fill(store, items=[msg("s:a_1:1"), msg("s:a_1:2"), msg("s:aX1:3"), msg("s:A_1:4")])
+    store.apply(batch(scans=[Scan("s:c", frozenset({"s:a_1:1"}), id_prefix="s:a_1:")]))
+    assert {row[0] for row in dump(store)["items"]} == {"s:a_1:1", "s:aX1:3", "s:A_1:4"}
+
+
+@pytest.mark.parametrize(
+    ("scan", "kept_out"),
+    [
+        (Scan("s:c", frozenset({"s:listed"})), {"s:late"}),
+        (Scan("s:c", frozenset({"s:listed"}), include_replies=True), {"s:late", "s:reply"}),
+        (Scan("s:c", frozenset({"s:listed"}), after=NOW + timedelta(days=1)), set()),
+        (Scan("s:c", frozenset({"s:listed"}), id_prefix="s:re", include_replies=True), {"s:reply"}),
+        (Scan("s:c", frozenset({"s:late"}), thread_id="s:late"), {"s:reply"}),
+    ],
+)
+def test_item_read_before_a_listing_that_lacked_it_stays_out(store, scan, kept_out):
+    before = NOW - timedelta(seconds=5)
+    items = [msg("s:late"), msg("s:listed"), msg("s:reply", thread_id="s:late"), msg("s:else", "s:both")]
+    fill(store)
+    store.apply(batch(scans=[scan]))
+    store.apply(batch(before, items=items))
+    assert {i.id for i in items} - {row[0] for row in dump(store)["items"]} == kept_out
+    store.apply(batch(items=items))
+    assert {row[0] for row in dump(store)["items"]} == {i.id for i in items}
+
+
+def test_remembered_listings_do_not_pile_up(store, clock):
+    fill(store)
+    for day in range(5):
+        clock.now = NOW + timedelta(days=2 * day)
+        store.apply(batch(clock.now, scans=[Scan("s:c", frozenset({"s:x"}), before=clock.now)]))
+    rows = dump(store)
+    assert len(rows["scans"]) == len(rows["scan_awaited"]) == 1
+
+
 def test_scan_older_than_an_item_does_not_delete_it(store):
     assert scanned(store, Scan("s:c", frozenset()), NOW - timedelta(seconds=1)) == EVERYTHING
 
@@ -888,6 +924,7 @@ def test_forgetting_a_source_leaves_nothing_of_it_in_the_files(tmp_path, clock):
                 items=[msg(f"g:{n}", "g:1", f"{canary} @x " * 300, author_id="g:a") for n in range(20)],
                 changes=[Change("g:1", "title", canary, None, NOW)],
                 deleted_items=["g:old"],
+                scans=[Scan("g:1", frozenset({"g:x"}))],
             )
         )
         store.apply(batch(items=[msg("s:2")], links=[Link("s:2", "blocks", "g:1", "recorded", ("s:2",))]))
