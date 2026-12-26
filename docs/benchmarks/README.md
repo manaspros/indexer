@@ -82,6 +82,7 @@ The datasets have no permissions, so [access.py](../../src/indexer/evals/access.
 | `oneshot` | A model answers from the first ten sources of one search |
 | `agent` | A model uses `search_context` and `read_source` |
 | `agent+rerank`, `agent+dense` | A local reranker or local dense search behind the same tool |
+| `...-qwen` | The same with Qwen3 0.6B models through OpenVINO: install `openvino-genai` and set `INDEXER_BENCH_MODELS` to the folder holding `qwen3-rr` and `qwen3-emb` |
 | `agent+entity` | `get_entity` and `get_history` |
 | `agent+ontology` | The same, plus the company terms served by the tools |
 | `agent+terms-as-text` | The same terms as plain text in the prompt, without the extra tools |

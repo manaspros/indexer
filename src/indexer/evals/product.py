@@ -6,6 +6,7 @@ Nothing here replaces a part of the product: indexer.app wires it exactly as it 
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -40,6 +41,7 @@ from .mcp_client import wait_until_ready
 
 # Real limits hide access that was not rechecked for hours. A benchmark's access never changes, and a run
 # may take days.
+MODELS_VARIABLE = "INDEXER_BENCH_MODELS"
 NEVER_STALE = timedelta(days=3650)
 EVERYTHING = Grant(private=True)  # every synthetic container is restricted
 MAX_TERMS_AS_TEXT = 200
@@ -48,24 +50,31 @@ MAX_TERMS_AS_TEXT = 200
 def embedder(name: str | None) -> Embedder | None:
     if name is None:
         return None
-    from ..models_local import FastEmbedEmbedder
+    from ..models_local import FastEmbedEmbedder, OpenVINOEmbedder
 
-    return FastEmbedEmbedder(_fastembed(name))
+    kind, model = _model(name)
+    return FastEmbedEmbedder(model) if kind == "fastembed" else OpenVINOEmbedder(model)
 
 
 def reranker(name: str | None) -> Reranker | None:
     if name is None:
         return None
-    from ..models_local import FastEmbedReranker
+    from ..models_local import FastEmbedReranker, OpenVINOReranker
 
-    return FastEmbedReranker(_fastembed(name))
+    kind, model = _model(name)
+    return FastEmbedReranker(model) if kind == "fastembed" else OpenVINOReranker(model)
 
 
-def _fastembed(name: str) -> str:
+def _model(name: str) -> tuple[str, str]:
+    """ "fastembed:<model>", or "openvino:<folder>" inside the folder that INDEXER_BENCH_MODELS names."""
     kind, _, model = name.partition(":")
-    if kind != "fastembed":
+    if kind == "fastembed":
+        return kind, model
+    if kind != "openvino":
         raise ValueError(f"unknown model {name!r}")
-    return model
+    if MODELS_VARIABLE not in os.environ:
+        raise DatasetError(f"Set {MODELS_VARIABLE} to the folder that holds {model}.")
+    return kind, str(Path(os.environ[MODELS_VARIABLE]) / model)
 
 
 def _open(home: Path, arm: Arm, port: int = 8765) -> App:
