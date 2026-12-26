@@ -120,6 +120,8 @@ class Scan:
     before: datetime | None = None
     thread_id: str | None = None
     include_replies: bool = False
+    # Only stored items whose id starts with this count, so one unreadable list doesn't block the others.
+    id_prefix: str | None = None
 
 
 @dataclass
