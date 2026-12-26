@@ -17,6 +17,7 @@ from indexer.connectors.slack import (
     show_channels,
 )
 from indexer.knowledge import extract_refs
+from indexer.models import AdminRules, Caller, Grant
 from indexer.store import SqliteStore
 from indexer.sync import Scheduler
 
@@ -302,7 +303,7 @@ def test_channel_that_left_and_returned_is_read_again(slack):
     slack.members["CPRIV"].remove("UBOT")
     slack.now += timedelta(minutes=20)
     mirror.run(mirror.sync(connector))
-    assert mirror.bodies() == [] and "CPRIV" not in json.loads(mirror.cursor)
+    assert mirror.bodies() == [] and "CPRIV" not in json.loads(mirror.cursor)["channels"]
     slack.members["CPRIV"].append("UBOT")
     slack.now += timedelta(minutes=20)
     mirror.run(mirror.sync(connector))
@@ -487,15 +488,18 @@ def test_user_change_deactivates_and_an_older_event_does_not_undo_it(slack):
     assert list(connector.on_event(event({"type": "user_change", "user": slack.users["UASHA"]}))) == []
 
 
-def test_message_in_an_unknown_channel_brings_its_container_first(slack):
-    connector = slack.connector()
-    list(connector._start({}))
-    batches = list(connector.on_event(event(
-        {"type": "message", "channel": "CPRIV", "user": "UASHA", "text": "x", "ts": ts(NOW)})))
+def message(channel, text="x"):
+    return event({"type": "message", "channel": channel, "user": "UASHA", "text": text, "ts": ts(NOW)})
+
+
+def test_messages_wait_for_the_first_sync_of_this_process(slack):
+    _, mirror = synced(slack)
+    connector = slack.connector()                       # a new process
+    assert list(connector.on_event(message("CPRIV"))) == []
+    mirror.run(mirror.sync(connector))
+    batches = list(connector.on_event(message("CPRIV")))
     assert batches[0].containers and batches[1].items
-    unknown = connector.on_event(event(
-        {"type": "message", "channel": "CNOWHERE", "user": "UASHA", "text": "x", "ts": ts(NOW)}))
-    assert not any(b.items or b.containers for b in unknown)
+    assert list(connector.on_event(message("CNOWHERE"))) == []
 
 
 # Socket Mode
@@ -509,7 +513,7 @@ def test_events_are_acknowledged_only_after_they_were_applied(slack):
                                         "ts": ts(NOW)}
     socket = FakeSocket({"type": "hello"}, envelope(1, message), then=stop.set)
     slack.sockets = [socket]
-    batches = slack.connector().listen(stop)
+    batches = synced(slack)[0].listen(stop)
     for batch in batches:
         if batch.items:
             assert socket.acks == []
@@ -524,7 +528,7 @@ def test_redelivered_event_after_a_reconnect_is_only_acknowledged(slack):
     first = FakeSocket(envelope(1, message), {"type": "disconnect", "reason": "refresh_requested"})
     second = FakeSocket(envelope(2, message, "Ev1"), then=stop.set)
     slack.sockets = [first, second]
-    batches = list(slack.connector().listen(stop))
+    batches = list(synced(slack)[0].listen(stop))
     assert sum(len(b.items) for b in batches) == 1
     assert first.acks == ["e1"] and second.acks == ["e2"]
 
@@ -533,7 +537,7 @@ def test_event_that_was_not_applied_is_not_acknowledged(slack):
     socket = FakeSocket(envelope(1, {"type": "message", "channel": "CPUB", "user": "UBEN", "text": "hi",
                                      "ts": ts(NOW)}))
     slack.sockets = [socket]
-    batches = slack.connector().listen(threading.Event())
+    batches = synced(slack)[0].listen(threading.Event())
     next(b for b in batches if b.items)
     batches.close()
     assert socket.acks == []
@@ -603,6 +607,147 @@ def test_a_missed_id_change_is_recognised_by_creation_time_and_creator(slack):
     mirror.run(mirror.sync(slack.connector()))
     assert mirror.former == {"slack:channel:CNEW": "slack:channel:CPRIV"}
     assert mirror.bodies() == ["deal"]
+
+
+def test_an_event_message_waits_until_the_former_id_was_checked(slack):
+    connector, mirror = synced(slack)
+    slack.now += timedelta(minutes=20)
+    slack.change_id("CPRIV", "CNEW")        # and its event is lost
+    text = slack.post("CNEW", "new terms", ago=timedelta(0))
+    mirror.run(connector.on_event(message("CNEW", "new terms")))
+    mirror.run(connector.access(sweep=False))           # listing it does not check it
+    mirror.run(connector.on_event(message("CNEW", "new terms")))
+    assert mirror.bodies() == []
+    slack.now += timedelta(minutes=1)
+    seen = []
+    for batch in mirror.sync(connector):
+        mirror.apply(batch)
+        seen += [i.body for i in batch.items]
+        assert not seen or mirror.former == {"slack:channel:CNEW": "slack:channel:CPRIV"}
+    assert seen == ["new terms"] and text in slack.messages["CNEW"]
+
+
+def test_an_event_message_waits_until_the_former_id_is_stored(slack):
+    connector, mirror = synced(slack)
+    slack.change_id("CPRIV", "CNEW")
+    slack.now += timedelta(minutes=20)
+    for batch in mirror.sync(connector):
+        if any(c.formerly for c in batch.containers):       # sent, but not applied yet
+            assert list(connector.on_event(message("CNEW"))) == []
+        mirror.apply(batch)
+    assert list(connector.on_event(message("CNEW")))
+
+
+def test_messages_follow_an_id_change_event_at_once(slack):
+    connector, mirror = synced(slack)
+    slack.change_id("CPRIV", "CNEW")
+    slack.now += timedelta(minutes=1)
+    mirror.run(connector.on_event(id_change()))
+    mirror.run(connector.on_event(event({"type": "message", "channel": "CNEW", "user": "UASHA",
+                                         "text": "hello", "ts": ts(slack.now)}, "Ev2", ts(slack.now))))
+    assert mirror.bodies() == ["hello"]
+
+
+def test_a_new_channel_is_imported_by_the_next_sync(slack):
+    connector, mirror = synced(slack)
+    slack.now += timedelta(minutes=5)
+    slack.channel("CFRESH", "fresh")
+    slack.post("CFRESH", "first words", ago=timedelta(minutes=1))
+    mirror.run(mirror.sync(connector))
+    assert mirror.bodies() == ["first words"] and mirror.former == {}
+
+
+def without_channel(slack, cid):
+    """The channel's data, taken out of the workspace."""
+    return [part.pop(cid) for part in (slack.channels, slack.members, slack.messages)]
+
+
+def put_back(slack, cid, taken):
+    for part, value in zip((slack.channels, slack.members, slack.messages), taken, strict=True):
+        part[cid] = value
+
+
+@pytest.mark.parametrize("away, linked", [(1, True), (89, True), (91, False)])
+def test_a_vanished_channel_is_remembered_for_ninety_days(slack, away, linked):
+    slack.post("CPRIV", "deal")
+    _, mirror = synced(slack)
+    taken = without_channel(slack, "CPRIV")
+    slack.now += timedelta(minutes=20)
+    mirror.run(mirror.sync(slack.connector()))          # sees neither id
+    put_back(slack, "CPRIV", taken)
+    slack.change_id("CPRIV", "CNEW")
+    slack.now += away * DAY
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.former == ({"slack:channel:CNEW": "slack:channel:CPRIV"} if linked else {})
+    assert mirror.bodies() == ["deal"]
+
+
+def test_the_newest_thousand_vanished_channels_are_remembered(slack):
+    _, mirror = synced(slack)
+    state = json.loads(mirror.cursor)
+    long_ago = NOW.timestamp() - 3600
+    state["gone"] = {f"COLD{n}": [[n + 1, "UX"], long_ago + n] for n in range(1000)}
+    mirror.cursor = json.dumps(state)
+    without_channel(slack, "CPRIV")
+    slack.now += timedelta(minutes=20)
+    mirror.run(mirror.sync(slack.connector()))
+    gone = json.loads(mirror.cursor)["gone"]
+    assert len(gone) == 1000 and "CPRIV" in gone and "COLD0" not in gone and "COLD1" in gone
+
+
+def test_every_vanished_channel_that_matches_is_named(slack):
+    slack.channel("CTWIN", "twin", private=True)
+    slack.channels["CTWIN"]["created"] = slack.channels["CPRIV"]["created"]     # made by a script, say
+    _, mirror = synced(slack)
+    without_channel(slack, "CTWIN")
+    slack.change_id("CPRIV", "CNEW")
+    slack.now += timedelta(minutes=20)
+    sent = [c.formerly for b in mirror.run(mirror.sync(slack.connector())) for c in b.containers]
+    assert set(sent) == {"slack:channel:CPRIV", "slack:channel:CTWIN"}
+
+
+def test_a_channel_that_comes_back_is_not_its_own_former_channel(slack):
+    slack.post("CPRIV", "deal")
+    _, mirror = synced(slack)
+    taken = without_channel(slack, "CPRIV")
+    slack.now += timedelta(minutes=20)
+    mirror.run(mirror.sync(slack.connector()))
+    put_back(slack, "CPRIV", taken)
+    slack.now += timedelta(minutes=20)
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.former == {} and mirror.bodies() == ["deal"]
+    assert json.loads(mirror.cursor)["gone"] == {}
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_an_exclusion_survives_a_missed_id_change_in_the_real_store(slack, tmp_path, gap):
+    slack.post("CPRIV", "deal")
+    rules = AdminRules(excluded_containers=frozenset({"slack:channel:CPRIV"}))
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", admin=rules, clock=lambda: slack.now)) as store:
+        def run(batches):
+            for batch in batches:
+                store.apply(batch)
+                person = store.person_of("slack:user:UASHA")
+                if person:
+                    scope = store.resolve_scope(Caller(person, Grant(private=True)))
+                    ids = [f"slack:msg:{c}/{m}" for c, posts in slack.messages.items() for m in posts]
+                    assert not store.items(scope, ids)
+
+        def sync():
+            run(connector.sync(store.cursor("slack"), store.incarnation, store.reply_threads))
+        sync()
+        slack.now += timedelta(minutes=20)
+        if gap:
+            taken = without_channel(slack, "CPRIV")
+            sync()
+            put_back(slack, "CPRIV", taken)
+            slack.now += timedelta(minutes=20)
+        slack.change_id("CPRIV", "CNEW")
+        stamp = slack.post("CNEW", "new terms", ago=timedelta(0))
+        run(connector.on_event(event({"channel": "CNEW"} | slack.messages["CNEW"][stamp], at=stamp)))
+        sync()
+        assert store.incarnation("slack:channel:CNEW") is not None
 
 
 # One failure does not stop the rest
