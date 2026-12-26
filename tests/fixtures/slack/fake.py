@@ -36,7 +36,7 @@ class FakeSlack:
         self.channels, self.members, self.messages = {}, {}, {}
         self.calls = Counter()
         self.log = []
-        self.fail = {}              # method or (method, channel) -> error code
+        self.fail = {}              # method, (method, channel) or (method, channel, ts) -> error code
         self.limit_once = set()     # methods that answer 429 one time
         self.page = 200
         self.sockets = []
@@ -45,7 +45,8 @@ class FakeSlack:
 
     def channel(self, cid, name, members=("UBOT",), private=False, **more):
         self.channels[cid] = {"id": cid, "name": name, "is_private": private, "is_im": False,
-                              "is_mpim": False, "is_archived": False, "is_ext_shared": False} | more
+                              "is_mpim": False, "is_archived": False, "is_ext_shared": False,
+                              "created": 1449252889 + len(self.channels), "creator": "UASHA"} | more
         self.members[cid] = list(members)
         self.messages[cid] = {}
 
@@ -56,6 +57,11 @@ class FakeSlack:
             message["thread_ts"] = thread
         self.messages[cid][stamp] = message
         return stamp
+
+    def change_id(self, old, new):
+        for part in (self.channels, self.members, self.messages):
+            part[new] = part.pop(old)
+        self.channels[new] = self.channels[new] | {"id": new, "is_ext_shared": True}
 
     # Web API
 
@@ -68,7 +74,8 @@ class FakeSlack:
             self.limit_once.discard(method)
             return httpx.Response(429, headers={"Retry-After": "30"})
         cid = p.get("channel")
-        if error := self.fail.get((method, cid)) or self.fail.get(method):
+        if error := (self.fail.get((method, cid, p.get("ts"))) or self.fail.get((method, cid))
+                     or self.fail.get(method)):
             return httpx.Response(200, json={"ok": False, "error": error})
         expected = "xapp" if method == "apps.connections.open" else "xoxb"
         assert request.headers["Authorization"] == f"Bearer {expected}"
@@ -128,6 +135,8 @@ class FakeSlack:
         cid, root = p["channel"], p["ts"]
         rows = [self._threaded(cid, m) for m in self.messages[cid].values()
                 if m["ts"] == root or m.get("thread_ts") == root]
+        if not rows:
+            return {"ok": False, "error": "thread_not_found"}
         return self._paged("messages", sorted(rows, key=lambda m: m["ts"]), p)
 
     # Time and connector
@@ -173,6 +182,7 @@ class Mirror:
 
     def __init__(self):
         self.containers, self.items, self.people, self.seen, self.cursor = {}, {}, {}, {}, None
+        self.former = {}            # container id -> the id it had before
         self.lives = Counter()
 
     def apply(self, batch):
@@ -187,6 +197,8 @@ class Mirror:
         for p in batch.principals:
             self.people[p.id] = p
         for c in batch.containers:
+            if c.formerly:
+                self.former[c.id] = c.formerly
             if at >= self.seen.get(c.id, at):
                 self.lives[c.id] += c.id not in self.containers
                 self.containers[c.id], self.seen[c.id] = c, at
@@ -209,6 +221,21 @@ class Mirror:
 
     def incarnation(self, cid):
         return self.lives[cid] if cid in self.containers else None
+
+    def reply_threads(self, cid):
+        return {i.thread_id for i in self.items.values()
+                if i.container_id == cid and i.thread_id not in (None, i.id)}
+
+    def sync(self, connector):
+        return connector.sync(self.cursor, self.incarnation, self.reply_threads)
+
+    def try_run(self, batches):
+        """Like run, but returns the error that ended it."""
+        try:
+            self.run(batches)
+        except RuntimeError as e:
+            return str(e)
+        return None
 
     def run(self, batches):
         """Apply each batch before asking for the next, as sync.py does."""
