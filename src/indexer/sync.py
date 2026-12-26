@@ -133,6 +133,7 @@ class Scheduler:
 
     def _run(self, source: str, kind: str, force: bool = False) -> bool | None:
         """None if the job was not due or another process holds it, otherwise whether it succeeded."""
+        slot = self._slot(kind)
         if not self._claim(source, kind, force):
             return None
         try:
@@ -148,8 +149,16 @@ class Scheduler:
             log.warning("%s %s failed: %s; next try in %ds",
                         source, kind, describe_error(error), wait.total_seconds())
             return False
-        self._record_success(source, kind)
+        if kind == "content":
+            self._store.record_sync(source, slot)
+        self._record_success(source, kind, slot)
         return True
+
+    def _slot(self, kind: str) -> datetime:
+        """The fixed time this run was due. Callers see it, so it must not show how late or long a run was:
+        both depend on activity in channels they cannot open."""
+        every = self._every[kind].total_seconds() or 1.0
+        return datetime.fromtimestamp(self._clock().timestamp() // every * every, UTC)
 
     def _sync(self, source: str, kind: str) -> None:
         for batch in self._batches(source, kind):
@@ -232,19 +241,23 @@ class Scheduler:
             db.execute("""UPDATE sync_jobs SET lease_owner = NULL, lease_until = 0
                           WHERE source = ? AND kind = ? AND lease_owner = ?""", (source, kind, self._owner))
 
-    def _record_success(self, source: str, kind: str) -> None:
+    def _record_success(self, source: str, kind: str, slot: datetime) -> None:
+        # Counted from the start, so a long import that stopped part-way goes on at once.
         now = self._clock()
         with self._db() as db:
             db.execute(
-                """UPDATE sync_jobs SET last_success = ?, failures = 0, last_error = NULL, next_due = ?,
-                   lease_owner = NULL, lease_until = 0 WHERE source = ? AND kind = ? AND lease_owner = ?""",
-                (now.timestamp(), (now + self._every[kind]).timestamp(), source, kind, self._owner))
+                """UPDATE sync_jobs SET last_success = ?, failures = 0, last_error = NULL,
+                   next_due = max(?, ?), lease_owner = NULL, lease_until = 0
+                   WHERE source = ? AND kind = ? AND lease_owner = ?""",
+                (now.timestamp(), now.timestamp(), (slot + self._every[kind]).timestamp(),
+                 source, kind, self._owner))
 
     def _record_failure(self, source: str, kind: str, error: Exception) -> timedelta:
         now = self._clock()
         with self._db() as db:
-            failures = db.execute("SELECT failures FROM sync_jobs WHERE source = ? AND kind = ?",
-                                  (source, kind)).fetchone()[0] + 1
+            row = db.execute("SELECT failures FROM sync_jobs WHERE source = ? AND kind = ?",
+                             (source, kind)).fetchone()
+            failures = (row[0] if row else 0) + 1
             wait = self._retry_in(kind, failures, error)
             db.execute(
                 """UPDATE sync_jobs SET failures = ?, last_error = ?, next_due = ?,
@@ -263,6 +276,17 @@ class Scheduler:
         if isinstance(asked, int | float) and 0 < asked <= 86_400:
             wait = max(wait, timedelta(seconds=asked))
         return wait
+
+
+def forget_jobs(path: Path, source: str) -> bool:
+    """Drop a disconnected source's jobs, so a running server stops syncing it. False if one is under way."""
+    with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        busy = db.execute("SELECT count(*) FROM sync_jobs WHERE source = ? AND lease_until > ?",
+                          (source, utc_now().timestamp())).fetchone()[0]
+        if not busy:
+            db.execute("DELETE FROM sync_jobs WHERE source = ?", (source,))
+        return not busy
 
 
 class _Stopped(Exception):

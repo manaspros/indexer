@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from indexer.models import SyncBatch
-from indexer.sync import Scheduler
+from indexer.sync import Scheduler, forget_jobs
 
 START = datetime(2026, 12, 26, 9, tzinfo=UTC)
 SECRET = "xoxb-secret"
@@ -25,6 +25,10 @@ class FakeStore:
     def __init__(self):
         self.applied = []
         self.cursors = {}
+        self.synced = []
+
+    def record_sync(self, source, at):
+        self.synced.append((source, at))
 
     def apply(self, batch):
         self.applied.append(batch)
@@ -369,3 +373,50 @@ def test_each_source_keeps_one_connector_between_runs(tmp_path, store, clock, sl
     scheduler.run_once()
     scheduler.run_once()
     assert built == [1]
+
+
+def test_an_import_that_used_its_time_budget_continues_at_once(tmp_path, store, clock, slack):
+    def sync(cursor, incarnation):
+        clock.advance(minutes=10)
+        yield SyncBatch("slack", clock(), cursor="half")
+    slack.sync = sync
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert row(scheduler, "slack", "content").next_due == clock()
+
+
+def test_a_disconnected_source_is_no_longer_synced_by_a_running_server(tmp_path, store, clock, slack):
+    clock.now = datetime.now(UTC)
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert forget_jobs(tmp_path / "index.db", "slack") is True
+    slack.calls.clear()
+    clock.advance(days=2)
+    assert scheduler.run_due() == 0 and slack.calls == []
+
+
+def test_a_source_cannot_be_forgotten_while_it_syncs(tmp_path, store, clock, slack):
+    clock.now, answers = datetime.now(UTC), []
+
+    def access(sweep):
+        answers.append(forget_jobs(tmp_path / "index.db", "slack"))
+        yield SyncBatch("slack", clock())
+    slack.access = access
+    make(tmp_path, store, clock, slack).run_due(["access"])
+    assert answers == [False]
+
+
+def test_callers_see_the_due_time_not_how_late_or_long_a_run_was(tmp_path, store, clock, slack):
+    def sync(cursor, incarnation):
+        clock.advance(seconds=100)      # as if a channel few people can open were busy
+        yield SyncBatch("slack", clock(), cursor="x")
+    slack.sync = sync
+    clock.advance(seconds=42)
+    make(tmp_path, store, clock, slack).run_due()
+    assert store.synced == [("slack", START)]
+
+
+def test_a_failed_run_and_access_syncs_do_not_count_as_synced(tmp_path, store, clock, slack):
+    slack.fail = {"content"}
+    make(tmp_path, store, clock, slack).run_due()
+    assert store.synced == []

@@ -12,48 +12,18 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from .app import App, build
 from .auth import AgentTokens
 from .config import SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import Grant
-from .server import LOOPBACK, build_server, http_app, token_session
-from .sync import Scheduler, describe_error
+from .server import LOOPBACK, token_session
+from .sync import Scheduler, describe_error, forget_jobs
 
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
-
-
-# Putting the parts together. Imports are local, so one missing optional part does not break the rest.
-
-def open_store(config: Config) -> Any:
-    from .knowledge import extract_refs
-    from .lexical import ScopedBM25
-    from .store import SqliteStore
-    indexes: list[Any] = [ScopedBM25()]
-    if config.semantic_search:
-        indexes.append(_dense(config))
-    return SqliteStore(config.db_path, indexes, config.admin_rules, extract_refs,
-                       max_age_restricted=config.max_age_restricted, max_age_members=config.max_age_members)
-
-
-def open_searcher(config: Config, store: Any) -> tuple[Any, Callable[[int], int] | None]:
-    """The search pipeline, and the function that embeds waiting text when semantic search is on."""
-    from .lexical import ScopedBM25
-    from .rank import SearchPipeline
-    dense = _dense(config) if config.semantic_search else None
-    return SearchPipeline(store, ScopedBM25(), dense), dense.embed_pending if dense else None
-
-
-_DENSE: dict[Path, Any] = {}
-
-
-def _dense(config: Config) -> Any:
-    from .dense import ExactDense
-    from .models_local import FastEmbedEmbedder
-    if config.db_path not in _DENSE:            # loading the model is slow, so once per process
-        _DENSE[config.db_path] = ExactDense(FastEmbedEmbedder(), config.db_path)
-    return _DENSE[config.db_path]
 
 
 def make_connector(config: Config, source: str, secret: Secret) -> Any:
@@ -69,21 +39,9 @@ def make_connector(config: Config, source: str, secret: Secret) -> Any:
                           direct_messages=config.slack_direct_messages)
 
 
-def show_text() -> dict[str, Any]:
-    from .connectors.slack import show_channels
-    return {"slack": show_channels}
+def make_scheduler(app: App) -> Scheduler:
+    config = app.config
 
-
-def open_glossary(config: Config) -> Any:
-    path = config.home / "terms.json"
-    if not path.exists():
-        return None
-    from .ontology import load_terms
-    return load_terms(path)
-
-
-def make_scheduler(config: Config, store: Any,
-                   embed_pending: Callable[[int], int] | None = None) -> Scheduler:
     def factory(source: str) -> Callable[[], Any]:
         def build() -> Any:
             secret = config.secret(source)
@@ -94,7 +52,7 @@ def make_scheduler(config: Config, store: Any,
     factories = {source: factory(source) for source in config.enabled_sources()}
     listening = {"slack"} & set(factories) if config.secret("slack_app") else set()
     return Scheduler(
-        config.db_path, store, factories, listen=listening, embed_pending=embed_pending,
+        config.db_path, app.store, factories, listen=listening, embed_pending=app.embed_pending,
         content_every=timedelta(minutes=config.content_minutes),
         access_every=timedelta(minutes=config.access_minutes),
         max_age_restricted=config.max_age_restricted, max_age_members=config.max_age_members)
@@ -104,7 +62,8 @@ def make_scheduler(config: Config, store: Any,
 
 def cmd_init(args: argparse.Namespace) -> int:
     config = Config.create(args.home)
-    with closing(open_store(config)) as store:
+    with closing(build(config)) as app:
+        store = app.store
         if args.email and store.person_for_email(args.email) is None:
             store.add_person(args.name or args.email, args.email)
             print(f"Added {args.email}.")
@@ -143,7 +102,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             print(f"Saved to {config.secret_path(name)}, readable only by you.")
     config.sources[source] = True
     config.save()
-    print(f"{source} is connected. Next: indexer sync")
+    print(f"{source} is connected. Next: indexer sync\nIf `indexer serve` is running, restart it.")
     return 0
 
 
@@ -157,14 +116,40 @@ def _ask_secret(config: Config, name: str, label: str) -> tuple[Secret, bool]:
     return Secret(value), False
 
 
+def cmd_disconnect(args: argparse.Namespace) -> int:
+    config, source = Config.load(args.home), args.source
+    if not args.yes:
+        print(f"This deletes everything stored from {source}: text, history, access lists, account links and "
+              f"the saved token.\nNothing changes in {source} itself. Type {source} to continue: ",
+              end="", flush=True)
+        if sys.stdin.readline().strip() != source:
+            print("Nothing was deleted.")
+            return 1
+    with closing(build(config)) as app:
+        make_scheduler(app)
+        if not forget_jobs(config.db_path, source):
+            raise ConfigError(f"{source} is being synced now. Stop `indexer serve` and try again. "
+                              "If it crashed, this clears within 10 minutes.")
+        config.sources[source] = False
+        config.save()
+        app.store.forget_source(source)
+    for name in [source] + (["slack_app"] if source == "slack" else []):
+        config.secret_path(name).unlink(missing_ok=True)
+        if os.environ.get(config.secret_variable(name)):
+            print(f"{config.secret_variable(name)} is still set in the environment.")
+    print(f"Deleted all {source} data and compacted the index. Backups and copies you made are not touched.\n"
+          f"Revoke the token in {source} too.")
+    return 0
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     if not config.enabled_sources():
         raise ConfigError("No source is connected. Run `indexer connect github` first.")
     if args.source and args.source not in config.enabled_sources():
         raise ConfigError(f"{args.source} is not connected. Run `indexer connect {args.source}` first.")
-    with closing(open_store(config)) as store:
-        scheduler = make_scheduler(config, store, open_searcher(config, store)[1])
+    with closing(build(config)) as app:
+        scheduler = make_scheduler(app)
         done = scheduler.run_once(args.source, sweep=args.full)
         for job in scheduler.status():
             if job.last_error:
@@ -189,10 +174,39 @@ def _status(config: Config, scheduler: Scheduler) -> dict[str, Any]:
             "sources": sources}
 
 
+def cmd_import_slack(args: argparse.Namespace) -> int:
+    from .connectors.slack_export import SlackExport
+    config = Config.load(args.home)
+    secret = config.secret("slack")
+    if not config.sources.get("slack") or secret is None:
+        raise ConfigError("Run `indexer connect slack` first, so only channels the app is in are imported.")
+    if not args.path.exists():
+        raise ConfigError(f"There is no file or folder at {args.path}.")
+    applied = 0
+    with closing(build(config)) as app:
+        for batch in SlackExport(args.path, live=make_connector(config, "slack", secret)).batches():
+            app.store.apply(batch)
+            applied += len(batch.items)
+    print(f"Imported {applied} messages. Next: indexer sync slack")
+    return 0
+
+
+def cmd_reset_vectors(args: argparse.Namespace) -> int:
+    from .dense import ExactDense
+    config = Config.load(args.home)
+    if not config.semantic_search:
+        raise ConfigError("semantic_search is off, so there are no vectors to reset.")
+    build(config).close()       # makes sure the tables exist
+    with closing(sqlite3.connect(config.db_path, timeout=30, isolation_level=None)) as db:
+        ExactDense(embedder=None, path=config.db_path).reset(db)
+    print("Vectors dropped. The next sync embeds everything again. Until then search uses keywords only.")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
-    with closing(open_store(config)) as store:
-        status = _status(config, make_scheduler(config, store))
+    with closing(build(config)) as app:
+        status = _status(config, make_scheduler(app))
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
@@ -214,7 +228,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_people(args: argparse.Namespace) -> int:
-    with closing(open_store(Config.load(args.home))) as store:
+    with closing(build(Config.load(args.home))) as app:
+        store = app.store
         if args.action == "list":
             for person in store.people():
                 accounts = ", ".join(sorted(person.principals)) or "no accounts linked"
@@ -256,8 +271,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
         print(f"Revoked {args.id}. Its next call will be refused.")
         return 0
 
-    with closing(open_store(config)) as store:
-        person_id = _person(store, args.person)
+    with closing(build(config)) as app:
+        person_id = _person(app.store, args.person)
     grant = Grant(frozenset(args.source) if args.source else None, args.private,
                   frozenset(args.container or ()))
     try:
@@ -299,17 +314,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     elif only or args.agent:
         raise ConfigError("--only and --agent are for --stdio. Over HTTP the token decides.")
 
-    with closing(open_store(config)) as store:
-        searcher, embed_pending = open_searcher(config, store)
-        options: dict[str, Any] = {"show_text": show_text(), "glossary": open_glossary(config)}
-        serve: Callable[[], None]
+    with closing(build(config)) as app:
         if session is not None:
-            server = build_server(config, store, searcher, session, **options)
-            serve = lambda: run_stdio(server)  # noqa: E731
+            serve = partial(run_stdio, app.server(session))
         else:
-            app = http_app(config, store, searcher, tokens, **options)
-            serve = lambda: run_http(app, config.host, config.port)  # noqa: E731
-        scheduler = None if args.no_sync else make_scheduler(config, store, embed_pending)
+            serve = partial(run_http, app.http(tokens), config.host, config.port)
+        scheduler = None if args.no_sync else make_scheduler(app)
         if scheduler:
             scheduler.start()
         try:
@@ -358,11 +368,13 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
         yield "FAIL", "serves other machines without https: set public_url, or host = \"127.0.0.1\""
     with closing(sqlite3.connect(config.db_path)) as db:
         healthy = db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    yield "warn", ("the index is not encrypted: make sure full-disk encryption is on for this drive "
+                   "(BitLocker, FileVault or LUKS). This command cannot check that")
     yield ("ok", "index file is intact") if healthy else ("FAIL", "index file is damaged")
 
-    with closing(open_store(config)) as store:
-        scheduler = make_scheduler(config, store)
-        people = store.people()
+    with closing(build(config)) as app:
+        scheduler = make_scheduler(app)
+        people = app.store.people()
         if not config.enabled_sources():
             yield "FAIL", "no source is connected: run `indexer connect github`"
         for source in config.enabled_sources():
@@ -412,9 +424,18 @@ def _parser() -> argparse.ArgumentParser:
                          help="slack: also ask for an app-level token, for events as they happen")
     connect.add_argument("--no-check", action="store_true", help="save without trying the token")
 
+    export = add("import-slack", cmd_import_slack, "Load a Slack export, to avoid a slow first import")
+    export.add_argument("path", type=Path)
+
+    disconnect = add("disconnect", cmd_disconnect, "Delete everything stored from a source")
+    disconnect.add_argument("source", choices=SOURCES)
+    disconnect.add_argument("--yes", action="store_true", help="do not ask first")
+
     sync = add("sync", cmd_sync, "Sync now")
     sync.add_argument("source", nargs="?", choices=SOURCES)
     sync.add_argument("--full", action="store_true", help="also look for deletions that were missed")
+
+    add("reset-vectors", cmd_reset_vectors, "Embed everything again, after the embedding model changed")
 
     status = add("status", cmd_status, "Show each source's last sync and whether its content is hidden")
     status.add_argument("--json", action="store_true")

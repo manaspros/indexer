@@ -1,3 +1,135 @@
 # indexer
 
-Work in progress. See [GOAL.md](GOAL.md).
+A self-hosted context layer for AI agents. You connect GitHub, Linear and Slack; your agents search them over [MCP](https://modelcontextprotocol.io). Each agent gets only what the person it works for can already open.
+
+The server returns evidence (passages with source, author, dates and links), never written answers. Your agent writes the answer.
+
+## Status: version 0, not proven
+
+| Part | State |
+|---|---|
+| GitHub, Linear and Slack connectors | Tested only against fake API servers. **None has run against a live account or workspace** |
+| Access rules, search, MCP server | Tested with invented companies, including a fake source running through the real store and server |
+| Search quality | Not measured in this README. No claim is made here |
+| Cost | Not measured |
+| Large companies | Not tested |
+
+Expect to find bugs in the connectors first. Try it on a test organisation or workspace before real data.
+
+## Quick start
+
+You need Python 3.12 or later, [uv](https://docs.astral.sh/uv/), and **full-disk encryption** on the machine (BitLocker, FileVault or LUKS). The index holds copies of company text and is not encrypted by this program.
+
+```sh
+git clone <this repository> indexer
+cd indexer
+uv sync
+uv run indexer init --name "Your Name" --email you@company.com
+```
+
+Use the email your source accounts have verified. It is how the server knows which accounts are yours.
+
+**1. Connect a source.** Follow the page for it to make a token, then run the command. It asks for the token, tries it, and saves it in a file only you can read.
+
+| Source | Make the token | Then |
+|---|---|---|
+| GitHub | [docs/setup/github.md](docs/setup/github.md) | `uv run indexer connect github --include your-org/your-repo` |
+| Linear | [docs/setup/linear.md](docs/setup/linear.md) | `uv run indexer connect linear` |
+| Slack | [docs/setup/slack.md](docs/setup/slack.md), including open questions about Slack's terms | `uv run indexer connect slack` |
+
+**2. Sync, then check.**
+
+```sh
+uv run indexer sync
+uv run indexer people list      # are your accounts linked?
+uv run indexer doctor
+```
+
+If an account is missing, link it: `uv run indexer people link you@company.com github:user:12345`. A similar name is never enough to link an account.
+
+**3. Add your agent.**
+
+```sh
+uv run indexer agent add "Claude Code" --person you@company.com
+```
+
+This prints the exact command for step 4. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
+
+**4. Connect the MCP client.** For Claude Code:
+
+```sh
+claude mcp add company-context -- uv --directory /path/to/indexer run indexer serve --stdio --agent agent_1234abcd
+```
+
+For clients configured with JSON:
+
+```json
+{
+  "mcpServers": {
+    "company-context": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/indexer", "run", "indexer", "serve", "--stdio", "--agent", "agent_1234abcd"]
+    }
+  }
+}
+```
+
+The server also keeps the index up to date while it runs. To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
+
+## What the agent can do
+
+| Tool | Use |
+|---|---|
+| `search_context` | Up to 3 queries, exact terms, filters by source, kind and date, or a search inside earlier results |
+| `read_source` | Read one source or its whole thread as numbered lines |
+| `get_entity`, `get_history` | Current state, and what changed. Off by default: set `extra_tools = true` in `config.toml` |
+
+All of them only read. There is no tool that writes to a source.
+
+## The access promise
+
+> A person, or an agent acting for them, gets only what that person can open in the original tool. That covers the text and any sign that hidden information exists.
+
+- Access is checked on every call. A hidden item and a nonexistent one get the same reply.
+- Search ranking uses word statistics from readable content only.
+- If the server can't tell who may read something, nobody can.
+- An agent's own limits can only narrow what its person sees. Revoking it takes effect on its next call.
+
+**Limits you should know**
+
+- **There is a delay.** We copy each source's access lists on a schedule. After someone loses access in the source, they can keep it here until the next copy: normally up to 15 minutes, longer if syncing fails.
+- **The delay has a ceiling.** Private content is hidden when its access list is over 1 hour old, and content open to all members after 24 hours. This holds even if syncing stops completely. `indexer status` shows both limits and what is hidden now.
+- **We copy the source's rules.** A channel that is too open in Slack is too open here.
+- **Whoever runs the server can read everything in the index**, and so can anyone with that person's files.
+- **An answer can't be taken back** once an agent has it.
+- **Prompt injection isn't solved.** Results are marked as untrusted, hidden characters are removed, and images can't load, but a document you may read can still try to mislead your agent.
+- **Timing** can vary slightly with load.
+
+The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-scopes.md).
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`) |
+| `indexer connect SOURCE` | Adds a source, after trying its token |
+| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token |
+| `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
+| `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
+| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date |
+| `indexer people list\|add\|link\|unlink` | People and their accounts |
+| `indexer agent add\|list\|revoke` | Agents and what they may use |
+| `indexer serve [--stdio]` | Runs the MCP server and the syncing |
+| `indexer reset-vectors` | Embeds everything again after changing the embedding model |
+| `indexer doctor` | Checks the local setup, without contacting any source |
+
+Tokens are never accepted as command-line arguments, where other programs could see them. You can type them, pipe them in, or set `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN` or `INDEXER_SLACK_TOKEN`. All settings are explained in [docs/setup/settings.md](docs/setup/settings.md).
+
+## Development
+
+```sh
+uv run pytest -q
+uv run ruff check .
+```
+
+The tests need no network or accounts. The plan is in [GOAL.md](GOAL.md) and the research behind it in [docs/research](docs/research).

@@ -6,6 +6,7 @@ import pytest
 from server_fakes import FakeSearcher, FakeStore, item
 
 from indexer import cli, config
+from indexer.app import App
 from indexer.auth import AgentTokens
 from indexer.config import Config
 from indexer.models import Person, SyncBatch
@@ -44,6 +45,12 @@ class AdminStore(FakeStore):
     def apply(self, batch):
         self.batches.append(batch)
 
+    def record_sync(self, source, at):
+        pass
+
+    def forget_source(self, source):
+        self.forgotten = source
+
     def close(self):
         pass
 
@@ -70,8 +77,7 @@ def world(tmp_path, monkeypatch):
         monkeypatch.delenv(Config.secret_variable(source), raising=False)
     monkeypatch.setattr(config, "restrict", lambda path: None)
     monkeypatch.setattr(config, "readable_by_others", lambda path: False)
-    monkeypatch.setattr(cli, "open_store", lambda c: store)
-    monkeypatch.setattr(cli, "open_searcher", lambda c, s: (FakeSearcher(s), None))
+    monkeypatch.setattr(cli, "build", lambda c: App(c, store, FakeSearcher(store), None, None))
     monkeypatch.setattr(cli, "make_connector", lambda c, source, secret: Connector(source, source in broken))
 
     class World:
@@ -222,9 +228,7 @@ def test_serve_local_uses_the_agents_saved_token(ready, monkeypatch):
     agent = AgentTokens(ready.home / "index.db", Config.load(ready.home).server_id).list()[0]
     served = {}
     monkeypatch.setattr(cli, "run_stdio", lambda server: served.update(server=server))
-    real = cli.build_server
-    monkeypatch.setattr(cli, "build_server",
-                        lambda *a, **k: served.update(session=a[3]()) or real(*a, **k))
+    monkeypatch.setattr(App, "server", lambda self, session: served.update(session=session()))
     assert ready("serve", "--stdio", "--agent", agent.id, "--only", "slack", "--no-sync") == 0
     assert served["session"].agent_id == agent.id
     assert served["session"].caller.session_sources == {"slack"}
@@ -266,7 +270,26 @@ def test_doctor_lists_problems_and_fails_on_serious_ones(ready, capsys):
 def test_unexpected_errors_do_not_print_their_message(ready, monkeypatch, capsys):
     def explode(c):
         raise RuntimeError(SECRET)
-    monkeypatch.setattr(cli, "open_store", explode)
+    monkeypatch.setattr(cli, "build", explode)
     assert ready("status") == 1
     out = capsys.readouterr()
     assert SECRET not in out.out + out.err and "RuntimeError" in out.err
+
+
+def test_disconnect_deletes_the_data_the_token_and_the_schedule(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    ready("sync")
+    assert ready("disconnect", "github", stdin="no\n") == 1
+    assert not hasattr(ready.store, "forgotten")
+    assert ready("disconnect", "github", stdin="github\n") == 0
+    assert ready.store.forgotten == "github"
+    config_ = Config.load(ready.home)
+    assert config_.enabled_sources() == [] and config_.secret("github") is None
+    capsys.readouterr()
+    ready("status")
+    assert "No source is connected" in capsys.readouterr().out
+
+
+def test_doctor_asks_for_disk_encryption(ready, capsys):
+    ready("doctor")
+    assert "full-disk encryption" in capsys.readouterr().out
