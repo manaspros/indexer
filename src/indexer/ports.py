@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -81,6 +81,14 @@ class Store(Protocol):
     def thread(self, scope: Scope, thread_id: str) -> list[Item]: ...
     def links(self, scope: Scope, item_id: str) -> list[Link]:
         """Links in both directions, source and text."""
+        ...
+
+    def links_among(self, scope: Scope, item_ids: Sequence[str], rels: Collection[str]) -> list[Link]:
+        """links() for many items at once, only these relations, with the same checks on both ends."""
+        ...
+
+    def with_replies(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
+        """The given ids that are the root of a thread with at least one other readable item."""
         ...
 
     def find(self, scope: Scope, keys: Sequence[str]) -> dict[str, list[str]]:

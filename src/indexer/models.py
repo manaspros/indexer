@@ -36,6 +36,12 @@ class Container:
     name: str
     acl: Acl
     url: str | None = None
+    # Containers this one was split from: a shared issue's team, a project's teams. Resent each time.
+    # If every one of them is excluded by the admin, so is this.
+    parents: frozenset[str] = frozenset()
+    # The id this container had before the source changed it. The store remembers it for good, so that an
+    # exclusion of the old id still holds.
+    formerly: str | None = None
 
 
 @dataclass(frozen=True)
