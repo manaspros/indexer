@@ -51,6 +51,7 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect as websocket_connect
 
 from ..models import Acl, Container, Item, Principal, Scan, SyncBatch
+from ..ports import Unfinished
 from .http import Api, HttpError, RateLimited
 
 Json = dict[str, Any]
@@ -280,10 +281,6 @@ class SlackError(RuntimeError):
         self.code = code
         self.temporary = code in TEMPORARY or code.startswith(("http_5", "network"))
         self.stops = code in STOPS
-
-
-class Unfinished(RuntimeError):
-    """Raised at the end of a run in which everything else worked. Names Slack ids, never channel names."""
 
 
 UNREADABLE = (AttributeError, KeyError, TypeError, ValueError)     # data in a shape we do not expect

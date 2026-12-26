@@ -18,10 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from ..models import Acl, Container, SyncBatch
+from ..ports import Unfinished
 from .slack import (
     Json,
     SlackConnector,
-    Unfinished,
     channel_id,
     channel_kind,
     display_name,
