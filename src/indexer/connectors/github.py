@@ -194,7 +194,8 @@ def add_number(ranges: list[list[int]], n: int) -> bool:
 class _Checked:
     """What the last complete access check found, and the store has been given. Syncs build on it."""
     at: datetime
-    readers: dict[str, tuple[dict, Container]] = field(default_factory=dict)      # by repository id
+    # The repository as its reader list was read, and when, by id.
+    readers: dict[str, tuple[dict, datetime]] = field(default_factory=dict)
     people: dict[int, Principal] = field(default_factory=dict)
     logins: dict[str, str] = field(default_factory=dict)
 
@@ -423,7 +424,7 @@ class _Run:
         def settle(rid: str, repo: dict) -> SyncBatch:
             container, readers = self._container(repo, read_at)
             repos[rid] = _Guard(self, repo, read_at)
-            checked.readers[rid] = repo, container
+            checked.readers[rid] = repo, read_at
             users.extend(readers)
             return SyncBatch(self.source, read_at, containers=[container])
 
@@ -447,7 +448,8 @@ class _Run:
         if warned:
             self._failed.append((f"all reader lists in time: they took {self._clock() - checked.at}, and "
                                  "private content is hidden after an hour", HttpError("slow")))
-        # Only now does the store have all of it.
+        # The caller asked for more, so the store has all of it by now. A sync that built on readers the store
+        # lacks could put new private text under an old public list.
         checked.people, checked.logins = dict(self._people), dict(self._logins)
         if not self._shared.checked or self._shared.checked.at <= checked.at:
             self._shared.checked = checked
@@ -471,7 +473,7 @@ class _Run:
                     or incarnation(f"github:repo:{rid}") is None):
                 repos.clear()
                 return None
-            repos[rid] = _Guard(self, repo, known[1].acl.observed_at, known[1])
+            repos[rid] = _Guard(self, repo, known[1])
         self._people, self._logins = dict(checked.people), dict(checked.logins)
         return self._all_containers(listed, read_at, state)
 
@@ -1010,9 +1012,8 @@ class _Guard:
     """Confirms, after content was fetched and before it is stored, that the repository is still the same one
     and still as private as we recorded. A fetch can take an hour if it waits for a rate limit."""
 
-    def __init__(self, run: _Run, repo: dict, read_at: datetime, unsent: Container | None = None) -> None:
-        """unsent: readers that come from another run, so this one cannot know that the store has them."""
-        self.run, self.repo, self.read_at, self.unsent = run, repo, read_at, unsent
+    def __init__(self, run: _Run, repo: dict, read_at: datetime) -> None:
+        self.run, self.repo, self.read_at = run, repo, read_at
 
     def confirm(self) -> SyncBatch | None:
         """A batch to apply first, if the readers had to be read again."""
@@ -1026,9 +1027,7 @@ class _Guard:
         if repo["id"] != self.repo["id"]:       # the name now belongs to another repository
             raise Gone
         if _identity(repo) == _identity(self.repo) and now - self.read_at < ACL_AGE:
-            container, self.unsent = self.unsent, None
-            return SyncBatch(_Run.source, self.read_at, containers=[container]) if container else None
-        self.unsent = None
+            return None
         container, users = self.run._container(repo, now)
         self.repo, self.read_at = repo, now
         return SyncBatch(_Run.source, now, containers=[container], principals=self.run._principals(users))

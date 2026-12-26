@@ -720,7 +720,7 @@ def test_an_incomplete_list_deletes_nothing_of_its_own_and_does_not_block_the_ot
     hub.repos[10]["review_comments"].clear()
     hub.replies.append(("api/issues/comments", lambda r: httpx.Response(500)))
     hub.tick()
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished):
         store.run(c.access())
     assert comments and comments <= set(store.items)
     assert not any(i.startswith("github:review_comment:") for i in store.items)
@@ -1024,11 +1024,13 @@ def test_a_failing_record_survives_a_crash_on_the_retry_list(hub):
         store.run(c.sync(None, store.incarnation))
     hub.replies.clear()
     hub.tick(7200)
-    hub.replies.append(("orgs/acme/members", lambda r: None))
+    hub.replies.append(("graphql", lambda r: hub.tick(400) and None))    # so the readers are read again first
     for batch in hub.connector().sync(store.cursor, store.incarnation):
         if batch.items:
             break           # the worker dies before this batch is stored
         store.apply(batch)
+        refreshed = bool(batch.containers)
+    assert refreshed
     assert "issues/2" in json.loads(store.cursor)["repos"]["10"]["retry"]
 
 
@@ -1121,6 +1123,16 @@ def test_an_issue_opened_while_the_sync_runs_does_not_hide_one_that_left(hub):
                         if 3 not in hub.repos[20]["issues"] else None))
     store.run(c.sync(store.cursor, store.incarnation))
     assert "Secret" not in store.visible_text(BEN) and "github:issue:20/3" in store.items
+
+
+def test_an_issue_opened_while_the_sync_runs_is_no_reason_to_list_them_all(hub):
+    store, c = synced(hub)
+    hub.tick(600)
+    hub.replies.append(("site/issues$", lambda r: hub.issue(20, 3, "New") and None
+                        if 3 not in hub.repos[20]["issues"] else None))
+    hub.log.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "github:issue:20/3" in store.items and hub.log.count("/repos/acme/site/issues") == 1
 
 
 @pytest.mark.parametrize("extra", [5, -1])

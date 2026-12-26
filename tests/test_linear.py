@@ -1072,7 +1072,8 @@ def test_when_linear_is_down_the_run_ends_at_once(ws, linear, clock):
 
 
 @pytest.mark.parametrize("query, kept", [
-    ("ListDocuments", {DOC, cid("c1")}), ("ListIssues", {iid("i3"), cid("c1")}), ("ListComments", {cid("c1")})])
+    ("ListDocuments", {DOC, cid("c1")}), ("ListIssues", {iid("i3"), cid("c1")}),
+    ("ListComments", {cid("c1")})])
 def test_a_sweep_still_covers_the_kinds_it_can_list(busy, linear, clock, query, kept):
     busy.issue("i3", "eng")
     clock.later(60)
