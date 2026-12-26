@@ -1,0 +1,306 @@
+"""Runs content sync, access sync and embedding on their own schedules.
+
+Access sync protects people, content sync only adds to the index, so they never wait for each other.
+Hiding stale content is the store's job: it judges each container by when its readers were last read.
+A failed or dead scheduler therefore hides content without having to do anything.
+"""
+from __future__ import annotations
+
+import logging
+import random
+import secrets
+import sqlite3
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from .auth import utc_now
+from .models import SyncBatch
+from .ports import Connector, Store
+
+log = logging.getLogger("indexer.sync")
+
+FIRST_RETRY = timedelta(seconds=30)
+LONGEST_RETRY = timedelta(hours=1)
+LEASE = timedelta(minutes=10)       # renewed with every batch
+EMBED_BATCH = 256
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sync_jobs (
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    last_attempt REAL,
+    last_success REAL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_due REAL NOT NULL DEFAULT 0,
+    lease_owner TEXT,
+    lease_until REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, kind)
+)
+"""
+
+
+@dataclass(frozen=True)
+class JobStatus:
+    source: str
+    kind: str                       # access, content, sweep, listen, embed
+    last_attempt: datetime | None
+    last_success: datetime | None
+    failures: int
+    last_error: str | None          # error type and HTTP status only, never the message
+    next_due: datetime
+
+
+class Scheduler:
+    def __init__(self, path: Path, store: Store, connectors: Mapping[str, Callable[[], Connector]], *,
+                 listen: Iterable[str] = (),
+                 embed_pending: Callable[[int], int] | None = None,
+                 content_every: timedelta = timedelta(minutes=5),
+                 access_every: timedelta = timedelta(minutes=15),
+                 sweep_every: timedelta = timedelta(days=1),
+                 max_age_restricted: timedelta = timedelta(hours=1),
+                 max_age_members: timedelta = timedelta(hours=24),
+                 clock: Callable[[], datetime] = utc_now,
+                 jitter: Callable[[], float] = random.random,
+                 tick: float = 1.0) -> None:
+        self._path = path
+        self._store = store
+        self._connectors = dict(connectors)
+        self._built: dict[str, Connector] = {}
+        self._build_lock = threading.Lock()
+        self._embed_pending = embed_pending
+        self._every = {"access": access_every, "content": content_every, "embed": content_every,
+                       "listen": timedelta(0), "sweep": sweep_every}
+        self._limits = {"restricted": max_age_restricted, "members": max_age_members}
+        self._clock = clock
+        self._jitter = jitter
+        self._tick = tick
+        self._owner = secrets.token_hex(8)
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        # Access before content, so a first run can show what it fetches.
+        self._jobs = [(source, kind) for kind in ("access", "content") for source in self._connectors]
+        self._jobs += [(source, "sweep") for source in self._connectors]
+        self._jobs += [(source, "listen") for source in listen]
+        if embed_pending is not None:
+            self._jobs.append(("local", "embed"))
+        with self._db() as db:
+            db.execute(SCHEMA)
+            # Everything is due at once except the sweep: a first import has no lost deletions to repair.
+            first_sweep = (clock() + sweep_every).timestamp()
+            db.executemany("INSERT OR IGNORE INTO sync_jobs (source, kind, next_due) VALUES (?, ?, ?)",
+                           [(*job, first_sweep if job[1] == "sweep" else 0) for job in self._jobs])
+
+    # Running
+
+    def run_due(self, kinds: Sequence[str] = ("access", "content", "sweep", "embed")) -> int:
+        """Run every job that is due, one after another. Returns how many ran."""
+        return sum(self._run(source, kind) is not None for source, kind in self._jobs if kind in kinds)
+
+    def run_once(self, source: str | None = None, sweep: bool = False) -> bool:
+        """Run jobs now, whatever their schedule. True only if every one ran and succeeded."""
+        skipped = {"listen"} if sweep else {"listen", "sweep"}
+        jobs = [job for job in self._jobs
+                if job[1] not in skipped and (source is None or job[0] in (source, "local"))]
+        return all([self._run(*job, force=True) is True for job in jobs])
+
+    def start(self) -> None:
+        """One thread per job, so a long import cannot delay an access sync."""
+        self._stop.clear()
+        for source, kind in self._jobs:
+            thread = threading.Thread(target=self._loop, args=(source, kind), daemon=True,
+                                      name=f"sync-{source}-{kind}")
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout)
+        self._threads.clear()
+
+    def _loop(self, source: str, kind: str) -> None:
+        while not self._stop.is_set():
+            try:
+                self._run(source, kind)
+            except Exception as error:      # such as a locked database: the thread must outlive it
+                log.error("scheduler %s %s: %s", source, kind, describe_error(error))
+            self._stop.wait(self._tick)
+
+    def _run(self, source: str, kind: str, force: bool = False) -> bool | None:
+        """None if the job was not due or another process holds it, otherwise whether it succeeded."""
+        slot = self._slot(kind)
+        if not self._claim(source, kind, force):
+            return None
+        try:
+            if kind == "embed":
+                self._embed(source, kind)
+            else:
+                self._sync(source, kind)
+        except _Stopped:
+            self._release(source, kind)
+            return False
+        except Exception as error:
+            wait = self._record_failure(source, kind, error)
+            log.warning("%s %s failed: %s; next try in %ds",
+                        source, kind, describe_error(error), wait.total_seconds())
+            return False
+        if kind == "content":
+            self._store.record_sync(source, slot)
+        self._record_success(source, kind, slot)
+        return True
+
+    def _slot(self, kind: str) -> datetime:
+        """The fixed time this run was due. Callers see it, so it must not show how late or long a run was:
+        both depend on activity in channels they cannot open."""
+        every = self._every[kind].total_seconds() or 1.0
+        return datetime.fromtimestamp(self._clock().timestamp() // every * every, UTC)
+
+    def _sync(self, source: str, kind: str) -> None:
+        for batch in self._batches(source, kind):
+            if batch.source != source:
+                raise ValueError("batch from another source")
+            self._store.apply(batch)
+            self._renew(source, kind)
+            if self._stop.is_set():
+                raise _Stopped
+
+    def _batches(self, source: str, kind: str) -> Iterable[SyncBatch]:
+        with self._build_lock:
+            # One instance per source: connectors remember what they saw between calls.
+            connector = self._built.get(source) or self._built.setdefault(source, self._connectors[source]())
+        if kind == "content":
+            return connector.sync(self._store.cursor(source), self._store.incarnation)
+        if kind == "listen":
+            return connector.listen(self._stop)
+        return connector.access(sweep=kind == "sweep")
+
+    def _embed(self, source: str, kind: str) -> None:
+        assert self._embed_pending is not None
+        before: int | None = None
+        while (waiting := self._embed_pending(EMBED_BATCH)) > 0:
+            if before is not None and waiting >= before:
+                raise RuntimeError("embedding makes no progress")
+            before = waiting
+            self._renew(source, kind)
+            if self._stop.is_set():
+                raise _Stopped
+
+    # Reporting
+
+    def status(self) -> list[JobStatus]:
+        with self._db() as db:
+            rows = {(r["source"], r["kind"]): r for r in db.execute("SELECT * FROM sync_jobs")}
+        return [_status(rows[job]) for job in self._jobs]
+
+    def hidden(self, source: str) -> dict[str, bool]:
+        """Whether the source's restricted and member-wide containers are past their published limit.
+
+        This is the operator's estimate from the last full access sync. The store decides per container.
+        """
+        access = next(s for s in self.status() if (s.source, s.kind) == (source, "access"))
+        now = self._clock()
+        return {mode: access.last_success is None or now - access.last_success > limit
+                for mode, limit in self._limits.items()}
+
+    # Job state
+
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._path, timeout=30)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+    def _claim(self, source: str, kind: str, force: bool) -> bool:
+        """Take the job if it is due and free. The lease stops two processes doing the same work."""
+        now = self._clock().timestamp()
+        with self._db() as db:
+            taken = db.execute(
+                """UPDATE sync_jobs SET lease_owner = :owner, lease_until = :until, last_attempt = :now
+                   WHERE source = :source AND kind = :kind AND lease_until <= :now
+                     AND (:force OR next_due <= :now)
+                     AND (kind IN ('access', 'embed') OR EXISTS (
+                           SELECT 1 FROM sync_jobs a WHERE a.source = :source AND a.kind = 'access'
+                           AND a.last_success IS NOT NULL))""",
+                {"owner": self._owner, "until": now + LEASE.total_seconds(), "now": now,
+                 "source": source, "kind": kind, "force": force})
+            return taken.rowcount == 1
+
+    def _renew(self, source: str, kind: str) -> None:
+        with self._db() as db:
+            db.execute("""UPDATE sync_jobs SET lease_until = ?
+                          WHERE source = ? AND kind = ? AND lease_owner = ?""",
+                       ((self._clock() + LEASE).timestamp(), source, kind, self._owner))
+
+    def _release(self, source: str, kind: str) -> None:
+        with self._db() as db:
+            db.execute("""UPDATE sync_jobs SET lease_owner = NULL, lease_until = 0
+                          WHERE source = ? AND kind = ? AND lease_owner = ?""", (source, kind, self._owner))
+
+    def _record_success(self, source: str, kind: str, slot: datetime) -> None:
+        # Counted from the start, so a long import that stopped part-way goes on at once.
+        now = self._clock()
+        with self._db() as db:
+            db.execute(
+                """UPDATE sync_jobs SET last_success = ?, failures = 0, last_error = NULL,
+                   next_due = max(?, ?), lease_owner = NULL, lease_until = 0
+                   WHERE source = ? AND kind = ? AND lease_owner = ?""",
+                (now.timestamp(), now.timestamp(), (slot + self._every[kind]).timestamp(),
+                 source, kind, self._owner))
+
+    def _record_failure(self, source: str, kind: str, error: Exception) -> timedelta:
+        now = self._clock()
+        with self._db() as db:
+            row = db.execute("SELECT failures FROM sync_jobs WHERE source = ? AND kind = ?",
+                             (source, kind)).fetchone()
+            failures = (row[0] if row else 0) + 1
+            wait = self._retry_in(kind, failures, error)
+            db.execute(
+                """UPDATE sync_jobs SET failures = ?, last_error = ?, next_due = ?,
+                   lease_owner = NULL, lease_until = 0 WHERE source = ? AND kind = ? AND lease_owner = ?""",
+                (failures, describe_error(error), (now + wait).timestamp(), source, kind, self._owner))
+        return wait
+
+    def _retry_in(self, kind: str, failures: int, error: Exception) -> timedelta:
+        # An access sync never waits longer than its normal interval, or retries alone could pass the limit.
+        longest = self._every["access"] if kind == "access" else LONGEST_RETRY
+        wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
+        wait = min(wait * (1 + 0.2 * self._jitter()), longest)
+        asked = getattr(error, "retry_after", None)
+        if isinstance(retry_at := getattr(error, "retry_at", None), int | float):
+            asked = retry_at - self._clock().timestamp()
+        if isinstance(asked, int | float) and 0 < asked <= 86_400:
+            wait = max(wait, timedelta(seconds=asked))
+        return wait
+
+
+def forget_jobs(path: Path, source: str) -> bool:
+    """Drop a disconnected source's jobs, so a running server stops syncing it. False if one is under way."""
+    with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        busy = db.execute("SELECT count(*) FROM sync_jobs WHERE source = ? AND lease_until > ?",
+                          (source, utc_now().timestamp())).fetchone()[0]
+        if not busy:
+            db.execute("DELETE FROM sync_jobs WHERE source = ?", (source,))
+        return not busy
+
+
+class _Stopped(Exception):
+    """The scheduler was asked to stop part-way through a job. Not a failure."""
+
+
+def describe_error(error: Exception) -> str:
+    """Messages can hold tokens, URLs and private names, so keep only the type and HTTP status."""
+    status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
+    return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
+
+
+def _status(row: sqlite3.Row) -> JobStatus:
+    def when(value: float | None) -> datetime | None:
+        return None if value is None else datetime.fromtimestamp(value, UTC)
+    return JobStatus(row["source"], row["kind"], when(row["last_attempt"]), when(row["last_success"]),
+                     row["failures"], row["last_error"], datetime.fromtimestamp(row["next_due"], UTC))
