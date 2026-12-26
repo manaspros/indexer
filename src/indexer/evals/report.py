@@ -222,8 +222,8 @@ def summarise(out: Path, dataset: Dataset, run_id: str) -> Row:
     return {
         "format": FORMAT,
         "id": run_id,
-        **{k: v for k, v in manifest.items() if k not in ("arms", "cases")},
-        "failed_attempts": sum(f["stage"] != "leak" for f in _failures(out)),
+        **{k: v for k, v in manifest.items() if k not in ("arms", "cases", "id")},
+        "failed_attempts": sum(f["stage"] not in ("leak", "limit") for f in _failures(out)),
         "arms": arms,
         "differences": differences,
         "rows": {
@@ -443,8 +443,8 @@ def markdown(run: Row) -> str:
         notes.append("Each fact was judged in its own call.")
     elif answering:
         notes.append(
-            "All facts of one answer were judged in one call, while the published protocol uses one "
-            "call per fact. Do not compare these scores with leaderboards."
+            "Correctness and all facts of one answer were judged in one call, while the published "
+            "protocol uses a call for each. Do not compare these scores with leaderboards."
         )
     if any(
         (a.get("without_disputed_labels") or {}).get("questions", 0) < a["quality"]["score"]["questions"]

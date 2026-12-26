@@ -6,16 +6,21 @@ import argparse
 import json
 import logging
 import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from pathlib import Path
 
-from .access import SHARES, build_overlay, cases_for
-from .arms import ARMS, variant
+from .access import SHARES, Case, build_overlay, cases_for
+from .arms import ARMS, Arm, variant
 from .claude import ClaudeCode
 from .compare import compare
 from .datasets import DatasetError, data_root, load
 from .judge import Judge, check_judge
 from .report import markdown, summarise
 from .runner import RunError, Runner, Settings, choose_questions
+
+LEDGER = Path(__file__).parents[3] / "docs" / "benchmarks" / "sealed-openings.jsonl"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -64,6 +69,14 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--judge", default="claude-sonnet-5-6")
     run.add_argument(
         "--fact-calls", action="store_true", help="judge each fact in its own call, as published"
+    )
+    run.add_argument(
+        "--reopen-sealed",
+        action="store_true",
+        help="allow sealed questions that this code and arm have already seen",
+    )
+    run.add_argument(
+        "--wait", action="store_true", help="at a usage limit, wait until it resets and go on by itself"
     )
     run.add_argument("--workers", type=int, default=2)
     run.add_argument(
@@ -128,13 +141,40 @@ def main(argv: list[str] | None = None) -> int:
             split=args.split,
             options=options,
             session={"claude_code": model.version()},
+            ledger=LEDGER,
+            reopen=args.reopen_sealed,
         )
-        counts = runner.run(arms, cases)
+        counts = run_to_the_end(runner, arms, cases, args.wait)
     except (DatasetError, RunError) as error:
         print(error, file=sys.stderr)
         return 2
     print(json.dumps(counts))
+    if runner.limit_reached:
+        when = f" It resets at {_clock(runner.resets_at)}." if runner.resets_at else ""
+        print(f"Paused at the usage limit.{when} Run the same command to go on.", file=sys.stderr)
+        return 3
     return 0 if not counts["failed"] and not counts["skipped"] else 1
+
+
+def run_to_the_end(
+    runner: Runner,
+    arms: Sequence[Arm],
+    cases: Sequence[Case],
+    wait: bool,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+) -> dict[str, int]:
+    counts = runner.run(arms, cases)
+    while wait and runner.limit_reached:
+        seconds = max(60.0, (runner.resets_at or 0) - now() + 60) if runner.resets_at else 1800.0
+        logging.info("usage limit reached, waiting %.0f minutes", seconds / 60)
+        sleep(seconds)
+        counts = runner.run(arms, cases)
+    return counts
+
+
+def _clock(at: float) -> str:
+    return datetime.fromtimestamp(at).strftime("%H:%M on %d %B")
 
 
 def _report(args: argparse.Namespace, run: dict) -> int:

@@ -160,3 +160,11 @@ def test_a_server_that_stopped_answering_fails_the_session():
     assert caught.value.cost_usd > 0 and caught.value.calls[0].output == "fine"
     assert len(parse_stream(session("No readable source has this ref", True), SERVER).calls) == 2
     assert len(parse_stream(session("a page about ECONNREFUSED", False), SERVER).calls) == 2
+
+
+def test_a_usage_limit_says_when_it_resets():
+    event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 123}}
+    lines = [json.dumps(event)]
+    with pytest.raises(LimitReached) as caught:
+        parse_stream(lines)
+    assert caught.value.resets_at == 123
