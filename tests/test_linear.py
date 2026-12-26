@@ -13,7 +13,8 @@ from connector_store import MiniStore
 
 from indexer.connectors.http import HttpError
 from indexer.connectors.linear import LinearConnector
-from indexer.models import Caller, Grant, Item
+from indexer.models import AdminRules, Caller, Grant, Item
+from indexer.ports import Unfinished
 from indexer.store import SqliteStore
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures" / "linear"))
@@ -162,7 +163,7 @@ def test_a_member_list_that_fails_on_its_second_page_closes_the_team(ws, clock):
 
     ws._page = fail_late
     s = MiniStore()
-    with pytest.raises(HttpError, match="members of team sec"):
+    with pytest.raises(Unfinished, match="members of team sec"):
         s.run(linear.access(sweep=False))
     assert s.members["linear:team:sec:members"] is None
     assert not s.containers[TEAM.format("sec")].acl.complete
@@ -331,7 +332,7 @@ def test_access_closes_what_it_can_and_then_reports_the_failure(ws, linear, cloc
     ws.hidden.add("ops")
     ws.projects["p1"]["trashed"] = True
     clock.later(5)
-    with pytest.raises(HttpError, match="shared issues.*") as e:
+    with pytest.raises(Unfinished, match="shared issues.*") as e:
         s.run(linear.access(sweep=False))
     assert "members of team eng" in str(e.value)
     assert s.visible(user("cat")) == set() and "linear:project_item:p1" not in s.items
@@ -351,7 +352,7 @@ def test_a_failed_project_list_still_sends_the_teams_and_deletes_nothing(ws, lin
         ws.team("sec", "private", bob_is_member)
         clock.later(5)
         before = set(s.items)
-        with pytest.raises(HttpError):
+        with pytest.raises(Unfinished):
             s.run(run())
         assert set(s.items) == before
         assert (iid("i2") in s.visible(user("bob"))) == bool(bob_is_member)
@@ -363,7 +364,7 @@ def test_a_failed_project_list_does_not_stop_the_check_of_shared_issues(ws, line
     ws.share("i2", "gus")
     ws.broken.add("ProjectTeams")
     clock.later(5)
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished):
         s.run(linear.access())
     assert iid("i2") not in s.visible(user("cat")) and iid("i2") in s.visible(user("gus"))
 
@@ -591,7 +592,7 @@ def test_losing_the_list_of_people_still_closes_teams_and_is_reported(ws, linear
     ws.broken.add("Users")
     ws.team("sec", "private", [])
     clock.later(5)
-    with pytest.raises(HttpError, match="people"):
+    with pytest.raises(Unfinished, match="people"):
         s.run(linear.access(sweep=False))
     assert iid("i2") not in s.visible(user("bob"))
 
@@ -768,7 +769,7 @@ def test_a_page_that_always_fails_is_reported_after_one_restart(ws, clock):
 
     ws._page = broken
     s = MiniStore()
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished):
         s.run(connect(ws, clock).sync(None, s.incarnation))
     assert [v["after"] is None for name, v in ws.calls if name == "Issues"] == [True, False, True, False]
     ws._page = real
@@ -797,9 +798,9 @@ def test_a_refused_key_raises_and_deletes_nothing(ws, linear, clock):
 
 def test_partial_data_with_errors_is_a_failure_and_its_text_is_not_repeated(ws, linear):
     ws.broken.add("Issues")
-    with pytest.raises(HttpError) as e:
+    with pytest.raises(Unfinished) as e:
         full(linear)
-    assert "SECRET" not in str(e.value) and "INVALID_INPUT" in str(e.value)
+    assert "SECRET" not in str(e.value) and "issues i1" in str(e.value)
 
 
 def test_a_trashed_issue_disappears_with_its_comments(ws, linear, clock):
@@ -842,7 +843,7 @@ def test_an_interrupted_sweep_deletes_nothing(ws, linear, clock):
     s = full(linear)
     before = set(s.items)
     ws.broken.add("ListComments")
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished):
         s.run(linear.access())
     assert set(s.items) == before
 
@@ -941,3 +942,195 @@ def test_every_query_stays_under_the_complexity_limit(mixed, linear, clock):
     resync(linear, s, clock)
     list(linear.access())
     assert max(mixed.costs.values()) <= 9_500, mixed.costs
+
+
+# One failure never stops the rest
+
+CONTENT = ("Issues", "Projects", "Updates", "Documents", "Comments", "ProjectTeams", "SharedIssues",
+           "ListUpdates", "ListDocuments")
+
+
+@pytest.fixture
+def busy(ws, clock) -> Workspace:
+    """Something of every kind."""
+    ws.project("p1", ["eng"])
+    ws.update("u1", "p1", "going well")
+    ws.document("d1", team="eng")
+    ws.comment("c3", "on the update", projectUpdate="u1")
+    ws.comment("c4", "on the project", project="p1")
+    clock.later(60)
+    return ws
+
+
+def failing_sync(linear, store) -> Unfinished:
+    with pytest.raises(Unfinished) as e:
+        store.run(linear.sync(store.cursor, store.incarnation))
+    return e.value
+
+
+@pytest.mark.parametrize("query", [q for q in CONTENT if q != "Comments"])    # those come with their parents
+def test_a_list_that_fails_from_the_start_leaves_the_others_and_catches_up(busy, linear, clock, query):
+    whole = full(linear)
+    busy.broken.add(query)
+    s = MiniStore()
+    for _ in range(3):
+        if query == "SharedIssues":
+            s.run(linear.sync(s.cursor, s.incarnation))
+            with pytest.raises(Unfinished, match="shared issues"):
+                s.run(linear.access(sweep=False))
+        else:
+            failing_sync(linear, s)
+        clock.later(60)
+    kinds = {i.split(":")[1] for i in s.items}
+    lost = {"Issues": {"issue"}, "Projects": {"project_item"}, "Updates": {"project_update"},
+            "Documents": {"document"}, "ProjectTeams": {"project_item", "project_update"}}.get(query, set())
+    assert {"issue", "project_item", "project_update", "document"} - kinds == lost
+    busy.broken.clear()
+    resync(linear, s, clock)
+    assert s.items == whole.items
+
+
+@pytest.mark.parametrize("query", CONTENT)
+def test_a_list_that_fails_later_loses_nothing_and_misses_nothing(busy, linear, clock, query):
+    s = full(linear)
+    before = set(s.items)
+    busy.broken.add(query)
+    for n in range(3):
+        clock.later(60)
+        busy.issue("i1", "eng", title=f"Edit {n}")
+        busy.project("p1", ["eng"], description=f"Edit {n}")
+        busy.document("d1", team="eng", content=f"Edit {n}")
+        busy.update("u1", "p1", f"Edit {n}")
+        busy.comment("c1", f"Edit {n}", issue="i1")
+        clock.later(1)
+        if query == "SharedIssues":
+            s.run(linear.sync(s.cursor, s.incarnation))
+        else:
+            failing_sync(linear, s)
+        assert before <= set(s.items)
+        assert query == "Issues" or s.items[iid("i1")].title == f"Edit {n}"
+    assert len(json.loads(s.cursor).get("failed", [])) <= 2         # it does not grow
+    busy.broken.clear()
+    clock.later(60 * 24)
+    s.run(linear.sync(s.cursor, s.incarnation))
+    assert s.items[iid("i1")].title == s.items["linear:project_item:p1"].body == "Edit 2"
+    assert {s.items[i].body for i in (DOC, "linear:project_update:u1", cid("c1"))} == {"Edit 2"}
+    assert not json.loads(s.cursor).get("failed")
+
+
+def spoil(ws, bad: set[str]) -> None:
+    """Asking for any of these records in full fails the whole page."""
+    real = ws._select
+
+    def select(type_, row, fields):
+        if row.get("id") in bad and any(f[0] == "createdAt" for f in fields):
+            from fake_linear import Refused
+            raise Refused("x")
+        return real(type_, row, fields)
+
+    ws._select = select
+
+
+def test_one_issue_that_fails_does_not_hold_up_its_page_and_is_tried_again(ws, linear, clock):
+    for n in range(10, 160):
+        ws.issue(f"i{n}", "eng")
+    bad = {"i77"}
+    spoil(ws, bad)
+    s = MiniStore()
+    for _ in range(3):
+        assert failing_sync(linear, s).args == ("could not read issues i77",)
+        assert len([i for i in s.items.values() if i.kind == "issue"]) == 151
+        clock.later(60)
+    bad.clear()
+    resync(linear, s, clock)
+    assert iid("i77") in s.items and not json.loads(s.cursor).get("failed")
+
+
+def test_an_issue_whose_comments_cannot_be_read_does_not_hold_up_the_others(ws, linear, clock):
+    for n in range(20, 40):
+        ws.comment(f"c{n}", f"comment {n}", issue="i1")
+    ws.broken.add("IssueComments:i1")
+    s = MiniStore()
+    assert failing_sync(linear, s).args == ("could not read issues i1",)
+    assert iid("i2") in s.items and iid("i1") not in s.items
+    ws.broken.clear()
+    resync(linear, s, clock)
+    assert {iid("i1"), cid("c39")} <= set(s.items)
+
+
+def test_when_linear_is_down_the_run_ends_at_once(ws, linear, clock):
+    s = full(linear)
+    before = set(s.items)
+    clock.later(60)
+    sync = linear.sync(s.cursor, s.incarnation)
+    s.apply(next(sync))
+    ws.replies = [httpx.Response(502)] * 1000
+    ws.calls.clear()
+    with pytest.raises(HttpError):
+        s.run(sync)
+    assert len(ws.calls) < 20 and set(s.items) == before
+
+
+@pytest.mark.parametrize("query, kept", [
+    ("ListDocuments", {DOC, cid("c1")}), ("ListIssues", {iid("i3"), cid("c1")}),
+    ("ListComments", {cid("c1")})])
+def test_a_sweep_still_covers_the_kinds_it_can_list(busy, linear, clock, query, kept):
+    busy.issue("i3", "eng")
+    clock.later(60)
+    s = full(linear)
+    clock.later(60)
+    for table, id in (("documents", "d1"), ("issues", "i3"), ("comments", "c1"), ("updates", "u1")):
+        del getattr(busy, table)[id]
+    del busy.comments["c3"]
+    busy.broken.add(query)
+    with pytest.raises(Unfinished, match="the list of"):
+        s.run(linear.access())
+    gone = {DOC, iid("i3"), cid("c1"), "linear:project_update:u1"}
+    assert gone & set(s.items) == kept
+
+
+# What the store needs to apply exclusions, and hidden text
+
+def test_projects_and_shared_issues_name_the_teams_they_come_from(ws, linear, clock):
+    ws.team("legal", "private", ["bob"])
+    ws.project("p1", ["legal"])
+    ws.project("p2", ["legal", "eng", "ops"])
+    ws.team("ops", "private", ["ann"])
+    ws.hidden.add("ops")
+    ws.issue("i3", "legal")
+    ws.share("i3", "cat")
+    s = full(linear)
+    legal, eng = TEAM.format("legal"), TEAM.format("eng")
+    for store in s, s.run(linear.access(sweep=False)):
+        assert store.containers[OWN.format("i3")].parents == {legal}
+        assert store.containers[PROJECT.format("p1")].parents == {legal}
+        assert store.containers[PROJECT.format("p2")].parents == {legal, eng}
+        assert store.containers[legal].parents == frozenset()
+
+
+def test_excluding_a_team_excludes_its_projects_and_shared_issues(ws, linear, clock, tmp_path):
+    ws.team("legal", "private", ["bob"])
+    ws.project("p1", ["legal"], description="settlement plan")
+    ws.issue("i3", "legal", description="lawsuit")
+    rules = AdminRules(excluded_containers=frozenset({TEAM.format("legal")}))
+    with closing(SqliteStore(tmp_path / "s.db", admin=rules,
+                             clock=lambda: datetime.fromtimestamp(clock.now, UTC))) as store:
+        for shared in False, True:
+            if shared:
+                ws.share("i3", "cat")
+            for batch in linear.sync(store.cursor("linear"), store.incarnation):
+                store.apply(batch)
+            for name in "bob", "cat":
+                scope = store.resolve_scope(Caller(f"person:{user(name)}", Grant(private=True)))
+                assert iid("i1") in store.items(scope, [iid("i1")])
+                assert not store.items(scope, [iid("i3"), "linear:project_item:p1"])
+            clock.later(5)
+
+
+def test_comments_in_markdown_are_not_stored(ws, linear):
+    hidden = "<!-- HIDDEN ENG-1 -->"
+    ws.issue("i3", "eng", title=f"T {hidden}", description=f"Body {hidden} `<!-- shown -->`")
+    ws.comment("c3", f"Said {hidden}", issue="i3")
+    ws.document("d1", team="eng", content=f"Doc\n{hidden}")
+    text = full(linear).visible_text(user("ann"))
+    assert "HIDDEN" not in text and "`<!-- shown -->`" in text and "Said" in text
