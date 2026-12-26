@@ -11,10 +11,12 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .models import AdminRules
 
 SOURCES = ("github", "linear", "slack")
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # Accounts that mean "other people on this machine" in a Windows permission string:
 # Everyone, Users, Authenticated Users, Interactive, Guests, Domain Users, Anonymous.
 _SHARED_ACCOUNTS = {"WD", "BU", "AU", "IU", "BG", "DU", "AN"}
@@ -58,6 +60,7 @@ class Config:
     excluded_containers: frozenset[str] = frozenset()
     semantic_search: bool = False               # needs the local-models extra
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
+    github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
     sources: dict[str, bool] = field(default_factory=dict)
 
@@ -125,6 +128,9 @@ class Config:
         # Two missed runs must fit inside the limit, or one slow sync would hide everything.
         if self.access_minutes * 2 > min(self.max_age_restricted_minutes, self.max_age_members_minutes):
             raise ConfigError("access_minutes must be at most half of the max_age limits")
+        api = urlsplit(self.github_api)
+        if api.scheme != "https" and api.hostname not in LOOPBACK:
+            raise ConfigError("github_api must start with https://, because the token is sent to it")
         if unknown := sorted(set(self.sources) - set(SOURCES)):
             raise ConfigError(f"Unknown sources: {', '.join(unknown)}")
 

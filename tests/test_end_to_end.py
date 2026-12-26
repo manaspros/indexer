@@ -1,10 +1,13 @@
 """A fake source through the real scheduler, store, indexes, tools and MCP server."""
+import json
 from datetime import UTC, datetime, timedelta
 
 import anyio
 import pytest
-from mcp import Client
+from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
+from indexer import cli
 from indexer.app import build
 from indexer.auth import AgentTokens
 from indexer.config import Config
@@ -171,3 +174,21 @@ def test_agent_grant_by_source_and_by_named_container(company):
     assert company.found(company.asha, "retry", Grant(sources=frozenset({"github"}))) == set()
     assert "slack:msg:C2/1" in company.found(company.asha, "zebra", Grant(containers=frozenset({LEADS})))
     assert company.found(company.ben, "zebra", Grant(containers=frozenset({LEADS}))) == set()
+
+
+def test_the_printed_command_works_as_a_real_local_process(tmp_path, capsys):
+    """What an MCP client does: start `indexer serve --stdio` and talk to it over its pipes."""
+    company = Company(tmp_path)
+    company.app.close()
+    company.config.save()
+    assert cli.main(["--home", str(tmp_path), "agent", "add", "x", "--person", "asha@example.com"]) == 0
+    agent_id = company.tokens.list()[-1].id
+    printed = capsys.readouterr().out
+    assert agent_id in printed
+    server = StdioServerParameters(**json.loads(printed[printed.index("{"):])["mcpServers"]["company-context"])
+
+    async def main():
+        async with Client(stdio_client(server)) as client:
+            return await client.call_tool("search_context", {"queries": ["retry"]})
+    result = anyio.run(main)
+    assert {r["ref"] for r in result.structured_content["results"]} == PUBLIC

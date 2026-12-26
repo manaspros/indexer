@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -18,9 +19,8 @@ from typing import Any
 
 from .app import App, build
 from .auth import AgentTokens
-from .config import SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
+from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import Grant
-from .server import LOOPBACK, token_session
 from .sync import Scheduler, describe_error, forget_jobs
 
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
@@ -29,7 +29,8 @@ AGENT_ID = re.compile(r"agent_[0-9a-f]+")
 def make_connector(config: Config, source: str, secret: Secret) -> Any:
     if source == "github":
         from .connectors.github import GitHubConnector
-        return GitHubConnector(secret.reveal(), include=config.github_include)
+        return GitHubConnector(secret.reveal(), include=config.github_include,
+                               base_url=config.github_api)
     if source == "linear":
         from .connectors.linear import LinearConnector
         return LinearConnector(secret.reveal())
@@ -291,12 +292,19 @@ def cmd_agent(args: argparse.Namespace) -> int:
               f"with the header  Authorization: Bearer <token>")
     else:
         config.save_secret(agent.id, token)
-        print(f"\nIn a client on this machine, add an MCP server with this command:\n"
-              f"  indexer serve --stdio --agent {agent.id}")
+        # The full path works from any folder, which is where MCP clients start it.
+        home = [] if config.home == default_home() else ["--home", str(config.home.resolve())]
+        command = [sys.executable, "-m", "indexer.cli", *home, "serve", "--stdio", "--agent", agent.id]
+        print("\nIn a client on this machine, add an MCP server with this command:\n  "
+              + subprocess.list2cmdline(command)
+              + "\n\nOr, for a client configured with JSON:\n"
+              + json.dumps({"mcpServers": {"company-context": {"command": command[0], "args": command[1:]}}},
+                           indent=2))
     return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from .server import token_session
     config = Config.load(args.home)
     if args.host:
         config.host = args.host

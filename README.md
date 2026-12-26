@@ -16,6 +16,8 @@ The server returns evidence (passages with source, author, dates and links), nev
 
 Expect to find bugs in the connectors first. Try it on a test organisation or workspace before real data.
 
+**Licence:** none has been chosen yet, so this isn't open source until one is added.
+
 ## Quick start
 
 You need Python 3.12 or later, [uv](https://docs.astral.sh/uv/), and **full-disk encryption** on the machine (BitLocker, FileVault or LUKS). The index holds copies of company text and is not encrypted by this program.
@@ -53,26 +55,15 @@ If an account is missing, link it: `uv run indexer people link you@company.com g
 uv run indexer agent add "Claude Code" --person you@company.com
 ```
 
-This prints the exact command for step 4. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
+This prints the command and the JSON you need for step 4, with this agent's id filled in. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
 
-**4. Connect the MCP client.** For Claude Code:
+**4. Connect the MCP client.** For Claude Code, put the printed command after `--`:
 
 ```sh
-claude mcp add company-context -- uv --directory /path/to/indexer run indexer serve --stdio --agent agent_1234abcd
+claude mcp add company-context -- <the printed command>
 ```
 
-For clients configured with JSON:
-
-```json
-{
-  "mcpServers": {
-    "company-context": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/indexer", "run", "indexer", "serve", "--stdio", "--agent", "agent_1234abcd"]
-    }
-  }
-}
-```
+For clients configured with JSON, paste the printed JSON into the client's settings. Then ask your agent something that only your sources can answer.
 
 The server also keeps the index up to date while it runs. To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
 

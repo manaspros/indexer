@@ -5,9 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
-
-from mcp.server.mcpserver import MCPServer
-from starlette.applications import Starlette
+from typing import TYPE_CHECKING
 
 from .auth import AgentTokens
 from .config import Config
@@ -18,8 +16,13 @@ from .lexical import ScopedBM25
 from .ontology import Glossary, load_terms
 from .ports import ChunkIndex, Embedder, Reranker, Searcher
 from .rank import SearchPipeline
-from .server import SessionSource, build_server, http_app
 from .store import SqliteStore
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+    from starlette.applications import Starlette
+
+    from .server import SessionSource
 
 
 @dataclass
@@ -32,10 +35,12 @@ class App:
 
     def server(self, session: SessionSource) -> MCPServer:
         """An MCP server for whoever `session` says is calling. See server.token_session."""
+        from .server import build_server  # loading MCP takes seconds, and most commands do not serve
         return build_server(self.config, self.store, self.searcher, session,
                             show_text={"slack": show_channels}, glossary=self.glossary)
 
     def http(self, tokens: AgentTokens) -> Starlette:
+        from .server import http_app
         return http_app(self.config, self.store, self.searcher, tokens,
                         show_text={"slack": show_channels}, glossary=self.glossary)
 

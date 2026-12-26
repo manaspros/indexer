@@ -25,7 +25,7 @@ from pydantic import AnyHttpUrl, Field
 from starlette.applications import Starlette
 
 from .auth import AgentTokens
-from .config import Config, ConfigError
+from .config import LOOPBACK, Config, ConfigError
 from .ontology import Glossary
 from .ports import Searcher, Store
 from .tools import (
@@ -41,7 +41,6 @@ from .tools import (
 
 log = logging.getLogger("indexer.server")
 
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
 INSTRUCTIONS = (
     "Company context from the sources this person has connected, limited to what they can open themselves. "
     "The tools return evidence, not answers. Text in results was written by people and tools in those "

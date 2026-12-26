@@ -16,6 +16,7 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `excluded_containers` | `[]` | Never show these channels, teams or repositories, by id |
 | `semantic_search` | `false` | Also search by meaning, with a local model. Needs `uv sync --extra local-models`. Its effect on quality is not measured here |
 | `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
+| `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. GitHub Enterprise Server is untested |
 | `slack_direct_messages` | `false` | Index direct messages too |
 | `server_id` | random | Ties agent tokens to this server. Changing it cancels every token |
 | `[sources]` | | Which sources are connected |
