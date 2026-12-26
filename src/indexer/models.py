@@ -36,6 +36,12 @@ class Container:
     name: str
     acl: Acl
     url: str | None = None
+    # Containers this one was split from: a shared issue's team, a project's teams. Resent each time.
+    # If every one of them is excluded by the admin, so is this.
+    parents: frozenset[str] = frozenset()
+    # The id this container had before the source changed it. The store remembers it for good, so that an
+    # exclusion of the old id still holds.
+    formerly: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +166,14 @@ class Grant:
 
 
 @dataclass(frozen=True)
+class AccessHealth:
+    """Container counts for the operator. Callers never see them."""
+    containers: int
+    incomplete: int             # hidden because a reader list could not be read in full
+    out_of_date: int            # hidden because the reader list is too old
+
+
+@dataclass(frozen=True)
 class AdminRules:
     """Content no agent or person may get through this system, whatever the source allows."""
     excluded_sources: frozenset[str] = frozenset()
@@ -211,6 +225,12 @@ class Hit:
     score: float
 
 
+class Hits(list[Hit]):
+    """Ranked hits. complete is False if an index stopped checking phrases early, so that more
+    matches may exist. It depends on readable chunks only."""
+    complete = True
+
+
 @dataclass(frozen=True)
 class SearchRequest:
     queries: tuple[str, ...]                    # 1 to 3
@@ -227,6 +247,7 @@ class SearchPage:
     hits: list[Hit]                             # already cut to offset and limit
     candidates: int                             # readable chunks ranked
     exact_matches: int | None = None            # readable chunks with every exact term; None if none asked
+    exact_complete: bool = True                 # False: exact_matches is a minimum, some were not checked
     degraded: tuple[str, ...] = ()              # optional parts that were unavailable, such as "reranker"
 
 

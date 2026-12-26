@@ -45,6 +45,9 @@ class AdminStore(FakeStore):
     def incarnation(self, container_id):
         return 1
 
+    def reply_threads(self, container_id):
+        return set()
+
     def apply(self, batch):
         self.batches.append(batch)
 
@@ -67,7 +70,7 @@ class Connector:
             raise RuntimeError(f"401 for {SECRET}")
         yield SyncBatch(self.source, datetime.now(UTC))
 
-    def sync(self, cursor, incarnation):
+    def sync(self, cursor, incarnation, reply_threads):
         yield SyncBatch(self.source, datetime.now(UTC), cursor="c")
 
 

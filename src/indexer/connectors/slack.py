@@ -472,7 +472,8 @@ class SlackConnector:
 
     # ports.Connector
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Cursor per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
         finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it,
         `inc` the store's incarnation of the container that this progress belongs to."""
