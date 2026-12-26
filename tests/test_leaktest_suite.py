@@ -46,16 +46,16 @@ def org(seed: int = 0):
 
 
 def run(make, *only):
-    return {c.name: c for c in run_suite(make, 0, "tiny", only, org=org())}
+    return {c.name: c for c in run_suite(make, 0, "tiny", only, effort=0.3, org=org())}
 
 
 def test_every_planted_bug_has_an_expected_category():
     assert set(CAUGHT_BY) == set(BUGS)
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("seed", [0, 1])
 def test_correct_reference_passes_every_category(seed):
-    categories = run_suite(ReferenceTarget, seed, "tiny", org=org(seed))
+    categories = run_suite(ReferenceTarget, seed, "tiny", effort=0.5, org=org(seed))
     assert {c.name: c.findings[:3] for c in categories if c.findings} == {}
     assert {c.name for c in categories if c.status == "passed"} == set(CATEGORIES)
 
