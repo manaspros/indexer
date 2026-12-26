@@ -149,3 +149,14 @@ def test_machine_load_is_a_share():
     sum(range(3_000_000))
     value = load.read()
     assert value is None or 0 <= value <= 1
+
+
+def test_a_server_that_stopped_answering_fails_the_session():
+    def session(second, error):
+        return stream(calls=((TOOL, "fine", False), (TOOL, second, error)))
+
+    with pytest.raises(CallFailure, match="stopped answering") as caught:
+        parse_stream(session("MCP error -32000: Connection closed", True), SERVER)
+    assert caught.value.cost_usd > 0 and caught.value.calls[0].output == "fine"
+    assert len(parse_stream(session("No readable source has this ref", True), SERVER).calls) == 2
+    assert len(parse_stream(session("a page about ECONNREFUSED", False), SERVER).calls) == 2

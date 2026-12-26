@@ -74,6 +74,12 @@ def data_root(path: Path | str | None) -> Path:
     return Path(found)
 
 
+def in_repository(folder: Path) -> bool:
+    """Dataset text must never reach a repository, so folders that hold it are checked first."""
+    place = folder.resolve()
+    return any((parent / ".git").exists() for parent in (place, *place.parents))
+
+
 def item_id(source: str, doc_id: str) -> str:
     """Stable, and says nothing about the document's name or place."""
     return f"{source}:d{sha1(doc_id.encode()).hexdigest()[:14]}"
@@ -110,6 +116,11 @@ def split_ids(
 
 def fingerprint(ids: Iterable[str]) -> str:
     return sha256("\n".join(sorted(ids)).encode()).hexdigest()
+
+
+def corpus_fingerprint(docs: Iterable[Doc]) -> str:
+    """Changes with any document's text, not only with the choice of documents."""
+    return fingerprint(sha256(f"{d.id}\0{d.title}\0{d.body}".encode()).hexdigest() for d in docs)
 
 
 def check_split(name: str, dev: Iterable[str], expected: str) -> None:

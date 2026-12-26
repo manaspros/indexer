@@ -150,8 +150,12 @@ class Judge:
             question=question.text,
             answer=answer,
             claims=[{"claim": c.text, "cited": list(c.refs)} for c in claims],
-            sources={ref: sources.get(ref, "(no such source)")[:_SOURCE_LIMIT] for ref in sorted(cited)},
+            sources={ref: _cut(sources.get(ref, "(no such source)")) for ref in sorted(cited)},
         )
+
+
+def _cut(text: str) -> str:
+    return text if len(text) <= _SOURCE_LIMIT else text[:_SOURCE_LIMIT] + "\n(the rest is not shown)"
 
 
 def _payload(**fields: Any) -> str:

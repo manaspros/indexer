@@ -2,7 +2,7 @@
 
 `python -m indexer.evals` measures the product itself. An agent, or a single search, goes through the real MCP server, and access rules are always on.
 
-Results are in [runs/](runs/): one JSON file and one short report per run. A quality number that is not in a run file does not exist: the product then says "not measured".
+Results are in [results/](results/): one JSON file and one short report per run. A quality number that is not in a run file does not exist: the product then says "not measured".
 
 ## Data
 
@@ -68,4 +68,7 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 - ERB documents have no dates apart from email. All others carry the same date, so an agent cannot tell the newer of two.
 - The `sources` filter of `search_context` accepts only GitHub, Linear and Slack. ERB's other sources can be searched but not filtered.
 - People who read little also see fewer distracting documents, so their scores can be higher.
-- The judge has not been checked against people.
+- The judge has not been checked against people. `check-judge` shows only whether it rejects answers that are wrong on purpose.
+- The judge sees the first 24,000 characters of a cited source. Support that comes later counts as missing.
+- `agent+terms-as-text` gets the first 200 terms the asker can read, while the tools can look up all of them.
+- Some forbidden documents have no words of their own to look for. For those, only refs are checked, and the report says how many.

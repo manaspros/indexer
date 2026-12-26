@@ -25,8 +25,16 @@ from typing import Any, Protocol
 from . import prompts
 from .access import Case, Overlay
 from .arms import Arm
-from .claude import LimitReached, Model, Server, SetupFailure
-from .datasets import Dataset, Question, fingerprint, item_id, pick
+from .claude import CallFailure, LimitReached, Model, Reply, Server, SetupFailure, ToolCall
+from .datasets import (
+    Dataset,
+    Question,
+    corpus_fingerprint,
+    fingerprint,
+    in_repository,
+    item_id,
+    pick,
+)
 from .judge import REF, Judge, cited_claims
 from .machine import Load, describe
 from .mcp_client import caller, ranking, read_text
@@ -115,6 +123,10 @@ class Leaks:
     def _words(text: str) -> set[str]:
         return {w for w in (m.strip("./:-") for m in _SPECIFIC.findall(text)) if len(w) >= 6}
 
+    def checks_text(self, case: Case) -> bool:
+        """Whether the forbidden document has words of its own to look for. Refs are always checked."""
+        return case.withheld and bool(self._only_here[self._overlay.withheld[case.question]])
+
     def find(self, case: Case, question: str, shown: str, answer: str) -> list[str]:
         readable = self._overlay.readable(case)
         out = [
@@ -124,11 +136,34 @@ class Leaks:
         ]
         if case.withheld:
             secret = self._only_here[self._overlay.withheld[case.question]] - self._words(question)
-            if secret & self._words(shown):
+            if secret & (self._words(shown) | self._words(_unescaped(shown))):
                 out.append("text of the withheld document in a tool reply")
             if secret & self._words(answer):
                 out.append("text of the withheld document in the answer")
         return out
+
+
+def _unescaped(reply: str) -> str:
+    """JSON text as the model reads it. Otherwise a word at the start of a line looks like "nword"."""
+    return re.sub(r"\\[nrt]|\\", " ", reply)
+
+
+class _Metered:
+    """The model, with every call's cost reported, also when the call fails."""
+
+    def __init__(self, model: Model, spend: Callable[[float], None]) -> None:
+        self._model, self._spend = model, spend
+
+    def ask(
+        self, prompt: str, system: str, schema: Mapping[str, Any], model: str, server: Server | None = None
+    ) -> Reply:
+        try:
+            reply = self._model.ask(prompt, system, schema, model, server)
+        except CallFailure as failure:
+            self._spend(failure.cost_usd)
+            raise
+        self._spend(reply.cost_usd)
+        return reply
 
 
 class Runner:
@@ -146,9 +181,10 @@ class Runner:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._dataset, self._overlay, self._out = dataset, overlay, out
-        self._serve, self._model, self._settings, self._sleep = serve, model, settings, sleep
+        self._serve, self._settings, self._sleep = serve, settings, sleep
+        self._model = _Metered(model, self._spend)
         self._split, self._options = split, dict(options or {})
-        self._judge = Judge(model, settings.judge, dataset.prompts, settings.facts_together)
+        self._judge = Judge(self._model, settings.judge, dataset.prompts, settings.facts_together)
         self._questions = {q.id: q for q in dataset.questions}
         self._docs = {item_id(d.source, d.id): d for d in dataset.docs}
         self._lock = threading.Lock()
@@ -182,14 +218,14 @@ class Runner:
         return self._path(arm, case, "answer" if arm.mode == "retrieve" else "score").exists()
 
     def _write_manifest(self, arms: Sequence[Arm], cases: Sequence[Case]) -> None:
-        if any((folder / ".git").exists() for folder in (self._out.resolve(), *self._out.resolve().parents)):
+        if in_repository(self._out):
             raise RunError("Run folders hold dataset text. Choose one outside any repository.")
         fixed = {
             "dataset": self._dataset.name,
             "options": self._options,
             "split": self._split,
             "split_sha256": fingerprint(self._dataset.dev),
-            "corpus_sha256": fingerprint(self._docs),
+            "corpus_sha256": corpus_fingerprint(self._dataset.docs),
             "documents": len(self._docs),
             "access_seed": self._overlay.seed,
             "containers": len(self._overlay.containers),
@@ -229,13 +265,14 @@ class Runner:
             {
                 "started": datetime.now(UTC).isoformat(timespec="seconds"),
                 "workers": self._settings.workers,
+                "commit": _git("rev-parse", "HEAD") or "unknown",
                 **describe(),
             }
         )
         self._out.mkdir(parents=True, exist_ok=True)
         _save(path, saved)
 
-    def _failed(self, arm: Arm, case: Case, stage: str, error: Exception) -> None:
+    def _failed(self, arm: Arm, case: Case, stage: str, error: Exception | str) -> None:
         log.warning("%s %s %s: %s", arm.name, case.key, stage, error)
         row = {
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -260,12 +297,10 @@ class Runner:
                 record = json.loads(path.read_text("utf-8"))
             else:
                 record = self._with_retries(lambda: self._answer(arm, case, endpoint))
-                self._spend(record["cost_usd"])
                 _save(path, record)
             if arm.mode != "retrieve":
                 stage = "score"
                 score = self._score(case, record)
-                self._spend(score["judge_cost_usd"])
                 _save(self._path(arm, case, "score"), score)
             return "done"
         except LimitReached as error:
@@ -292,7 +327,15 @@ class Runner:
 
     def _answer(self, arm: Arm, case: Case, endpoint: Endpoint) -> dict[str, Any]:
         question = self._questions[case.question]
-        call = caller(endpoint.url, endpoint.token(case))
+        replies: list[str] = []  # everything the server sent, for the leak check
+        ask_server = caller(endpoint.url, endpoint.token(case))
+
+        def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            reply = ask_server(name, arguments)
+            replies.append(json.dumps(reply, ensure_ascii=False))
+            _check_parts(arm, replies[-1])
+            return reply
+
         gold = self._reachable_gold(case)
         record: dict[str, Any] = {
             "arm": arm.name,
@@ -310,32 +353,40 @@ class Runner:
             server = Server(endpoint.url, endpoint.token(case), arm.tools)
             system = prompts.AGENT
             if arm.terms == "text":
-                system += "\n\nWhat the company's terms mean:\n" + endpoint.terms_text(case)
-            reply = self._model.ask(question.text, system, ANSWER, self._settings.model, server)
+                replies.append(endpoint.terms_text(case))
+                system += "\n\nWhat the company's terms mean:\n" + replies[0]
+            try:
+                reply = self._model.ask(question.text, system, ANSWER, self._settings.model, server)
+            except CallFailure as failure:
+                self._check_failed(arm, case, question, [*replies, *(c.output for c in failure.calls)])
+                raise
+            replies += [c.output for c in reply.calls]
+            self._check_degraded(arm, case, question, reply.calls, replies)
             shown = [r for c in reply.calls if c.name == "search_context" for r in REF.findall(c.output)]
             read = [c.input.get("ref", "") for c in reply.calls if c.name == "read_source" and not c.error]
-            sent = "\n".join(c.output for c in reply.calls)
             record["calls"] = [
                 {"name": c.name, "error": c.error, "input": c.input, "characters": len(c.output)}
                 for c in reply.calls
             ]
         else:
             load, start = Load(), time.monotonic()
-            shown = ranking(call, question.text, RANKED if arm.mode == "retrieve" else 20)
-            record |= {"seconds": round(time.monotonic() - start, 3), "load": load.read()}
-            read, sent, reply = [], "\n".join(shown), None
+            depth = RANKED if arm.mode == "retrieve" else 20
+            shown = ranking(call, question.text, depth)
+            read, reply = [], None
             record["ranked"] = {
-                **{f"recall@{k}": recall(shown, gold, k) for k in (10, 20, 50) if k <= RANKED},
+                **{f"recall@{k}": recall(shown, gold, k) for k in (10, 20, 50) if k <= depth},
                 "all_evidence@20": all_evidence(shown, gold, 20),
                 "ndcg@10": ndcg(shown, gold, 10),
             }
             if arm.mode == "oneshot":
-                read = shown[:HANDED]
+                shown = read = shown[:HANDED]
                 texts = {ref: read_text(call, ref) for ref in read}
-                sent += "\n".join(texts.values())
                 sources = "\n\n".join(
                     f'<source ref="{ref}">\n{text}\n</source>' for ref, text in texts.items()
                 )
+            searching = time.monotonic() - start
+            record |= {"seconds": round(searching, 3), "load": load.read()}
+            if arm.mode == "oneshot":
                 reply = self._model.ask(
                     f"{sources}\n\nQuestion: {question.text}", prompts.RULES, ANSWER, self._settings.model
                 )
@@ -348,19 +399,36 @@ class Runner:
                 "cost_usd": reply.cost_usd,
                 "usage": reply.usage,
                 "turns": reply.turns,
-                "seconds": reply.seconds,
+                "seconds": round(reply.seconds + record.get("seconds", 0), 1),
                 "load": reply.load,
                 "ndcg@10_cited": ndcg(cited, gold, 10),
                 "recall_cited": recall(cited, gold),
             }
-        seen = {*shown, *read}
+        sent = "\n".join(replies)
         return record | {
             "recall_shown": recall(shown, gold),
             "recall_read": recall(read, gold),
             "shown": len(set(shown)),
-            "cited_not_shown": len(set(record["cited"]) - seen - set(REF.findall(sent))),
+            "cited_not_shown": len(set(record["cited"]) - set(REF.findall(sent))),
             "leaks": self._leaks.find(case, question.text, sent, record["answer"]),
+            "leak_text_checked": self._leaks.checks_text(case),
         }
+
+    def _check_degraded(
+        self, arm: Arm, case: Case, question: Question, calls: Sequence[ToolCall], replies: Sequence[str]
+    ) -> None:
+        try:
+            for call in calls:
+                if call.name == "search_context":
+                    _check_parts(arm, call.output)
+        except CallFailure:
+            self._check_failed(arm, case, question, replies)
+            raise
+
+    def _check_failed(self, arm: Arm, case: Case, question: Question, replies: Sequence[str]) -> None:
+        """A leak counts even when nothing else about the session does."""
+        if leaks := self._leaks.find(case, question.text, "\n".join(replies), ""):
+            self._failed(arm, case, "leak", "; ".join(leaks))
 
     def _reachable_gold(self, case: Case) -> tuple[frozenset[str], ...]:
         """Gold as refs. In a withheld case the forbidden document is not something to find."""
@@ -389,6 +457,18 @@ class Runner:
         }
 
 
+_DEGRADED = re.compile(r'"degraded":\s*\[([^\]]*)\]')
+
+
+def _check_parts(arm: Arm, reply: str) -> None:
+    """Search goes on without a broken reranker or dense index. That must not be scored as this arm."""
+    needed = {"reranker"} if arm.reranker else set()
+    needed |= {"dense", "dense_incomplete"} if arm.embedder else set()
+    down = needed & {name for found in _DEGRADED.findall(reply) for name in re.findall(r"\w+", found)}
+    if down:
+        raise CallFailure(f"search ran without {', '.join(sorted(down))}")
+
+
 def _share(part: int, whole: int) -> float | None:
     return part / whole if whole else None
 
@@ -400,13 +480,15 @@ def _save(path: Path, data: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _git(*args: str) -> str:
+    folder = Path(__file__).parents[1]
+    return subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True).stdout.strip()
+
+
 def _code_version() -> str:
-    """The commit, marked when the product's own code has uncommitted changes."""
-
-    def git(*args: str) -> str:
-        done = subprocess.run(["git", *args], cwd=Path(__file__).parent, capture_output=True, text=True)
-        return done.stdout.strip()
-
-    commit = git("rev-parse", "HEAD") or "unknown"
-    changed = git("diff", "HEAD", "--", str(Path(__file__).parents[1]))
-    return f"{commit}+{sha256(changed.encode()).hexdigest()[:8]}" if changed else commit
+    """The product's own code, marked when changed since the commit. Other commits don't end a run."""
+    version = _git("rev-parse", "HEAD:./")[:12] or "unknown"
+    changed = _git("diff", "HEAD", "--", ".")
+    for name in _git("ls-files", "--others", "--exclude-standard", ".").splitlines():
+        changed += name + (Path(__file__).parents[1] / name).read_text("utf-8", errors="replace")
+    return f"{version}+{sha256(changed.encode()).hexdigest()[:8]}" if changed else version

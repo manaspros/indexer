@@ -4,7 +4,7 @@ Prices and formulas come from docs/research/cost_model.py; a test keeps the two 
 T third party, A our assumption. A quality number appears only when a recorded run of ours measured the same
 parts. Everything else reads "not measured".
 
-For the command line: print(describe(estimate("balanced", people=200, runs=Path("docs/benchmarks/runs"))))
+For the command line: print(describe(estimate("balanced", people=200, runs=Path("docs/benchmarks/results"))))
 """
 
 from __future__ import annotations
@@ -387,6 +387,7 @@ def tco(prof: Profile, n: int, a: Assume) -> dict[str, Any]:
 # --- estimates ------------------------------------------------------------------------------------
 
 NOT_MEASURED = "not measured"
+MIN_QUESTIONS = 30  # fewer say too little to stand for a product
 
 
 @dataclass(frozen=True)
@@ -503,12 +504,15 @@ def read_runs(folder: Path) -> list[dict[str, Any]]:
 def measured(profile: Profile, runs: Sequence[dict[str, Any]]) -> list[Quality]:
     """Arms that used exactly this profile's parts: same embedder, reranker and, if it has one, same model.
 
-    Incomplete or leaking arms do not count, nor does a profile part that the benchmark cannot switch on.
+    Leaking runs, incomplete arms and arms with few questions do not count. Neither do
+    profiles with a part that the benchmark cannot switch on.
     """
     if profile.ctx_llm or profile.extract:
         return []
     found = []
     for run in runs:
+        if any(arm["leaks"]["cases_with_leaks"] for arm in run["arms"].values()):
+            continue
         for name, arm in run["arms"].items():
             config, score = arm["config"], arm["quality"].get("score")
             same = (
@@ -518,7 +522,7 @@ def measured(profile: Profile, runs: Sequence[dict[str, Any]]) -> list[Quality]:
                 and not config["extra_tools"]
                 and (not profile.planner or run["model"].endswith(profile.planner.replace(".", "-")))
             )
-            if same and score and not arm["missing"] and not arm["leaks"]["cases_with_leaks"]:
+            if same and score and score["questions"] >= MIN_QUESTIONS and not arm["missing"]:
                 found.append(
                     Quality(
                         run["id"],

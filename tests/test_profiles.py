@@ -99,6 +99,17 @@ def test_incomplete_leaking_or_different_arms_do_not_count(tmp_path, arm):
     assert estimate("lexical-only", 200, tmp_path, draws=10).quality == ()
 
 
+def test_a_run_that_leaked_anywhere_or_is_tiny_does_not_count(tmp_path):
+    run_file(tmp_path)
+    path = tmp_path / "r1.json"
+    run = json.loads(path.read_text())
+    run["arms"]["other"] = {**run["arms"]["agent"], "leaks": {"cases_with_leaks": 1}}
+    path.write_text(json.dumps(run))
+    assert estimate("lexical-only", 200, tmp_path, draws=10).quality == ()
+    run_file(tmp_path, arm={"quality": {"score": {"mean": 1, "low": 1, "high": 1, "questions": 5}}})
+    assert estimate("lexical-only", 200, tmp_path, draws=10).quality == ()
+
+
 def test_a_damaged_run_file_is_skipped(tmp_path):
     (tmp_path / "bad.json").write_text("{")
     run_file(tmp_path, "old", format=0)

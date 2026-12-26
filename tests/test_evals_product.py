@@ -1,6 +1,7 @@
 """The benchmark over the product's real store, search and server process, on a made-up corpus."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 from evals_fakes import docs, question
@@ -8,7 +9,7 @@ from evals_fakes import docs, question
 from indexer.evals.access import build_overlay, cases_for
 from indexer.evals.arms import ARMS, Arm
 from indexer.evals.claude import CallFailure
-from indexer.evals.datasets import Dataset, Doc, item_id
+from indexer.evals.datasets import Dataset, DatasetError, Doc, item_id
 from indexer.evals.mcp_client import caller, ranking, read_text
 from indexer.evals.product import Index
 from indexer.evals.report import summarise
@@ -56,7 +57,8 @@ def test_a_retrieval_run_end_to_end_without_leaks(running, tmp_path):
     runner = Runner(DATASET, OVERLAY, tmp_path, lambda arm, cases: nullcontext(running), None, settings)
     assert runner.run([ARMS["bm25"]], CASES) == {"done": len(CASES), "failed": 0, "skipped": 0}
     arm = summarise(tmp_path, DATASET, "t")["arms"]["bm25"]
-    assert arm["leaks"] == {"cases_checked": len(CASES), "cases_with_leaks": 0} and arm["missing"] == 0
+    assert arm["leaks"]["cases_checked"] == len(CASES) and arm["leaks"]["cases_with_leaks"] == 0
+    assert arm["missing"] == 0
 
 
 def test_terms_as_text_reach_only_people_who_can_read_their_source(running):
@@ -77,5 +79,32 @@ def test_one_index_serves_one_run_at_a_time(running, index):
 def test_an_index_of_another_corpus_is_refused(running, index):
     fewer = DOCS[:-1]
     other = Dataset("other", QUESTIONS, fewer, IDS, frozenset(), {})
-    with pytest.raises(ValueError, match="different corpus"):
+    with pytest.raises(DatasetError, match="different corpus"):
         Index(index._folder, other, build_overlay(fewer, QUESTIONS, max_share=0.05)).build(ARM)
+
+
+def test_an_index_of_changed_text_or_an_unfinished_one_is_not_reused(index, tmp_path, monkeypatch):
+    small = [d for d in DOCS[:12]]
+    questions = [question(0, ("doc1",))]
+
+    def made(docs):
+        data = Dataset("s", questions, docs, frozenset({"q0"}), frozenset(), {})
+        return Index(tmp_path / "index", data, build_overlay(docs, questions, max_share=0.5))
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("indexer.evals.product.bench_terms", stop)
+        with pytest.raises(KeyboardInterrupt):
+            made(small).build(ARMS["bm25"])
+    changed = [replace(small[0], body="other text"), *small[1:]]
+    with pytest.raises(DatasetError, match="different corpus"):
+        made(changed).build(ARMS["bm25"])
+    assert made(small).build(ARMS["bm25"]) and not made(small).build(ARMS["bm25"])
+
+
+def test_an_index_folder_inside_a_repository_is_refused(tmp_path):
+    (tmp_path / ".git").mkdir()
+    with pytest.raises(DatasetError, match="repository"):
+        Index(tmp_path / "index", DATASET, OVERLAY).build(ARMS["bm25"])

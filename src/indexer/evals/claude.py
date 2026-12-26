@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,9 @@ CONNECT_MS = 120_000
 
 class CallFailure(Exception):
     """This call produced no usable reply. Nothing about the arm can be concluded from it."""
+
+    calls: tuple[ToolCall, ...] = ()  # what the tools had already sent, so it is still checked for leaks
+    cost_usd: float = 0.0
 
 
 class SetupFailure(CallFailure):
@@ -75,12 +79,30 @@ def _text(content: Any) -> str:
     return "\n".join(part.get("text", "") for part in content or () if isinstance(part, dict))
 
 
+# How a tool call reads when the server could not be reached, as opposed to when it refused.
+_UNREACHABLE = re.compile(
+    r"ECONN|connection (closed|error|refused|reset)|fetch failed|not connected"
+    r"|socket hang up|timed out|-32000",
+    re.IGNORECASE,
+)
+
+
 def parse_stream(lines: Iterable[str], needs: Server | None = None) -> Reply:
     """Read Claude Code's stream-json events. Raises CallFailure unless the session worked and finished."""
+    calls: list[ToolCall] = []
+    result: dict[str, Any] = {}
+    try:
+        return _parse(lines, needs, calls, result)
+    except CallFailure as failure:
+        failure.calls, failure.cost_usd = tuple(calls), result.get("total_cost_usd") or 0.0
+        raise
+
+
+def _parse(
+    lines: Iterable[str], needs: Server | None, calls: list[ToolCall], result: dict[str, Any]
+) -> Reply:
     offered: list[str] | None = None
     started: dict[str, dict[str, Any]] = {}
-    calls: list[ToolCall] = []
-    result: dict[str, Any] | None = None
     limited = False
     for line in lines:
         try:
@@ -93,7 +115,7 @@ def parse_stream(lines: Iterable[str], needs: Server | None = None) -> Reply:
         elif kind == "rate_limit_event":
             limited = event.get("rate_limit_info", {}).get("status") == "rejected"
         elif kind == "result":
-            result = event
+            result |= event
         elif kind in ("assistant", "user"):
             content = event.get("message", {}).get("content")
             for part in content if isinstance(content, list) else ():
@@ -117,7 +139,9 @@ def parse_stream(lines: Iterable[str], needs: Server | None = None) -> Reply:
             raise SetupFailure("the search tools were not connected")
         if calls and not worked:
             raise SetupFailure(f"every tool call failed: {calls[0].output[:200]}")
-    if result is None:
+        if any(c.error and _UNREACHABLE.search(c.output) for c in calls):
+            raise CallFailure("the search server stopped answering during the session")
+    if not result:
         raise (LimitReached if limited else CallFailure)("the session ended without a result")
     output = result.get("structured_output")
     if result.get("is_error") or not isinstance(output, dict):

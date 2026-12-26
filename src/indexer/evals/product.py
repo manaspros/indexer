@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,14 @@ from ..ports import Embedder, Reranker
 from ..store import SqliteStore
 from .access import Case, Overlay, corpus_batches, reader_batches
 from .arms import Arm
-from .datasets import Dataset, fingerprint, to_item
+from .datasets import (
+    Dataset,
+    DatasetError,
+    corpus_fingerprint,
+    fingerprint,
+    in_repository,
+    to_item,
+)
 from .mcp_client import wait_until_ready
 
 # Real limits hide access that was not rechecked for hours. A benchmark's access never changes, and a run
@@ -80,6 +88,16 @@ def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:
     ]
 
 
+# A change to any of these changes what an index holds, so an index built before it is not reused.
+_INDEX_MODULES = ("chunking", "claims", "dense", "lexical", "models", "models_local", "ontology", "store")
+
+
+def _index_code() -> str:
+    source = Path(__file__).parents[1]
+    texts = [(source / f"{name}.py").read_text("utf-8") for name in _INDEX_MODULES]
+    return sha256("\0".join(texts).encode()).hexdigest()
+
+
 class Index:
     """One corpus, indexed once per embedding model."""
 
@@ -92,16 +110,26 @@ class Index:
     def build(self, arm: Arm) -> bool:
         """Index the corpus for this arm. False if it already was."""
         home = self.home(arm)
+        if in_repository(home):
+            raise DatasetError("An index holds dataset text. Choose a folder outside any repository.")
         contents = {
             "dataset": self._dataset.name,
             "documents": len(self._dataset.docs),
-            "corpus": fingerprint(f"{id} {c}" for id, c in self._overlay.container_of.items()),
+            "corpus": corpus_fingerprint(self._dataset.docs),
+            "places": fingerprint(f"{id} {c}" for id, c in self._overlay.container_of.items()),
+            "code": _index_code(),
         }
         done = home / "built.json"
         if done.exists():
-            if json.loads(done.read_text("utf-8")) != contents:
-                raise ValueError(f"{home} holds a different corpus. Use another index folder.")
-            return False
+            saved = json.loads(done.read_text("utf-8"))
+            complete = saved.pop("complete")
+            if differs := sorted(k for k in contents if saved.get(k) != contents[k]):
+                what = "index of other code" if differs == ["code"] else "different corpus"
+                raise DatasetError(f"{home} holds a {what} ({', '.join(differs)}). Use another folder.")
+            if complete:
+                return False
+        home.mkdir(parents=True, exist_ok=True)
+        done.write_text(json.dumps(contents | {"complete": False}), "utf-8")
         app = _open(home, replace(arm, terms="none"))
         try:
             for batch in corpus_batches(self._dataset.docs, self._overlay):
@@ -113,7 +141,7 @@ class Index:
         finally:
             app.close()
         (home / "bench-terms.json").write_text(terms_json(bench_terms(self._dataset, self._overlay)), "utf-8")
-        done.write_text(json.dumps(contents), "utf-8")
+        done.write_text(json.dumps(contents | {"complete": True}), "utf-8")
         return True
 
     @contextmanager

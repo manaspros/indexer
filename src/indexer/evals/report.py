@@ -17,6 +17,24 @@ FORMAT = 1
 Row = dict[str, Any]
 
 
+def _failures(out: Path) -> list[Row]:
+    path = out / "failures.jsonl"
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()] if path.exists() else []
+
+
+def leaks_of(out: Path, arm: str) -> dict[str, int]:
+    """Counted from every saved answer and failed session, scored or not."""
+    answers = [json.loads(p.read_text("utf-8")) for p in sorted((out / arm).glob("*.answer.json"))]
+    leaked = {a["case"] for a in answers if a["leaks"]}
+    leaked |= {f["case"] for f in _failures(out) if f["arm"] == arm and f["stage"] == "leak"}
+    return {
+        "cases_checked": len({a["case"] for a in answers} | leaked),
+        "cases_with_leaks": len(leaked),
+        "withheld_cases": sum(Case.parse(a["case"]).withheld for a in answers),
+        "withheld_text_checked": sum(a["leak_text_checked"] for a in answers),
+    }
+
+
 def load_rows(out: Path) -> tuple[dict[str, Any], dict[str, dict[str, Row]]]:
     """The manifest, and each arm's finished cases as one row of numbers per case."""
     manifest = json.loads((out / "manifest.json").read_text("utf-8"))
@@ -95,7 +113,11 @@ def _open_case(case: Case) -> bool:
 
 
 def _arm(
-    config: Row, rows: Mapping[str, Row], planned: Sequence[str], questions: Mapping[str, Question]
+    config: Row,
+    rows: Mapping[str, Row],
+    planned: Sequence[str],
+    questions: Mapping[str, Question],
+    leaks: Mapping[str, int],
 ) -> Row:
     usual = {k: r for k, r in rows.items() if _open_case(Case.parse(k))}
     seconds = [r["seconds"] for r in rows.values() if r.get("seconds") is not None]
@@ -118,10 +140,7 @@ def _arm(
             }
             for share in shares
         },
-        "leaks": {
-            "cases_checked": len(rows),
-            "cases_with_leaks": sum(bool(r["leaks"]) for r in rows.values()),
-        },
+        "leaks": leaks,
         "per_question": {
             "cost_usd": _mean(rows.values(), "cost_usd"),
             "tool_calls": _mean(rows.values(), "tool_calls"),
@@ -186,7 +205,7 @@ def summarise(out: Path, dataset: Dataset, run_id: str) -> Row:
     manifest, rows = load_rows(out)
     questions = {q.id: q for q in dataset.questions}
     arms = {
-        name: _arm(manifest["arms"][name], found, manifest["cases"], questions)
+        name: _arm(manifest["arms"][name], found, manifest["cases"], questions, leaks_of(out, name))
         for name, found in rows.items()
     }
     differences = {}
@@ -200,12 +219,11 @@ def summarise(out: Path, dataset: Dataset, run_id: str) -> Row:
             a, b = ({k: rows[n][k] for k in shared} for n in (name, baseline))
             if gap := paired(_by_question(a, field, _open_case), _by_question(b, field, _open_case)):
                 differences[f"{name} - {baseline}"] = {"metric": field} | _gap(gap)
-    failures = out / "failures.jsonl"
     return {
         "format": FORMAT,
         "id": run_id,
         **{k: v for k, v in manifest.items() if k not in ("arms", "cases")},
-        "failed_attempts": len(failures.read_text("utf-8").splitlines()) if failures.exists() else 0,
+        "failed_attempts": sum(f["stage"] != "leak" for f in _failures(out)),
         "arms": arms,
         "differences": differences,
         "rows": {
@@ -234,12 +252,19 @@ def summarise(out: Path, dataset: Dataset, run_id: str) -> Row:
 # --- Markdown ---------------------------------------------------------------------------------------
 
 
+FEW = 10  # below this many questions an interval means nothing and nothing is decided
+
+
 def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{100 * value:.1f}"
 
 
 def _range(stat: Mapping[str, float] | None) -> str:
-    return "n/a" if stat is None else f"{_pct(stat['mean'])} [{_pct(stat['low'])}, {_pct(stat['high'])}]"
+    if stat is None:
+        return "n/a"
+    if stat["questions"] < FEW:
+        return f"{_pct(stat['mean'])} ({stat['questions']} questions)"
+    return f"{_pct(stat['mean'])} [{_pct(stat['low'])}, {_pct(stat['high'])}]"
 
 
 def _number(value: float | None, form: str = ",.0f") -> str:
@@ -264,7 +289,13 @@ def markdown(run: Row) -> str:
             + "."
         )
     else:
-        parts.append(f"No leaks in {checked} checked cases. Access rules were on for all of them.")
+        hidden = sum(a["leaks"]["withheld_cases"] for a in arms.values())
+        by_text = sum(a["leaks"]["withheld_text_checked"] for a in arms.values())
+        parts.append(
+            f"No leaks in {checked} checked cases. Access rules were on for all of them. Every reply was "
+            f"checked for forbidden refs, and {by_text} of the {hidden} cases with a forbidden document also "
+            "for that document's own words."
+        )
     missing = {n: a["missing"] for n, a in arms.items() if a["missing"]}
     if missing:
         parts.append(
@@ -275,7 +306,7 @@ def markdown(run: Row) -> str:
     parts.append(
         f"Dataset {run['dataset']}, {run['split']} questions, {run['documents']:,} documents in "
         f"{run['containers']:,} containers. Answers by `{run['model']}`, judged by `{run['judge']}`. "
-        f"Code `{run['code'][:12]}`. Brackets are 95% intervals over questions."
+        f"Code `{run['code']}`. Brackets are 95% intervals over questions."
     )
 
     if answering:
@@ -334,7 +365,7 @@ def markdown(run: Row) -> str:
                     [
                         name,
                         d["metric"],
-                        _range({"mean": d["diff"], "low": d["low"], "high": d["high"]}),
+                        _range(d | {"mean": d["diff"]}),
                         _pct(d["smallest_detectable"]),
                         _verdict(d),
                     ]
@@ -430,6 +461,8 @@ def markdown(run: Row) -> str:
 
 
 def _verdict(d: Mapping[str, Any]) -> str:
+    if d["questions"] < FEW:
+        return "too few questions"
     if d["low"] > 0:
         return "better"
     return "worse" if d["high"] < 0 else "undecided"

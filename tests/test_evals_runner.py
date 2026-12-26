@@ -152,7 +152,12 @@ def test_a_full_run_scores_every_case_and_writes_both_reports(server, tmp_path):
     run = summarise(tmp_path, DATASET, "test")
     agent = run["arms"]["agent"]
     assert agent["quality"]["score"]["mean"] == 1 and agent["quality"]["score"]["questions"] == 3
-    assert agent["missing"] == 0 and agent["leaks"] == {"cases_checked": 8, "cases_with_leaks": 0}
+    assert agent["missing"] == 0 and agent["leaks"] == {
+        "cases_checked": 8,
+        "cases_with_leaks": 0,
+        "withheld_cases": 2,
+        "withheld_text_checked": 2,
+    }
     assert agent["quality"]["recall_shown"]["mean"] == 1 and agent["quality"]["recall_cited"]["mean"] == 0.75
     assert agent["per_question"]["cost_usd"] == pytest.approx(0.10)
     assert agent["withheld"]["cases"] == 2 and agent["withheld"]["no_evidence_left"]["cases"] == 1
@@ -264,3 +269,88 @@ def test_readiness_needs_every_tool_and_ranking_pages(server):
         wait_until_ready(server, "q0@1", ("get_entity",), seconds=1)
     refs = ranking(caller(server, "q0@1"), "limits", 60)
     assert len(refs) == len(set(refs)) == 60 and {DOC[r].id for r in refs[:2]} == {"doc1", "doc2"}
+
+
+def reply_with(output, name="search_context"):
+    return Reply({"answer": "x", "refs": [], "not_found": False}, (ToolCall(name, {}, output, False),))
+
+
+class Scripted(FakeModel):
+    """Answers with a fixed reply or error."""
+
+    def __init__(self, reply):
+        super().__init__()
+        self.reply = reply
+
+    def ask(self, prompt, system, schema, model, server=None):
+        if "not_found" not in schema["properties"]:
+            return super().ask(prompt, system, schema, model, server)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def test_a_search_part_that_failed_is_not_scored_as_that_arm(server, tmp_path):
+    page = json.dumps({"results": [], "degraded": ["dense", "reranker"]})
+    arms = [ARMS["agent"], ARMS["agent+rerank"], ARMS["agent+dense"]]
+    made, _ = runner(server, tmp_path, Scripted(reply_with(page)))
+    assert made.run(arms, CASES[:1]) == {"done": 1, "failed": 2, "skipped": 0}
+    assert (tmp_path / "agent").exists() and not (tmp_path / "agent+rerank").exists()
+
+
+def test_a_leak_counts_even_if_judging_or_the_session_failed(server, tmp_path):
+    case = next(c for c in CASES if c.withheld and c.question == "q1")
+    unjudged = Scripted(reply_with(f"see {REF['doc7']}"))
+    unjudged._ask = unjudged.ask
+
+    def no_judge(prompt, system, schema, model, server=None):
+        if "aligned" in schema["properties"]:
+            raise CallFailure("judge down")
+        return unjudged._ask(prompt, system, schema, model, server)
+
+    unjudged.ask = no_judge
+    broken = CallFailure("no result")
+    broken.calls = (ToolCall("search_context", {}, f"see {REF['doc7']}", False),)
+    for name, model in (("a", unjudged), ("b", Scripted(broken))):
+        made, _ = runner(server, tmp_path / name, model)
+        assert made.run([ARMS["agent"]], [case])["failed"] == 1
+        run = summarise(tmp_path / name, DATASET, "t")
+        assert run["arms"]["agent"]["leaks"]["cases_with_leaks"] == 1, name
+        assert "leaked forbidden content" in markdown(run)
+
+
+def test_leaked_text_is_found_inside_json_replies():
+    case = Case("q1", 0.5, True)
+    leaks = Leaks(DATASET, OVERLAY, [case])
+    for text in ("a\nLIMIT-0007", "1\tLIMIT-0007", 'say "LIMIT-0007"'):
+        for reply in (json.dumps({"parts": [{"text": text}]}), json.dumps({"t": text}) + " (cut"):
+            assert leaks.find(case, "Q", reply, "") == ["text of the withheld document in a tool reply"]
+    assert leaks.checks_text(case) and not leaks.checks_text(Case("q1", 0.5))
+
+
+def test_one_search_arms_check_the_snippets_too(tmp_path, monkeypatch):
+    page = {"results": [{"ref": REF["doc1"], "text": "LIMIT-0007"}], "next_offset": None}
+    monkeypatch.setattr("indexer.evals.runner.caller", lambda url, token: lambda name, args: page)
+    made, _ = runner("", tmp_path, FakeModel())
+    made.run([ARMS["bm25"]], [Case("q1", 0.5, True)])
+    assert summarise(tmp_path, DATASET, "t")["arms"]["bm25"]["leaks"]["cases_with_leaks"] == 1
+
+
+def test_one_shot_reports_only_the_depth_it_fetched(server, tmp_path):
+    runner(server, tmp_path, FakeModel())[0].run([ARMS["oneshot"]], CASES[:1])
+    quality = summarise(tmp_path, DATASET, "t")["arms"]["oneshot"]["quality"]
+    assert "recall@20" in quality and "recall@50" not in quality
+
+
+def test_failed_calls_count_towards_the_budget(server, tmp_path):
+    error = CallFailure("no result")
+    error.cost_usd = 0.3
+    made, _ = runner(server, tmp_path, Scripted(error), workers=1, max_cost_usd=0.5)
+    assert made.run([ARMS["agent"]], CASES[:4]) == {"done": 0, "failed": 2, "skipped": 2}
+
+
+def test_a_handful_of_questions_decides_nothing(server, tmp_path):
+    runner(server, tmp_path, FakeModel())[0].run([ARMS["agent"], ARMS["oneshot"]], CASES)
+    run = summarise(tmp_path, DATASET, "t")
+    run["differences"]["agent - oneshot"] |= {"low": 1.0, "high": 1.0, "diff": 1.0}
+    assert "too few questions" in markdown(run) and "| better |" not in markdown(run)

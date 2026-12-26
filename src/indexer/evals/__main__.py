@@ -57,14 +57,16 @@ def _parser() -> argparse.ArgumentParser:
         "--fact-calls", action="store_true", help="judge each fact in its own call, as published"
     )
     run.add_argument("--workers", type=int, default=2)
-    run.add_argument("--max-cost", type=float, help="stop starting cases after this many dollars")
+    run.add_argument(
+        "--max-cost", type=float, help="stop starting cases once this session has spent this many dollars"
+    )
     check = commands.add_parser(
         "check-judge", parents=[shared], help="does the judge reject answers that are wrong on purpose?"
     )
     check.add_argument("--judge", default="claude-sonnet-5-6")
     check.add_argument("--questions", type=int, default=5, help="development questions, three calls each")
     report.add_argument("--id", required=True, help="name of the run, such as 2026-12-28-erb-dev")
-    report.add_argument("--to", type=Path, default=Path("docs/benchmarks/runs"))
+    report.add_argument("--to", type=Path, default=Path("docs/benchmarks/results"))
     return parser
 
 
