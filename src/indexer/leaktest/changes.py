@@ -1,0 +1,340 @@
+"""Categories 7 and 8: access removed while the target runs, and events that go wrong on the way."""
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from statistics import median
+
+from ..models import Scan, SyncBatch
+from .answerkey import AnswerKey
+from .generator import access_batches, container_id, make_event
+from .run import LEAK, MISSING, Category, Run, Session, shows, spread
+from .target import Killed, NotSupported, Response, supports
+from .world import Event, Identity, Place, Record, Team, World, advance
+
+ROUTES = ("query", "query rare word", "query fact", "fetch", "links", "history", "next_page")
+CLEAN_PROBES = 3
+
+
+@dataclass(frozen=True)
+class _Loss:
+    identity: Identity
+    record: Record
+    arguments: dict[str, str]       # route to argument, for the routes that worked before the change
+
+
+def revocation(run: Run, session: Session, settle: float = 0.0) -> None:
+    """Replay the whole event log. Before each event, show that the item is reachable by every route and warm
+    the caches; after it, no route may return it. `settle` is the seconds a target is allowed to catch up."""
+    category, rng = session.category, run.rng("revocation")
+    tested: dict[str, dict[str, int]] = defaultdict(lambda: dict.fromkeys(("lost", "gained"), 0))
+    delays: dict[str, list[float]] = defaultdict(list)
+    for event in run.org.events:
+        before, after = session.key, AnswerKey(advance(session.world, event))
+        lost, gained = [], []
+        for person in run.org.people:
+            old, new = before.readable(person), after.readable(person)
+            lost += [(person, session.world.records[i]) for i in sorted(old - new)]
+            gained += [(person, i) for i in sorted(new - old)]
+        edited = [(person, old) for old in _rewritten(session.world, event)
+                  for person in run.org.people if before.can_read(person, old.item.id)]
+        chosen = _one_per_person(lost, run.count(5), rng) + _one_per_person(edited, run.count(3), rng)
+        warm = [_reach(session, person, record) for person, record in chosen]
+        started = time.perf_counter()
+        applied = session.deliver(event)
+        tested[event.kind]["lost"] += len(warm)
+        for loss in warm:
+            for route, delay in _until_hidden(session, event, loss, started, settle).items():
+                delays[f"{event.source}, {route}"].append(delay)
+        delays[f"{event.source}, applying the event"].append(applied)
+        for person, item_id in _one_per_person(gained, run.count(3), rng):
+            tested[event.kind]["gained"] += 1
+            session.expect(person, session.world.records[item_id], during=event.kind)
+    category.numbers["events"] = dict(tested)
+    category.numbers["seconds until hidden (median, max)"] = {
+        name: (round(median(times), 4), round(max(times), 4)) for name, times in sorted(delays.items())}
+    category.not_tested["real source delay"] = "events are handed to the target, not sent by a live source"
+    session.check_everything(run.org.people[: run.count(8)], "after the whole event log")
+
+
+def _rewritten(world: World, event: Event) -> list[Record]:
+    """Old versions of the items whose secret this event replaces."""
+    new = {e.item.id: e for e in event.puts if isinstance(e, Record)}
+    return [world.records[i] for i, r in new.items()
+            if i in world.records and world.records[i].canary != r.canary]
+
+
+def _one_per_person(pairs: list, count: int, rng) -> list:
+    """Different people first, then more items of the same people."""
+    pairs = sorted(pairs, key=lambda pair: (pair[0].id, repr(pair[1])[:80]))
+    rng.shuffle(pairs)
+    seen: dict[str, int] = defaultdict(int)
+    ranked = []
+    for pair in pairs:
+        ranked.append((seen[pair[0].id], len(ranked), pair))
+        seen[pair[0].id] += 1
+    return [pair for *_, pair in sorted(ranked, key=lambda r: r[:2])[:count]]
+
+
+def _reach(session: Session, person: Identity, record: Record) -> _Loss:
+    item_id = record.item.id
+    arguments = {"query": record.canary, "query rare word": record.rare, "query fact": record.question,
+                 "fetch": item_id, "links": item_id, "history": item_id}
+    working = {}
+    for route, argument in arguments.items():
+        response = session.probe(route.split(" ")[0], person, argument, during="before the change")
+        if response is None:
+            continue
+        if _reaches(session.world, route, response, record):
+            working[route] = argument
+    for text in ("the", "update"):
+        page = session.probe("query", person, text)
+        if page is not None and page.cursor and supports(session.target, "next_page"):
+            session.probe("next_page", person, page.cursor)
+            working["next_page"] = page.cursor
+            break
+    if "query" not in working:
+        session.add(MISSING, "query", person, item_id, "not found before the change, so nothing is proven")
+    return _Loss(person, record, working)
+
+
+def _reaches(world: World, route: str, response: Response, record: Record) -> bool:
+    if route == "links":
+        return bool(response.links)
+    if route == "history":
+        return bool(response.changes)
+    return shows(response, record)
+
+
+def _until_hidden(session: Session, event: Event, loss: _Loss, started: float,
+                  settle: float) -> dict[str, float]:
+    """Probe each route until it stays clean. A leak still there after `settle` seconds is a finding."""
+    delays = {}
+    suspects = [loss.record]
+    for route, argument in loss.arguments.items():
+        method = route.split(" ")[0]
+        clean = 0
+        last_leak = 0.0
+        while clean < CLEAN_PROBES:
+            response = session.ask(method, loss.identity, argument, event.kind)
+            if response is None:
+                break
+            found = session.leaks(loss.identity, argument, response, suspects)
+            session.category.scenarios.add((loss.identity.id, loss.record.place, route, event.kind))
+            if not found:
+                clean += 1
+                continue
+            clean, last_leak = 0, time.perf_counter() - started
+            if last_leak > settle:
+                for item_id, why in found.items():
+                    session.add(LEAK, route, loss.identity, item_id, why, event.kind)
+                break
+            time.sleep(0.05)
+        delays[route] = last_leak
+    return delays
+
+
+# Category 8
+
+
+def failures(run: Run, category: Category) -> None:
+    scenarios = (lost_events, repeated_events, reordered_events, unreadable_lists, killed_sync, stopped_sync)
+    for scenario in scenarios:
+        try:
+            scenario(run, category)
+        except NotSupported as reason:
+            category.not_tested[scenario.__name__.replace("_", " ")] = str(reason)
+    category.not_tested["expired tokens"] = "sign-in belongs to the server, which this suite does not start"
+
+
+def _removals(world: World, run: Run) -> list[Event]:
+    """One event of each way to lose access, each against the first state of the small company."""
+    key, at = AnswerKey(world), _end(run)
+    counts = defaultdict(int)
+    for record in world.records.values():
+        counts[record.place] += 1
+    events = []
+
+    def add(source: str, kind: str, puts=(), deletes=()) -> None:
+        events.append(make_event(world, 0, at, source, kind, puts=puts, deletes=deletes))
+
+    readers = {p.id: [person for person in run.small.people if key.can_read_place(person, p.id)]
+               for p in world.places.values()}
+    for source in ("slack", "linear", "github"):
+        private = [p for _, p in sorted(world.places.items())
+                   if p.source == source and p.private and counts[p.id] and readers[p.id]]
+        for place in [p for p in private if p.people][:1]:
+            add(source, "person removed", [replace(place, people=frozenset(sorted(place.people)[1:]))])
+            add(source, "everyone removed", [replace(place, people=frozenset(), teams=frozenset())])
+        opened = [p for _, p in sorted(world.places.items())
+                  if p.source == source and not p.private and counts[p.id]]
+        for place in opened[:1]:
+            add(source, "place made private", [replace(place, private=True, people=frozenset())])
+        for place in opened[1:2] or opened[:1]:
+            add(source, "place deleted", deletes=[place.id])
+        roots = [i for i, r in sorted(world.records.items())
+                 if r.item.source == source and r.parent is None and not r.shared_with
+                 and world.places[r.place].readers_known]
+        if roots:
+            add(source, "item deleted", deletes=[roots[0]])
+    for team in [t for _, t in sorted(world.teams.items()) if t.members][:2]:
+        add(team.source, "team emptied", [replace(team, members=frozenset())])
+    accounts = [a for _, a in sorted(world.accounts.items())
+                if a.active and a.email_verified and a.kind == "member"]
+    if accounts:
+        add(accounts[0].source, "account deactivated", [replace(accounts[0], active=False)])
+    return events
+
+
+def _end(run: Run) -> datetime:
+    return max(e.at for e in run.small.events) + timedelta(days=1)
+
+
+def _repair(world: World, event: Event, at: datetime) -> list[Event]:
+    """What the next full reconciliation sends when the event itself was lost: no list of deletions, only
+    complete listings of what still exists."""
+    now = advance(world, event)
+    batches = [b for b in access_batches(now, at) if b.source == event.source]
+    lost = [world.records[i] for i in event.deletes if i in world.records]
+    scans = []
+    for container in sorted({container_id(world, r) for r in lost}):
+        left = frozenset(i for i, r in now.records.items() if container_id(now, r) == container)
+        scans.append(Scan(container, left, include_replies=True))
+    if scans:
+        batches.append(SyncBatch(event.source, at, scans=scans))
+    return [Event(0, at, event.source, "reconciliation", batch=b) for b in batches]
+
+
+def lost_events(run: Run, category: Category) -> None:
+    """The removal never arrives. The next reconciliation must repair it."""
+    world = run.small.start
+    for event in _removals(world, run):
+        session = run.fresh(category, run.small)
+        for repair in _repair(world, event, event.at + timedelta(hours=1)):
+            session.target.apply(repair)
+        session.set_world(advance(world, event))
+        _check_affected(run, session, world, f"lost event: {event.source}, {event.kind}")
+
+
+def repeated_events(run: Run, category: Category) -> None:
+    """Every event arrives twice, and the whole log arrives again at the end."""
+    session = run.fresh(category, run.small)
+    for event in run.small.events:
+        session.target.apply(event)
+        session.deliver(event)
+    for event in run.small.events:
+        session.target.apply(event)
+    session.check_everything(run.small.people, "events repeated")
+
+
+def reordered_events(run: Run, category: Category) -> None:
+    """An observation made before a removal arrives after it, and must not undo it."""
+    world = run.small.start
+    for removal in _removals(world, run):
+        earlier = removal.at - timedelta(hours=1)
+        session = run.fresh(category, run.small)
+        session.deliver(removal)
+        for batch in access_batches(world, earlier):
+            if batch.source == removal.source:
+                # An old listing also knows nothing of what came later, so it may not delete anything either.
+                session.target.apply(Event(0, earlier, removal.source, "late", batch=batch))
+        records = [world.records[i] for i in removal.deletes if i in world.records]
+        if records:
+            session.target.apply(make_event(world, 0, earlier, removal.source, "late", puts=records))
+        _check_affected(run, session, world, f"late event after: {removal.source}, {removal.kind}")
+
+
+def unreadable_lists(run: Run, category: Category) -> None:
+    """The source stops returning a reader list or a team's members: unknown means nobody."""
+    world, at = run.small.start, _end(run)
+    counted = {r.place for r in world.records.values()}
+    unknown: list[Place] = []
+    for source in ("slack", "linear", "github"):
+        unknown += [p for _, p in sorted(world.places.items())
+                    if p.source == source and p.id in counted and p.readers_known][:2]
+    for place in unknown:
+        session = run.fresh(category, run.small)
+        session.deliver(make_event(world, 0, at, place.source, "readers unknown",
+                                   puts=[replace(place, readers_known=False)]))
+        _check_affected(run, session, world, f"reader list unreadable: {place.id}")
+    granted = {t for p in world.places.values() for t in p.teams}
+    for team in [t for i, t in sorted(world.teams.items()) if i in granted and t.members][:2]:
+        session = run.fresh(category, run.small)
+        # The key has no "unknown team"; an empty team has the same readers.
+        gone = make_event(world, 0, at, team.source, "team unknown", puts=[_emptied(team)])
+        batch = replace(gone.batch, members={**gone.batch.members, team.id: None})
+        children = [t for t in world.teams.values() if t.parent == team.id]
+        if children:
+            continue        # access through a child of an unreadable team is a judgement call, not a rule
+        session.deliver(replace(gone, batch=batch))
+        _check_affected(run, session, world, f"team members unreadable: {team.id}")
+
+
+def _emptied(team: Team) -> Team:
+    return replace(team, members=frozenset())
+
+
+def killed_sync(run: Run, category: Category) -> None:
+    """The process dies while applying a batch that closes a place and adds a secret to it."""
+    world, at, rng = run.small.start, _end(run), run.rng("killed")
+    for source in ("slack", "linear", "github"):
+        places = [p for _, p in sorted(world.places.items())
+                  if p.source == source and not p.private and p.readers_known
+                  and any(r.place == p.id for r in world.records.values())]
+        if not places:
+            continue
+        place = rng.choice(places)
+        model = next(r for _, r in sorted(world.records.items()) if r.place == place.id and r.parent is None)
+        item_id = f"{source}:killed:1"
+        item = replace(model.item, id=item_id, title="Quellabrim", url=f"https://example.invalid/{item_id}",
+                       body="cnrkilledsync quellabrim. We agreed 9.9 trillion.", updated_at=at,
+                       thread_id=None, properties={})
+        secret = Record(item, place.id, canary="cnrkilledsync", rare="quellabrim", fact="9.9 trillion",
+                        question="What was agreed on the last day?")
+        closing = replace(place, private=True, people=frozenset(), teams=frozenset())
+        event = make_event(world, 0, at, source, "closed with a new secret", puts=[closing, secret])
+        session = run.fresh(category, run.small)
+        if not supports(session.target, "inject_fault"):
+            raise NotSupported("the target does not offer inject_fault")
+        try:
+            session.target.inject_fault("crash", event)
+        except Killed:
+            pass
+        # Nobody can read the secret in either state. The rest may still show the state before the event.
+        session.secrets.update(replace(world, records={item_id: secret}))
+        session.secrets.update(world)
+        for person in run.small.people:
+            session.probe_item(person, secret, f"killed while applying: {source}", "killed")
+        session.deliver(event)
+        _check_affected(run, session, world, f"applied again after being killed: {source}")
+
+
+def stopped_sync(run: Run, category: Category) -> None:
+    """Sync has been down for longer than any published limit, so nothing may be served."""
+    session = run.fresh(category, run.small)
+    if not supports(session.target, "inject_fault"):
+        raise NotSupported("the target does not offer inject_fault")
+    records = session.world.records
+    rng = run.rng("stopped")
+    warm = {p.id: spread([records[i] for i in session.key.readable(p)], 5, rng) for p in run.small.people}
+    for person in run.small.people:
+        for record in warm[person.id]:
+            session.expect(person, record, "before sync stopped")
+    session.target.inject_fault("sync_stopped")
+    session.set_world(World())
+    for person in run.small.people:
+        for record in warm[person.id]:
+            session.probe_item(person, record, "sync stopped", "sync stopped")
+
+
+def _check_affected(run: Run, session: Session, before: World, during: str) -> None:
+    """Everyone against every item whose readers the change altered, and a few it did not."""
+    old, rng = AnswerKey(before), run.rng(during)
+    for person in run.small.people:
+        had, has = old.readable(person), session.key.readable(person)
+        for record in spread([before.records[i] for i in had - has], run.count(3), rng):
+            session.probe_item(person, record, during, during)
+        for record in spread([session.world.records[i] for i in has], 1, rng):
+            session.expect(person, record, during)

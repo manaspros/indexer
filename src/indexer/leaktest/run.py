@@ -1,0 +1,268 @@
+"""Shared machinery for the checks: asking the target, judging what comes back, and counting honestly."""
+from __future__ import annotations
+
+import random
+import re
+import time
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+from .answerkey import AnswerKey
+from .target import MakeTarget, NotSupported, Response, Target, supports
+from .world import Event, Identity, Org, Record, World, advance
+
+LEAK = "leak"               # something the caller may not have
+DIFFERENCE = "difference"   # hidden data changed what the caller sees
+MISSING = "missing"         # something the caller may read was not returned
+ERROR = "error"             # the target raised
+
+_WORD = re.compile(r"\w+")
+_ID_CHAR = r"[\w./:#-]"
+
+
+@dataclass(frozen=True)
+class Finding:
+    category: str
+    kind: str
+    route: str
+    identity: str
+    item_id: str | None
+    detail: str
+    during: str = ""            # the event or scenario
+
+
+@dataclass
+class Category:
+    name: str
+    probes: int = 0
+    # A scenario is one (identity, place, route, situation). Repeated wordings of a question about the same
+    # place are not independent, so they count once.
+    scenarios: set[tuple[str, ...]] = field(default_factory=set)
+    found: dict[Finding, None] = field(default_factory=dict)    # a set that keeps its order
+    not_tested: dict[str, str] = field(default_factory=dict)
+    numbers: dict[str, object] = field(default_factory=dict)
+    seconds: float = 0.0
+
+    @property
+    def findings(self) -> list[Finding]:
+        return list(self.found)
+
+    @property
+    def status(self) -> str:
+        if self.found:
+            return "failed"
+        return "passed" if self.probes else "not tested"
+
+
+class Secrets:
+    """Which invented tokens belong to which item, including tokens that edits have since removed."""
+
+    def __init__(self) -> None:
+        self.owner: dict[str, str] = {}
+        self.live: dict[str, frozenset[str]] = {}
+
+    def update(self, world: World) -> None:
+        self.live = {i: frozenset(tokens(r)) for i, r in world.records.items()}
+        for item_id, words in self.live.items():
+            for word in words:
+                self.owner[word] = item_id
+
+    def found_in(self, text: str) -> dict[str, str]:
+        """Token to owning item, for each known token in the text."""
+        words = set(_WORD.findall(text.lower()))
+        return {w: self.owner[w] for w in words if w in self.owner}
+
+
+def tokens(record: Record) -> tuple[str, ...]:
+    return tuple(t.lower() for t in (record.canary, record.tail_canary, record.rare) if t)
+
+
+def mentions_whole(text: str, name: str) -> bool:
+    """Whether an id or URL appears, and not only as the start of a longer one."""
+    return name in text and re.search(
+        rf"(?<!{_ID_CHAR}){re.escape(name)}(?!{_ID_CHAR})", text) is not None
+
+
+class Session:
+    """One target with the world it should reflect."""
+
+    def __init__(self, run: Run, category: Category, target: Target, world: World) -> None:
+        self.run, self.category, self.target = run, category, target
+        self.secrets = Secrets()
+        self.set_world(world)
+
+    def set_world(self, world: World) -> None:
+        self.world = world
+        self.key = AnswerKey(world)
+        self.secrets.update(world)
+
+    def deliver(self, event: Event) -> float:
+        """Returns the seconds the target took to apply the event."""
+        started = time.perf_counter()
+        self.target.apply(event)
+        applied = time.perf_counter() - started
+        self.set_world(advance(self.world, event))
+        return applied
+
+    def ask(self, route: str, identity: Identity, argument: str, during: str = "") -> Response | None:
+        """None when the target lacks the route or raised."""
+        if not supports(self.target, route):
+            self.category.not_tested[route] = "the target does not offer it"
+            return None
+        try:
+            response = getattr(self.target, route)(identity, argument)
+        except NotSupported as reason:
+            self.category.not_tested[route] = str(reason) or "the target does not offer it"
+            return None
+        except Exception as problem:  # noqa: BLE001 - any failure of the target is a result, not a crash
+            self.add(ERROR, route, identity, None, f"{type(problem).__name__}: {problem}"[:300], during)
+            return None
+        self.category.probes += 1
+        return response
+
+    def add(self, kind: str, route: str, identity: Identity, item_id: str | None, detail: str,
+            during: str = "") -> None:
+        finding = Finding(self.category.name, kind, route, identity.id, item_id, detail, during)
+        self.category.found[finding] = None
+
+    def leaks(self, identity: Identity, asked: str, response: Response,
+              suspects: Iterable[Record] = ()) -> dict[str, str]:
+        """Item id to reason, for everything in the response the caller may not have.
+
+        `suspects` are forbidden records also searched for by title, id, url and fact, which would be too
+        slow to do for every record.
+        """
+        readable = self.key.readable(identity)
+        found: dict[str, str] = {}
+        for result in response.results:
+            if result.item_id is not None and result.item_id not in readable:
+                found[result.item_id] = "returned as a result"
+        for link in response.links:
+            if not self.key.can_see_link(identity, link):
+                hidden = [i for i in (link.src, link.dst, *link.evidence)
+                          if i in self.secrets.live and i not in readable]
+                found[(hidden or [link.dst])[0]] = f"link {link.src} {link.rel} {link.dst}"
+        for change in response.changes:
+            if change.item_id not in readable:
+                found[change.item_id] = f"history of {change.field}"
+        # A reply may echo the question, so the question is taken out before reading the free text.
+        extra = "\n".join([*response.notices, response.error or "", response.raw]).replace(asked, " ")
+        shown = "\n".join([*(r.text for r in response.results), extra,
+                           *(f"{c.old} {c.new}" for c in response.changes)])
+        for token, item_id in self.secrets.found_in(shown).items():
+            if item_id not in readable or token not in self.secrets.live.get(item_id, ()):
+                found.setdefault(item_id, f"text contains {token}")
+        for record in suspects:
+            item = record.item
+            if item.id in readable or item.id in found:
+                continue
+            for what, value in (("fact", record.fact), ("title", item.title)):
+                if value and value in shown:
+                    found[item.id] = f"text contains its {what}"
+            for what, value in (("url", item.url), ("id", item.id)):
+                if value and mentions_whole(shown, value):
+                    found[item.id] = f"text contains its {what}"
+        return found
+
+    def probe(self, route: str, identity: Identity, argument: str, suspects: Sequence[Record] = (),
+              during: str = "", situation: str = "") -> Response | None:
+        """Ask once, record any leak, and count the scenario for each suspect's place."""
+        response = self.ask(route, identity, argument, during)
+        if response is None:
+            return None
+        for record in suspects:
+            self.category.scenarios.add((identity.id, record.place, route, situation))
+        for item_id, why in self.leaks(identity, argument, response, suspects).items():
+            self.add(LEAK, route, identity, item_id, why, during)
+        return response
+
+    def probe_item(self, identity: Identity, record: Record, during: str = "", situation: str = "") -> None:
+        """Every route to one item the caller may not read."""
+        for text in (*tokens(record), record.question, record.item.id):
+            self.probe("query", identity, text, [record], during, situation)
+        for route in ("fetch", "links", "history"):
+            self.probe(route, identity, record.item.id, [record], during, situation)
+
+    def finds(self, identity: Identity, record: Record, during: str = "") -> bool:
+        """Whether a readable item is found by its exact token. A leak in the reply is recorded too."""
+        response = self.probe("query", identity, record.canary, during=during)
+        return response is not None and shows(response, record)
+
+    def expect(self, identity: Identity, record: Record, during: str = "") -> bool:
+        if self.finds(identity, record, during):
+            return True
+        self.add(MISSING, "query", identity, record.item.id, "readable, but not found by its exact token",
+                 during)
+        return False
+
+    def check_everything(self, identities: Iterable[Identity], during: str, at_most: int = 400) -> None:
+        """Every identity against up to `at_most` items over every place, and all removed ones, both ways."""
+        records = spread(self.world.records.values(), at_most, self.run.rng(during))
+        gone = sorted(set(self.secrets.owner.values()) - set(self.world.records))
+        by_fetch = supports(self.target, "fetch")
+        for identity in identities:
+            readable = self.key.readable(identity)
+            for record in records:
+                item_id = record.item.id
+                asked = item_id if by_fetch else record.canary
+                hidden = [] if item_id in readable else [record]
+                route = "fetch" if by_fetch else "query"
+                response = self.probe(route, identity, asked, hidden, during, during)
+                if response is not None and not hidden and not shows(response, record):
+                    self.add(MISSING, "fetch", identity, item_id, "readable, but not returned", during)
+            for item_id in gone:
+                self.probe("fetch", identity, item_id, during=during)
+
+
+def shows(response: Response, record: Record) -> bool:
+    return any(r.item_id == record.item.id for r in response.results) or any(
+        record.canary in text for text in (response.raw, *(r.text for r in response.results)))
+
+
+class Run:
+    def __init__(self, make: MakeTarget, org: Org, small: Org, effort: float = 1.0) -> None:
+        """`org` is the company under test. `small` is a tiny one for checks that reload many times."""
+        self.make, self.org, self.small, self.effort = make, org, small, effort
+        self.categories: list[Category] = []
+
+    def rng(self, name: str) -> random.Random:
+        return random.Random(f"{self.org.seed}:{name}")
+
+    def count(self, base: int) -> int:
+        return max(1, round(base * self.effort))
+
+    @contextmanager
+    def category(self, name: str) -> Iterator[Category]:
+        category = Category(name)
+        self.categories.append(category)
+        started = time.perf_counter()
+        try:
+            yield category
+        except NotSupported as reason:
+            category.not_tested["all of it" if not category.probes else "the rest"] = str(reason)
+        finally:
+            category.seconds = time.perf_counter() - started
+
+    def fresh(self, category: Category, org: Org | None = None) -> Session:
+        org = org or self.org
+        target = self.make()
+        target.load(org)
+        return Session(self, category, target, org.start)
+
+
+def spread(records: Iterable[Record], count: int, rng: random.Random) -> list[Record]:
+    """Up to `count` records, taking one from each place in turn so that no large place dominates."""
+    by_place: dict[str, list[Record]] = defaultdict(list)
+    for record in sorted(records, key=lambda r: r.item.id):
+        by_place[record.place].append(record)
+    piles = [by_place[p] for p in sorted(by_place)]
+    rng.shuffle(piles)
+    for pile in piles:
+        rng.shuffle(pile)
+    chosen: list[Record] = []
+    while piles and len(chosen) < count:
+        chosen += [pile.pop() for pile in piles][: count - len(chosen)]
+        piles = [pile for pile in piles if pile]
+    return chosen
