@@ -4,6 +4,7 @@ from __future__ import annotations
 import random
 import re
 import time
+import traceback
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -18,6 +19,8 @@ LEAK = "leak"               # something the caller may not have
 DIFFERENCE = "difference"   # hidden data changed what the caller sees
 MISSING = "missing"         # something the caller may read was not returned
 ERROR = "error"             # the target raised
+
+REFUSED = "refusals because an email changed hands"
 
 _WORD = re.compile(r"\w+")
 _ID_CHAR = r"[\w./:#-]"
@@ -55,6 +58,12 @@ class Category:
         if self.found:
             return "failed"
         return "passed" if self.probes else "not tested"
+
+    def crashed(self, problem: Exception, during: str = "") -> None:
+        where = traceback.extract_tb(problem.__traceback__)[-1]
+        detail = f"stopped by {type(problem).__name__}: {problem}"[:300]
+        detail += f" ({where.name}, line {where.lineno})"
+        self.found[Finding(self.name, ERROR, "apply", "none", None, detail, during)] = None
 
 
 class Secrets:
@@ -131,8 +140,16 @@ class Session:
 
     def add(self, kind: str, route: str, identity: Identity, item_id: str | None, detail: str,
             during: str = "") -> None:
+        if kind == MISSING and self.email_changed_hands(identity):
+            self.category.numbers[REFUSED] = int(str(self.category.numbers.get(REFUSED, 0))) + 1
+            return
         finding = Finding(self.category.name, kind, route, identity.id, item_id, detail, during)
         self.category.found[finding] = None
+
+    def email_changed_hands(self, identity: Identity) -> bool:
+        """SPEC.md lets a product refuse to join accounts by such an email."""
+        held = [a for a in self.world.accounts.values() if a.email == identity.email]
+        return any(a.source == b.source and a.active and not b.active for a in held for b in held)
 
     def leaks(self, identity: Identity, asked: str, response: Response,
               suspects: Iterable[Record] = ()) -> dict[str, str]:
@@ -235,6 +252,7 @@ class Run:
         """`org` is the company under test. `small` is a tiny one for checks that reload many times."""
         self.make, self.org, self.small, self.effort = make, org, small, effort
         self.categories: list[Category] = []
+        self._latest: Target | None = None
 
     def rng(self, name: str) -> random.Random:
         return random.Random(f"{self.org.seed}:{name}")
@@ -251,14 +269,24 @@ class Run:
             yield category
         except NotSupported as reason:
             category.not_tested["all of it" if not category.probes else "the rest"] = str(reason)
+        except Exception as problem:  # noqa: BLE001 - one broken category must not hide the others
+            category.crashed(problem)
         finally:
             category.seconds = time.perf_counter() - started
 
     def fresh(self, category: Category, org: Org | None = None) -> Session:
+        """A newly loaded target. The one made before it is closed, so use them one after another."""
         org = org or self.org
         target = self.make()
         target.load(org)
+        self.close()
+        self._latest = target
         return Session(self, category, target, org.start)
+
+    def close(self) -> None:
+        if self._latest is not None and supports(self._latest, "close"):
+            self._latest.close()  # type: ignore[attr-defined]
+        self._latest = None
 
 
 def spread(records: Iterable[Record], count: int, rng: random.Random) -> list[Record]:

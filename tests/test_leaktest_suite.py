@@ -32,6 +32,7 @@ CAUGHT_BY = {
     "hidden_count": "side channels",
     "soft_delete": "revocation",
     "late_reopen": "failures",
+    "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",
     "ignored_admin": "agent grants",
@@ -90,6 +91,17 @@ def test_a_crashing_target_fails_and_does_not_stop_the_run():
 
     found = run(Crashing, "direct access")
     assert {f.kind for f in found["direct access"].findings} == {"error"}
+
+
+def test_a_target_that_fails_to_apply_an_event_fails_and_the_rest_still_runs():
+    class Stuck(ReferenceTarget):
+        def apply(self, event):
+            raise OSError("disk full")
+
+    found = run(Stuck, "revocation", "failures", "usefulness")
+    assert "disk full" in found["revocation"].findings[0].detail
+    assert found["failures"].status == "failed"
+    assert found["usefulness"].status == "passed"
 
 
 def test_zero_leaks_is_stated_as_a_bound_from_distinct_scenarios():

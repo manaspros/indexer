@@ -70,6 +70,8 @@ class Target(Protocol):
         """Set the administrator's exclusions. Called before load."""
         ...
 
+    def close(self) -> None: ...
+
 
 MakeTarget = Callable[[], Target]       # a fresh, empty target; twin worlds need two at once
 

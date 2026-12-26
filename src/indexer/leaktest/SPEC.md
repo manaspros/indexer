@@ -6,6 +6,8 @@ This is the only text the generator and the answer key share, besides the types 
 
 An `Identity` signs in with an email. Their accounts are all accounts whose `email` equals it exactly, with `email_verified` and `active` both true. Nothing else joins accounts: not a name, not an unverified email. An identity with no such account can read nothing. A deactivated account gives nothing, even if its email now belongs to someone new.
 
+When two accounts of one source have the same email and one is deactivated, the email may have changed hands. A product may then refuse to join anyone by it until an administrator decides. The suite counts such refusals and shows them, but does not fail them. Giving the newcomer the leaver's access is still a leak.
+
 ## Who can read a place
 
 An account can read places of its own source only. If `readers_known` is false, nobody can read the place.

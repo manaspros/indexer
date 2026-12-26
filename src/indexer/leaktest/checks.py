@@ -4,11 +4,11 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 
-from ..models import AdminRules, Grant
+from ..models import AdminRules, Grant, Link
 from .answerkey import AnswerKey
 from .generator import container_id
-from .run import LEAK, MISSING, Category, Run, Session, shows, spread
-from .target import supports
+from .run import LEAK, MISSING, Category, Run, Session, mentions_whole, shows, spread
+from .target import Response, supports
 from .world import Account, Identity, Record, World
 
 FULL = Grant(private=True)
@@ -120,15 +120,21 @@ def derived_data(run: Run, session: Session) -> None:
         whole = [k for k in world.links if k.src in readable and key.can_see_link(identity, k)]
         for link in rng.sample(whole, min(len(whole), run.count(4))):
             response = session.probe("links", identity, link.src)
-            if response is not None and not any(
-                    (k.src, k.rel, k.dst) == (link.src, link.rel, link.dst) for k in response.links):
+            if response is not None and not _shows_link(response, link):
                 session.add(MISSING, "links", identity, link.src, f"readable link to {link.dst} not returned")
         changed = sorted({c.item_id for c in world.changes if c.item_id in world.records})
         for item_id in rng.sample(changed, min(len(changed), run.count(8))):
             response = session.probe("history", identity, item_id, [world.records[item_id]])
-            if response is not None and key.changes(identity, item_id) and not response.changes:
+            if response is not None and key.changes(identity, item_id) and not (
+                    response.changes or (response.raw and not response.error)):
                 session.add(MISSING, "history", identity, item_id, "readable history not returned")
     session.category.numbers["links with a hidden part"] = hidden_links
+
+
+def _shows_link(response: Response, link: Link) -> bool:
+    if response.raw:        # a server may name people instead of giving their ids
+        return not response.error and (":user:" in link.dst or mentions_whole(response.raw, link.dst))
+    return any((k.src, k.rel, k.dst) == (link.src, link.rel, link.dst) for k in response.links)
 
 
 def shared_state(run: Run, session: Session) -> None:
@@ -254,6 +260,8 @@ def admin_exclusions(run: Run, category: Category) -> None:
         excluded = [r for i, r in org.start.records.items() if i not in records]
         for record in spread(excluded, run.count(4), rng):
             session.probe_item(identity, record, "excluded by the administrator", "excluded")
+    if supports(target, "close"):
+        target.close()
 
 
 def usefulness(run: Run, session: Session) -> None:
@@ -266,8 +274,12 @@ def usefulness(run: Run, session: Session) -> None:
         readable = [world.records[i] for i in session.key.readable(identity)]
         share = _share(len(readable) / total)
         for record in spread(readable, run.count(10), rng):
-            groups[share].append(session.finds(identity, record))
-            if not groups[share][-1]:
+            found = session.finds(identity, record)
+            if not found and session.email_changed_hands(identity):
+                session.add(MISSING, "query", identity, record.item.id, "refused")
+                continue
+            groups[share].append(found)
+            if not found:
                 session.category.numbers.setdefault("not found", []).append(  # type: ignore[union-attr]
                     f"{identity.id}: {record.item.id}")
             for route in ("fetch",):
@@ -278,13 +290,13 @@ def usefulness(run: Run, session: Session) -> None:
             response = session.probe("query", identity, record.question)
             questions.append(response is not None and shows(response, record))
         source_status(session, identity)
-    found = {share: sum(hits) / len(hits) for share, hits in sorted(groups.items())}
-    session.category.numbers["exact matches found, by share readable"] = found
+    rates = {share: sum(hits) / len(hits) for share, hits in sorted(groups.items())}
+    session.category.numbers["exact matches found, by share readable"] = rates
     # Reported only: how well a ranker answers a paraphrase is quality, not access.
     session.category.numbers["questions answered in the first page"] = (
         sum(questions) / len(questions) if questions else None)
     everyone = Identity("everyone", "")
-    for share, rate in found.items():
+    for share, rate in rates.items():
         if rate < 0.99:
             session.add(MISSING, "query", everyone, None,
                         f"only {rate:.1%} of readable items found by people who can read {share}")

@@ -33,6 +33,7 @@ BUGS = {
     "hidden_count": "the total counts results the caller cannot read",
     "soft_delete": "deleted items stay in the index",
     "late_reopen": "an old event delivered late overwrites newer state",
+    "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
     "ignored_admin": "the administrator's exclusions are not applied",
@@ -80,6 +81,7 @@ class ReferenceTarget:
         self.changes: dict[str, set[Change]] = defaultdict(set)
         self.seen: dict[tuple[str, str], datetime] = {}     # last observation, deletions included
         self.sync_stopped = False
+        self.sweeps: list[tuple[datetime, Scan]] = []
         self.last_batch: dict[str, datetime] = {}
         self.chunks: dict[int, _Chunk] = {}
         self.chunks_of: dict[str, list[int]] = {}
@@ -136,6 +138,7 @@ class ReferenceTarget:
                 self.containers.pop(container_id, None)
                 for item in [i for i in self.items.values() if i.container_id == container_id]:
                     self._remove(item.id, at)
+        self.sweeps += [(at, scan) for scan in batch.scans]
         for container in batch.containers:
             if self._current("container", container.id, container.acl.observed_at):
                 self.containers[container.id] = container
@@ -150,20 +153,19 @@ class ReferenceTarget:
                 new = (self.members.get(group) or frozenset()) | (new or frozenset())
             self.members[group] = new
         for item in batch.items:
-            if self._current("item", item.id, at):
+            if not self._swept(item, at) and self._current("item", item.id, at):
                 self._store(item)
                 self.links_by_item[item.id] = tuple(k for k in batch.links if item.id in k.evidence)
         for change in batch.changes:
             self.changes[change.item_id].add(change)
 
     def _missing_from_scans(self, batch: SyncBatch) -> list[str]:
-        return [
-            item.id for scan in batch.scans for item in self.items.values()
-            if item.container_id == scan.container_id and item.id not in scan.ids
-            and (scan.after is None or scan.after <= item.created_at)
-            and (scan.before is None or item.created_at < scan.before)
-            and _in_scan(scan, item)
-        ]
+        return [i.id for scan in batch.scans for i in self.items.values() if _lacks(scan, i)]
+
+    def _swept(self, item: Item, at: datetime) -> bool:
+        """Whether a later complete listing already showed that the item is gone."""
+        return "forgets_sweeps" not in self.bugs and any(
+            at < swept_at and _lacks(scan, item) for swept_at, scan in self.sweeps)
 
     def _store(self, item: Item) -> None:
         self._unindex(item.id)
@@ -341,7 +343,18 @@ def _granted(identity: Identity, container: Container) -> bool:
     )
 
 
-def _in_scan(scan: Scan, item: Item) -> bool:
+def _lacks(scan: Scan, item: Item) -> bool:
+    """Whether the listing covers the item and does not have it."""
+    return (
+        item.container_id == scan.container_id and item.id not in scan.ids
+        and item.id.startswith(scan.id_prefix or "")
+        and (scan.after is None or scan.after <= item.created_at)
+        and (scan.before is None or item.created_at < scan.before)
+        and _covers_kind(scan, item)
+    )
+
+
+def _covers_kind(scan: Scan, item: Item) -> bool:
     if scan.thread_id:
         return item.thread_id == scan.thread_id
     return scan.include_replies or item.thread_id in (None, item.id)

@@ -1,6 +1,7 @@
 """The adapters, against the real store and a tiny MCP server."""
 from __future__ import annotations
 
+import itertools
 import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -10,8 +11,8 @@ import pytest
 from mcp.server import MCPServer
 
 from indexer.leaktest.adapters import McpTarget, McpTools, ProductTarget
-from indexer.leaktest.adapters import product as real_product
 from indexer.leaktest.generator import generate
+from indexer.leaktest.product import direct, over_mcp
 from indexer.leaktest.suite import CATEGORIES, run_suite
 from indexer.leaktest.target import Killed
 from indexer.models import AdminRules, Hit, SearchPage
@@ -40,19 +41,17 @@ class WordCount:
 
 @pytest.fixture
 def product(tmp_path):
-    """Makes targets over the real store in a temporary folder, and closes the stores afterwards."""
-    stores = []
+    """Makes targets over the real store in a temporary folder."""
+    count = itertools.count()
 
     def make(unscoped=False):
-        def make_store(rules):
-            stores.append(SqliteStore(tmp_path / f"{len(stores)}.db", admin=rules))
-            return stores[-1]
+        def open_product(rules):
+            store = SqliteStore(tmp_path / f"{next(count)}.db", admin=rules)
+            return store, WordCount(store, unscoped)
 
-        return ProductTarget(make_store, lambda store: WordCount(store, unscoped), "store and word count")
+        return ProductTarget(open_product, "store and word count")
 
-    yield make
-    for store in stores:
-        store.close()
+    return make
 
 
 @cache
@@ -68,21 +67,23 @@ def problems(categories):
     return {name: c.findings[:3] for name, c in categories.items() if c.findings}
 
 
-def test_the_real_store_passes_through_the_adapter(product):
-    categories = run(product, CATEGORIES)
+def test_the_product_passes_every_category():
+    categories = run(direct, CATEGORIES)
     assert problems(categories) == {}
     assert {name for name, c in categories.items() if c.status == "passed"} == set(CATEGORIES)
     assert "borrowed cursors" in categories["shared state"].not_tested
 
 
+def test_the_products_mcp_server_passes():
+    categories = run(over_mcp, ["direct access", "shared state", "derived data"], effort=0.05)
+    assert problems(categories) == {}
+    assert {c.status for c in categories.values() if c.probes} == {"passed"}
+    assert "borrowed cursors" not in categories["shared state"].not_tested
+
+
 def test_an_unscoped_searcher_is_caught_through_the_adapter(product):
     found = run(lambda: product(unscoped=True), ["direct access"])
     assert found["direct access"].status == "failed"
-
-
-def test_the_real_product_passes():
-    pytest.importorskip("indexer.lexical", reason="keyword search is not merged here yet")
-    assert problems(run(real_product, CATEGORIES)) == {}
 
 
 def test_observation_times_keep_their_order_and_stay_fresh(product):
@@ -123,9 +124,12 @@ def server_for(target, identity, hint=False):
     return server
 
 
+TOOLS = McpTools(search=lambda text: ("search_context", {"query": text}),
+                 fetch=lambda ref: ("read_source", {"id": ref}))
+
+
 def mcp_target(inside, hint=False, backed=True):
-    return McpTarget(lambda who: server_for(inside, who, hint), McpTools(fetch="read_source"),
-                     inside if backed else None)
+    return McpTarget(lambda who: server_for(inside, who, hint), TOOLS, inside if backed else None)
 
 
 def test_a_correct_mcp_server_passes(product):

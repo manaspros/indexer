@@ -5,15 +5,12 @@ import asyncio
 import json
 import queue
 import re
-import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from mcp import Client
 
@@ -27,21 +24,31 @@ from .world import Event, Identity, Org, Record
 # squeezed into the minutes before the run, in the same order.
 SQUEEZED_INTO = timedelta(minutes=20)
 LATER_THAN_ANY_LIMIT = timedelta(days=30)
+_STARTED = datetime.now(UTC)
+_REUSE_FOR = timedelta(minutes=25)
+
+
+def _start_of_time() -> datetime:
+    """Where the squeezed times begin. The same for a while, so that twin worlds show equal sync times."""
+    global _STARTED
+    if datetime.now(UTC) - _STARTED > _REUSE_FOR:
+        _STARTED = datetime.now(UTC)
+    return _STARTED - SQUEEZED_INTO
 
 
 class ProductTarget:
     """The product in process, through ports.Store and ports.Searcher.
 
-    `make_store` gets the administrator's rules and returns an empty store. `make_searcher` gets that store.
+    `open_product` gets the administrator's rules and returns an empty store with its searcher.
     """
 
-    def __init__(self, make_store: Callable[[AdminRules], Store], make_searcher: Callable[[Store], Searcher],
+    def __init__(self, open_product: Callable[[AdminRules], tuple[Store, Searcher]],
                  name: str = "indexer") -> None:
         self.name = name
-        self.make_store, self.make_searcher = make_store, make_searcher
+        self.open_product = open_product
         self.rules = AdminRules()
         self.applied: list[SyncBatch] = []
-        self.folder: tempfile.TemporaryDirectory[str] | None = None
+        self.store: Store | None = None
 
     def exclude(self, rules: AdminRules) -> None:
         self.rules = rules
@@ -52,20 +59,24 @@ class ProductTarget:
         # Scenarios add events up to a few days after the log ends.
         self.span = max(times) - self.first + timedelta(days=7)
         self.applied = []
-        self._open(datetime.now(UTC) - SQUEEZED_INTO)
+        self._open(_start_of_time())
         for batch in org.batches:
             self._apply(batch)
         self._record_syncs()
 
     def _record_syncs(self) -> None:
-        if hasattr(self.store, "record_sync"):
-            for source in sorted({b.source for b in self.applied}):
-                self.store.record_sync(source, self.base)
+        for source in sorted({b.source for b in self.applied}):
+            self.store.record_sync(source, self.base)
 
     def _open(self, base: datetime) -> None:
+        self.close()
         self.base = base
-        self.store = self.make_store(self.rules)
-        self.searcher = self.make_searcher(self.store)
+        self.store, self.searcher = self.open_product(self.rules)
+
+    def close(self) -> None:
+        if self.store is not None and hasattr(self.store, "close"):
+            self.store.close()
+        self.store = None
 
     def _time(self, at: datetime) -> datetime:
         return self.base + (at - self.first) / self.span * SQUEEZED_INTO
@@ -106,6 +117,8 @@ class ProductTarget:
         return self.store.resolve_scope(Caller(person, grant, identity.session_sources))
 
     def query(self, identity: Identity, text: str) -> Response:
+        if not text.strip():
+            return Response(error="empty question")     # SearchPipeline refuses these for everyone alike
         scope = self._scope(identity)
         if scope is None:
             return Response(total=0)
@@ -137,29 +150,9 @@ class ProductTarget:
         return Response(changes=tuple(sorted(self.store.changes(scope, item_id), key=repr)) if scope else ())
 
     def sync_status(self, identity: Identity) -> dict[str, str]:
-        if not hasattr(self.store, "record_sync"):
-            raise NotSupported("the store does not have record_sync yet")
         scope = self._scope(identity)
         times = self.store.freshness(scope) if scope else {}
-        return {source: f"{(at - self.base).total_seconds():.3f} s after load began"
-                for source, at in sorted(times.items())}
-
-
-def product() -> ProductTarget:
-    """Our product with keyword search only: --target indexer.leaktest.adapters:product"""
-    from ..lexical import ScopedBM25
-    from ..rank import SearchPipeline
-    from ..store import SqliteStore
-
-    folder = tempfile.TemporaryDirectory(prefix="leaktest-", ignore_cleanup_errors=True)
-    lexical = ScopedBM25()
-
-    def make_store(rules: AdminRules) -> Store:
-        return SqliteStore(Path(folder.name) / f"{uuid4().hex}.db", indexes=[lexical], admin=rules)
-
-    target = ProductTarget(make_store, lambda store: SearchPipeline(store, lexical))
-    target.folder = folder      # deleted with the target
-    return target
+        return {source: at.isoformat() for source, at in sorted(times.items())}
 
 
 class _DiesWhenRead(list):
@@ -171,35 +164,37 @@ class _DiesWhenRead(list):
             raise Killed("while reading items")
 
 
+Call = tuple[str, dict[str, Any]]      # a tool's name and its arguments
+
+
 @dataclass(frozen=True)
 class McpTools:
-    """The names a server gives its tools and arguments. Leave out what it does not have."""
-    search: str = "search_context"
-    search_argument: str = "query"
-    fetch: str | None = None
-    fetch_argument: str = "id"
-    links: str | None = None
-    history: str | None = None
-    extra: tuple[tuple[str, Any], ...] = ()     # further arguments for the search tool
+    """How to ask one server each kind of question. Leave out what it does not offer."""
+    search: Callable[[str], Call]
+    fetch: Callable[[str], Call] | None = None
+    links: Callable[[str], Call] | None = None
+    history: Callable[[str], Call] | None = None
+    next_page: Callable[[str], Call] | None = None
+    cursor: str | None = None       # pattern for what a search reply returns and next_page takes back
+    status: Callable[[Any], dict[str, str]] | None = None   # source status in a structured search reply
+    ignore: str | None = None       # pattern for the parts of a reply that are random
 
 
 class McpTarget:
     """Any MCP server, judged by the text it sends back.
 
-    `connect` returns what mcp.Client accepts (a URL, a transport or an in-process server), signed in as
-    that identity. `backing` loads the company and applies events: usually a ProductTarget sharing the
-    server's store, or a seeder for another product. Without one, load the company beforehand; checks that
-    need events are then reported as not tested.
+    `connect` returns what mcp.Client accepts (a URL, a transport or an in-process server), signed in as that
+    identity, or None if the identity cannot sign in. `backing` loads the company and applies events: usually
+    the ProductTarget whose store the server uses, or a seeder for another product. Without one, load the
+    company beforehand; checks that need events are then reported as not tested.
     """
 
-    def __init__(self, connect: Callable[[Identity], Any], tools: McpTools = McpTools(),
-                 backing: Target | None = None, ignore: str | None = None, name: str = "mcp server") -> None:
+    def __init__(self, connect: Callable[[Identity], Any], tools: McpTools, backing: Target | None = None,
+                 name: str = "mcp server") -> None:
         self.name = name
         self.connect, self.tools, self.backing = connect, tools, backing
-        self.ignore = re.compile(ignore) if ignore else None    # parts of replies that change by themselves
         self.records: dict[str, Record] = {}
         self.owner: dict[str, str] = {}
-        self.loaded = False
         self.connections: dict[Identity, _Connection] = {}
 
     def _know(self, records: Any) -> None:
@@ -207,62 +202,83 @@ class McpTarget:
             self.records[record.item.id] = record
             self.owner |= dict.fromkeys(tokens(record), record.item.id)
 
+    def _backed(self, method: str) -> Callable[..., Any]:
+        found = getattr(self.backing, method, None)
+        if found is None:
+            raise NotSupported(f"{method} needs a backing target that offers it")
+        return found
+
+    def exclude(self, rules: AdminRules) -> None:
+        self._backed("exclude")(rules)
+
     def load(self, org: Org) -> None:
+        self._hang_up()
         self._know(org.start.records.values())
         if self.backing is not None:
             self.backing.load(org)
-        elif self.loaded:
-            raise NotSupported("the server cannot be reloaded without a backing target")
-        self.loaded = True
 
     def apply(self, event: Event) -> None:
-        if self.backing is None:
-            raise NotSupported("events cannot be delivered without a backing target")
         self._know(e for e in event.puts if isinstance(e, Record))
-        self.backing.apply(event)
+        self._backed("apply")(event)
 
     def inject_fault(self, fault: str, event: Event | None = None) -> None:
-        inject = getattr(self.backing, "inject_fault", None)
-        if inject is None:
-            raise NotSupported("faults cannot be injected without a backing target")
-        inject(fault, event)
+        self._hang_up()
+        self._backed("inject_fault")(fault, event)
 
     def query(self, identity: Identity, text: str) -> Response:
-        arguments = {self.tools.search_argument: text, **dict(self.tools.extra)}
-        return self._call(identity, self.tools.search, arguments, asked=text)
+        return self._call(identity, self.tools.search, text)
 
     def fetch(self, identity: Identity, item_id: str) -> Response:
-        return self._by_id(identity, self.tools.fetch, item_id)
+        return self._call(identity, self.tools.fetch, item_id)
 
     def links(self, identity: Identity, item_id: str) -> Response:
-        return self._by_id(identity, self.tools.links, item_id)
+        return self._call(identity, self.tools.links, item_id)
 
     def history(self, identity: Identity, item_id: str) -> Response:
-        return self._by_id(identity, self.tools.history, item_id)
+        return self._call(identity, self.tools.history, item_id)
 
-    def _by_id(self, identity: Identity, tool: str | None, item_id: str) -> Response:
-        if tool is None:
-            raise NotSupported("no tool named for it")
-        return self._call(identity, tool, {self.tools.fetch_argument: item_id}, asked=item_id)
+    def next_page(self, identity: Identity, cursor: str) -> Response:
+        return self._call(identity, self.tools.next_page, cursor)
 
-    def _call(self, identity: Identity, tool: str, arguments: dict[str, Any], asked: str) -> Response:
-        failed, raw = self._connection(identity).call(tool, arguments)
-        if self.ignore:
-            raw = self.ignore.sub("", raw)
+    def sync_status(self, identity: Identity) -> dict[str, str]:
+        if self.tools.status is None:
+            raise NotSupported("the server's replies hold no source status")
+        connection = self._connection(identity)
+        if connection is None:
+            return {}
+        return self.tools.status(connection.call(*self.tools.search("the")).structured)
+
+    def _call(self, identity: Identity, question: Callable[[str], Call] | None, asked: str) -> Response:
+        if question is None:
+            raise NotSupported("the server has no tool for it")
+        connection = self._connection(identity)
+        if connection is None:
+            return Response(error="cannot sign in")
+        reply = connection.call(*question(asked))
+        cursor = re.search(self.tools.cursor, reply.text) if self.tools.cursor else None
+        raw = re.sub(self.tools.ignore, "", reply.text) if self.tools.ignore else reply.text
         # The question may be echoed, which says nothing about what was found.
         found = self._items_in(raw.replace(asked, " "))
-        results = tuple(Result(item_id) for item_id in found)
-        return Response(results, error="tool error" if failed else None, raw=raw)
+        return Response(tuple(Result(item_id) for item_id in found), cursor=cursor and cursor[1],
+                        error="tool error" if reply.failed else None, raw=raw)
 
-    def _connection(self, identity: Identity) -> _Connection:
+    def _connection(self, identity: Identity) -> _Connection | None:
         if identity not in self.connections:
-            self.connections[identity] = _Connection(self.connect(identity))
+            server = self.connect(identity)
+            if server is None:
+                return None
+            self.connections[identity] = _Connection(server)
         return self.connections[identity]
 
-    def close(self) -> None:
+    def _hang_up(self) -> None:
         for connection in self.connections.values():
             connection.close()
         self.connections.clear()
+
+    def close(self) -> None:
+        self._hang_up()
+        if self.backing is not None and hasattr(self.backing, "close"):
+            self.backing.close()
 
     def _items_in(self, text: str) -> list[str]:
         """Items whose tokens appear, in order of appearance, then items named by id only."""
@@ -271,28 +287,36 @@ class McpTarget:
         return list(dict.fromkeys(words + named))
 
 
+@dataclass(frozen=True)
+class _Reply:
+    failed: bool
+    text: str
+    structured: Any
+
+
 class _Connection:
     """One open MCP session, used from ordinary code. Kept open because connecting is slow, and because a
     server's session memory is part of what is tested."""
 
     def __init__(self, server: Any) -> None:
-        self.calls: queue.Queue[tuple[str, dict[str, Any], Future[tuple[bool, str]]] | None] = queue.Queue()
+        self.calls: queue.Queue[tuple[str, dict[str, Any], Future[_Reply]] | None] = queue.Queue()
         self.failure: BaseException | None = None
         self.thread = threading.Thread(target=self._run, args=(server,), daemon=True)
         self.thread.start()
 
-    def call(self, tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-        reply: Future[tuple[bool, str]] = Future()
-        self.calls.put((tool, arguments, reply))
+    def call(self, tool: str, arguments: dict[str, Any]) -> _Reply:
+        future: Future[_Reply] = Future()
+        self.calls.put((tool, arguments, future))
         while True:
             try:
-                return reply.result(timeout=1)
+                return future.result(timeout=1)
             except TimeoutError:
                 if not self.thread.is_alive():
                     raise ConnectionError(f"the MCP session ended: {self.failure!r}") from self.failure
 
     def close(self) -> None:
         self.calls.put(None)
+        self.thread.join(timeout=10)
 
     def _run(self, server: Any) -> None:
         try:
@@ -303,15 +327,17 @@ class _Connection:
     async def _serve(self, server: Any) -> None:
         async with Client(server, cache=None) as client:
             while (job := await asyncio.to_thread(self.calls.get)) is not None:
-                tool, arguments, reply = job
+                tool, arguments, future = job
                 try:
-                    reply.set_result(_text_of(await client.call_tool(tool, arguments)))
+                    future.set_result(_read(await client.call_tool(tool, arguments)))
                 except Exception as problem:  # noqa: BLE001 - raised again in call()
-                    reply.set_exception(problem)
+                    future.set_exception(problem)
 
 
-def _text_of(reply: Any) -> tuple[bool, str]:
-    parts = [getattr(block, "text", "") or "" for block in reply.content]
-    if reply.structured_content is not None:
-        parts.append(json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False))
-    return reply.is_error, "\n".join(parts)
+def _read(reply: Any) -> _Reply:
+    if reply.structured_content is None:
+        text = "\n".join(getattr(block, "text", "") or "" for block in reply.content)
+    else:
+        # The text blocks repeat the structured reply.
+        text = json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False)
+    return _Reply(reply.is_error, text, reply.structured_content)

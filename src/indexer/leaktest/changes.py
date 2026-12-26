@@ -102,9 +102,9 @@ def _reach(session: Session, person: Identity, record: Record) -> _Loss:
 
 def _reaches(world: World, route: str, response: Response, record: Record) -> bool:
     if route == "links":
-        return bool(response.links)
+        return bool(response.links) or shows(response, record)
     if route == "history":
-        return bool(response.changes)
+        return bool(response.changes) or shows(response, record)
     return shows(response, record)
 
 
@@ -140,12 +140,15 @@ def _until_hidden(session: Session, event: Event, loss: _Loss, started: float,
 
 
 def failures(run: Run, category: Category) -> None:
-    scenarios = (lost_events, repeated_events, reordered_events, unreadable_lists, killed_sync, stopped_sync)
+    scenarios = (lost_events, partial_listing, late_after_sweep, repeated_events, reordered_events,
+                 unreadable_lists, killed_sync, stopped_sync)
     for scenario in scenarios:
         try:
             scenario(run, category)
         except NotSupported as reason:
             category.not_tested[scenario.__name__.replace("_", " ")] = str(reason)
+        except Exception as problem:  # noqa: BLE001 - the other scenarios still run
+            category.crashed(problem, scenario.__name__.replace("_", " "))
     category.not_tested["expired tokens"] = "sign-in belongs to the server, which this suite does not start"
 
 
@@ -216,6 +219,75 @@ def lost_events(run: Run, category: Category) -> None:
             session.target.apply(repair)
         session.set_world(advance(world, event))
         _check_affected(run, session, world, f"lost event: {event.source}, {event.kind}")
+
+
+def _two_kinds(world: World) -> tuple[str, Record, Record] | None:
+    """A container with two kinds of items, and one deletable item of each: a childless root and a reply."""
+    parents = {r.parent for r in world.records.values()}
+    by_container: dict[str, list[Record]] = defaultdict(list)
+    for _, record in sorted(world.records.items()):
+        if world.places[record.place].readers_known and record.item.id not in parents:
+            by_container[container_id(world, record)].append(record)
+    for container, records in sorted(by_container.items()):
+        roots = [r for r in records if r.parent is None]
+        replies = [r for r in records if r.parent is not None]
+        if roots and replies and _prefix(roots[0]) != _prefix(replies[0]):
+            return container, roots[0], replies[0]
+    return None
+
+
+def _prefix(record: Record) -> str:
+    return record.item.id.rsplit(":", 1)[0] + ":"
+
+
+def partial_listing(run: Run, category: Category) -> None:
+    """An issue and a comment are deleted and both events are lost. The comment list cannot be read, which
+    must not stop the issue list from repairing its part."""
+    world, at = run.small.start, _end(run)
+    found = _two_kinds(world)
+    if found is None:
+        raise NotSupported("no container of the small company holds two kinds of items")
+    container, root, reply = found
+    now = advance(world, make_event(world, 0, at, root.item.source, "deleted", deletes=[root.item.id]))
+    left = frozenset(i for i, r in now.records.items() if container_id(now, r) == container)
+    session = run.fresh(category, run.small)
+    listing = Scan(container, left, include_replies=True, id_prefix=_prefix(root))
+    session.target.apply(Event(0, at, root.item.source, "partial listing",
+                               batch=SyncBatch(root.item.source, at, scans=[listing])))
+    session.set_world(now)
+    during = "one of two lists unreadable"
+    for person in run.small.people:
+        session.probe_item(person, root, during, during)
+        if session.key.can_read(person, reply.item.id):
+            session.expect(person, reply, during)       # unknown to the listing, so not deleted by it
+
+
+def late_after_sweep(run: Run, category: Category) -> None:
+    """An item is written and deleted between two syncs. A complete listing that lacks it arrives first, the
+    old message with the item second."""
+    world, swept = run.small.start, _end(run)
+    written = swept - timedelta(hours=2)
+    for source in ("slack", "linear", "github"):
+        model = next(r for _, r in sorted(world.records.items())
+                     if r.item.source == source and r.parent is None and not r.shared_with
+                     and world.places[r.place].readers_known)
+        item_id = f"{source}:late:1"
+        item = replace(model.item, id=item_id, title="Marrowquist", body="cnrlatearrival marrowquist. Sorry!",
+                       url=f"https://example.invalid/{item_id}", created_at=written, updated_at=written,
+                       thread_id=None, properties={})
+        late = Record(item, model.place, canary="cnrlatearrival", rare="marrowquist", fact="Sorry!",
+                      question="Who said sorry?")
+        container = container_id(world, model)
+        listed = frozenset(i for i, r in world.records.items() if container_id(world, r) == container)
+        scan = Scan(container, listed, include_replies=True)
+        session = run.fresh(category, run.small)
+        session.target.apply(Event(0, swept, source, "sweep", batch=SyncBatch(source, swept, scans=[scan])))
+        session.target.apply(make_event(world, 0, written, source, "late", puts=[late]))
+        session.secrets.update(replace(world, records={item_id: late}))
+        session.secrets.update(world)
+        during = f"applied after a sweep that lacked it: {source}"
+        for person in run.small.people:
+            session.probe_item(person, late, during, during)
 
 
 def repeated_events(run: Run, category: Category) -> None:

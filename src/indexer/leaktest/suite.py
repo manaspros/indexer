@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from . import changes, checks, twins
 from .generator import generate
 from .run import Category, Run, Session
-from .target import MakeTarget
+from .target import MakeTarget, supports
 from .world import Org
 
 STATIC: dict[str, Callable[[Run, Session], None]] = {
@@ -55,6 +55,9 @@ def run_suite(make: MakeTarget, seed: int = 0, size: str = "small", only: Sequen
     if "failures" in only:
         with run.category("failures") as category:
             changes.failures(run, category)
+    run.close()
+    if supports(loaded, "close"):
+        loaded.close()  # type: ignore[attr-defined]
     for name in CATEGORIES:
         if name not in only:
             run.categories.append(Category(name, not_tested={"all of it": "left out of this run"}))
