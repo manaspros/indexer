@@ -16,6 +16,8 @@ The server returns evidence (passages with source, author, dates and links), nev
 
 Expect to find bugs in the connectors first. Try it on a test organisation or workspace before real data.
 
+**Licence:** none has been chosen yet, so this isn't open source until one is added.
+
 ## Quick start
 
 You need Python 3.12 or later, [uv](https://docs.astral.sh/uv/), and **full-disk encryption** on the machine (BitLocker, FileVault or LUKS). The index holds copies of company text and is not encrypted by this program.
@@ -53,26 +55,15 @@ If an account is missing, link it: `uv run indexer people link you@company.com g
 uv run indexer agent add "Claude Code" --person you@company.com
 ```
 
-This prints the exact command for step 4. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
+This prints the command and the JSON you need for step 4, with this agent's id filled in. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
 
-**4. Connect the MCP client.** For Claude Code:
+**4. Connect the MCP client.** For Claude Code, put the printed command after `--`:
 
 ```sh
-claude mcp add company-context -- uv --directory /path/to/indexer run indexer serve --stdio --agent agent_1234abcd
+claude mcp add company-context -- <the printed command>
 ```
 
-For clients configured with JSON:
-
-```json
-{
-  "mcpServers": {
-    "company-context": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/indexer", "run", "indexer", "serve", "--stdio", "--agent", "agent_1234abcd"]
-    }
-  }
-}
-```
+For clients configured with JSON, paste the printed JSON into the client's settings. Then ask your agent something that only your sources can answer.
 
 The server also keeps the index up to date while it runs. To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
 
@@ -100,6 +91,7 @@ All of them only read. There is no tool that writes to a source.
 - **There is a delay.** We copy each source's access lists on a schedule. After someone loses access in the source, they can keep it here until the next copy: normally up to 15 minutes, longer if syncing fails.
 - **The delay has a ceiling.** Private content is hidden when its access list is over 1 hour old, and content open to all members after 24 hours. This holds even if syncing stops completely. `indexer status` shows both limits and what is hidden now.
 - **We copy the source's rules.** A channel that is too open in Slack is too open here.
+- **Content the administrator excludes is hidden from everyone, but still stored on disk.** `indexer disconnect` is what deletes.
 - **Whoever runs the server can read everything in the index**, and so can anyone with that person's files.
 - **An answer can't be taken back** once an agent has it.
 - **Prompt injection isn't solved.** Results are marked as untrusted, hidden characters are removed, and image links are defused, but a document you may read can still try to mislead your agent.
@@ -117,6 +109,7 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
 | `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date |
+| `indexer containers` | Lists every channel, team and repository with its id, for the administrator |
 | `indexer people list\|add\|link\|unlink` | People and their accounts |
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
 | `indexer serve [--stdio]` | Runs the MCP server and the syncing |

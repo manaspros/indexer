@@ -22,7 +22,9 @@ The server listens on `127.0.0.1:8765`, which only the same machine can reach. T
 public_url = "https://context.company.com"
 ```
 
-If the proxy is on another machine, also set `host = "0.0.0.0"`. The server refuses to start that way without an `https://` address, because tokens would cross the network unprotected.
+The proxy must pass on the original `Host` header, or every request gets error 421. Caddy does this by default. In nginx, add `proxy_set_header Host $host;`.
+
+Run the proxy on the same machine if you can. If it's on another one, also set `host = "0.0.0.0"`. The part between the proxy and this server is then plain HTTP, and tokens and results cross it unprotected, so use a private link such as a VPN. The server can't check that for you. It only refuses to start if `public_url` isn't an `https://` address.
 
 ## In each person's client
 
