@@ -152,7 +152,8 @@ class ProductTarget:
                 text = item.body[chunk.start:chunk.start + len(chunk.text)]
             shown = [chunk and chunk.prefix, text, item and item.title, item and item.url]
             results.append(Result(hit.item_id, "\n".join(filter(None, shown)), hit.score))
-        return Response(tuple(results), total=(page.candidates, page.exact_matches), notices=page.degraded)
+        counts = (page.candidates, page.exact_matches, page.exact_complete)
+        return Response(tuple(results), total=counts, notices=page.degraded)
 
     def fetch(self, identity: Identity, item_id: str) -> Response:
         scope = self._scope(identity)
