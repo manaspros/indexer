@@ -4,8 +4,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from server_fakes import T2, FakeSearcher, FakeStore, item, link
 
-from indexer.models import Caller, Change, Grant
-from indexer.tools import ContextTools, Handles, Session, ToolFailure, clean
+from indexer.models import Caller, Change, Grant, SearchPage
+from indexer.tools import ContextTools, Handles, Session, ToolFailure, _passage, clean
 
 ASHA = Session("agent_a", Caller("asha"))
 ASHA_FULL = Session("agent_full", Caller("asha", Grant(private=True)))
@@ -301,3 +301,26 @@ def test_an_entity_is_not_shown_when_part_of_its_evidence_goes_away(tools, store
     store.before_recheck = revoke
     entity = tools.get_entity(ASHA, "github:pr:3")["entity"]
     assert entity["links"] == [] and len(calls) == 2
+
+
+def test_paging_ends_when_a_page_comes_back_short(tools):
+    search = tools.searcher.search
+
+    def capped(scope, request):         # the pipeline returns at most a few passages per source
+        page = search(scope, request)
+        return SearchPage(page.hits, candidates=67)
+    tools.searcher.search = capped
+    assert tools.search_context(ASHA, ["retry"], limit=10)["next_offset"] is None
+
+
+def test_an_exact_term_of_only_punctuation_is_explained(tools):
+    with pytest.raises(ToolFailure, match="letter or digit"):
+        tools.search_context(ASHA, ["x"], exact=['"'])
+
+
+def test_a_passage_never_shows_half_a_channel_reference():
+    body = "see <#C0SECRET> now"
+    assert _passage(body, 0, len(body)) == body
+    assert _passage(body, 0, 10) == "see "
+    assert _passage(body, 8, 11) == " now"
+    assert _passage(body, 7, 3) == ""

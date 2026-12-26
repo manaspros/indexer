@@ -11,13 +11,17 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .models import AdminRules
 
 SOURCES = ("github", "linear", "slack")
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # Accounts that mean "other people on this machine" in a Windows permission string:
 # Everyone, Users, Authenticated Users, Interactive, Guests, Domain Users, Anonymous.
-_SHARED_ACCOUNTS = {"WD", "BU", "AU", "IU", "BG", "DU", "AN"}
+_SHARED_ACCOUNTS = {"WD", "BU", "AU", "IU", "BG", "DU", "AN", "S-1-1-0"}
+# System, Administrators, the owner and creator.
+_TRUSTED_ACCOUNTS = {"SY", "BA", "OW", "CO"}
 
 
 class ConfigError(Exception):
@@ -58,6 +62,7 @@ class Config:
     excluded_containers: frozenset[str] = frozenset()
     semantic_search: bool = False               # needs the local-models extra
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
+    github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
     sources: dict[str, bool] = field(default_factory=dict)
 
@@ -125,6 +130,18 @@ class Config:
         # Two missed runs must fit inside the limit, or one slow sync would hide everything.
         if self.access_minutes * 2 > min(self.max_age_restricted_minutes, self.max_age_members_minutes):
             raise ConfigError("access_minutes must be at most half of the max_age limits")
+        if unknown := sorted(self.excluded_sources - set(SOURCES)):
+            raise ConfigError(f"excluded_sources has unknown names: {', '.join(unknown)}")
+        for container in sorted(self.excluded_containers):
+            # A mistyped exclusion would silently exclude nothing.
+            if container.partition(":")[0] not in SOURCES or container.count(":") < 2:
+                raise ConfigError(f"excluded_containers: {container} is not a full id. "
+                                  "See `indexer containers`.")
+        if self.public_url and not re.fullmatch(r"https?://[^/\s]+", self.public_url):
+            raise ConfigError("public_url must look like https://context.example.com, with no path")
+        api = urlsplit(self.github_api)
+        if api.scheme != "https" and api.hostname not in LOOPBACK:
+            raise ConfigError("github_api must start with https://, because the token is sent to it")
         if unknown := sorted(set(self.sources) - set(SOURCES)):
             raise ConfigError(f"Unknown sources: {', '.join(unknown)}")
 
@@ -219,9 +236,13 @@ def readable_by_others(path: Path) -> bool:
 
 
 def sddl_is_loose(sddl: str) -> bool:
-    """Whether a Windows permission string lets a shared account in. Unknown forms count as loose."""
+    """Whether a Windows permission string lets anyone in besides one account, the system and administrators.
+    Unknown forms count as loose."""
     entries = re.findall(r"\(([^)]*)\)", sddl)
     if not entries:
         return True
     allowed = [entry.split(";") for entry in entries if entry.startswith("A;")]
-    return any(len(parts) < 6 or parts[5] in _SHARED_ACCOUNTS or parts[5] == "S-1-1-0" for parts in allowed)
+    if any(len(parts) < 6 for parts in allowed):
+        return True
+    accounts = {parts[5] for parts in allowed} - _TRUSTED_ACCOUNTS
+    return len(accounts) > 1 or bool(accounts & _SHARED_ACCOUNTS)

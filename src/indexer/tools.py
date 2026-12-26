@@ -34,6 +34,9 @@ UNKNOWN_RESULT = "This result_id is unknown or has expired. Search again without
 ShowText = Callable[[str, Mapping[str, str]], str]
 
 
+_REFERENCE = re.compile(r"<#[^<>\n]*>")
+
+
 class ToolFailure(Exception):
     """A failure whose message is safe to show the agent."""
 
@@ -205,6 +208,19 @@ def _hidden(char: str) -> bool:
     return unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs") or 0xE0100 <= ord(char) <= 0xE01EF
 
 
+def _passage(body: str, start: int, length: int) -> str:
+    """The passage as stored. A chunk's own text has its channel references blanked out.
+
+    A reference cut by an edge is left out: half of one would not be recognised, and would show its id."""
+    end = start + length
+    for reference in _REFERENCE.finditer(body):
+        if reference.start() < start < reference.end():
+            start = reference.end()
+        if reference.start() < end < reference.end():
+            end = reference.start()
+    return body[start:end]
+
+
 def _one_line(text: str) -> str:
     return " ".join(clean(text).split())
 
@@ -296,6 +312,8 @@ class ContextTools:
         exact = tuple(e.strip() for e in exact if e.strip())
         if not queries and not exact:
             raise ToolFailure("Give at least one query or exact term.")
+        if not all(any(c.isalnum() for c in e) for e in exact):
+            raise ToolFailure("Each exact term needs at least one letter or digit.")
         filters = Filters(None if sources is None else frozenset(sources),
                           None if kinds is None else frozenset(kinds),
                           _parse_time("after", after), _parse_time("before", before))
@@ -314,7 +332,7 @@ class ContextTools:
             item, chunk = items.get(hit.item_id), chunks.get(hit.chunk_id)
             if item is None or chunk is None or chunk.item_id != item.id:
                 continue
-            text = show.text(item, chunk.text)
+            text = show.text(item, _passage(item.body, chunk.start, len(chunk.text)))
             results.append({
                 "ref": item.id,
                 "line": len(_lines(show.text(item, item.body[:chunk.start]))),
@@ -341,7 +359,8 @@ class ContextTools:
         if len(results) < len(page.hits):
             # Counts were taken before the change, so they would give away what was just removed.
             ranked, matched = len(results), None
-        more = offset + limit < ranked
+        # A short page is the last one: `ranked` also counts passages left out as repeats of one source.
+        more = len(page.hits) == limit and offset + limit < ranked
         return {
             "notice": NOTICE,
             "result_id": self._handles.save(session, frozenset(r["ref"] for r in results)),
