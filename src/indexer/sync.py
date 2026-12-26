@@ -20,12 +20,13 @@ from pathlib import Path
 from .auth import utc_now
 from .dense import EmbedReport
 from .models import SyncBatch
-from .ports import Connector, Store
+from .ports import Connector, Store, Unfinished
 
 log = logging.getLogger("indexer.sync")
 
 FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
+LONGEST_UNFINISHED = timedelta(hours=1)     # until the parts a run left out are tried again
 LEASE = timedelta(minutes=2)
 # Linear only: an issue moved out of the key's sight stays readable until a sweep misses it.
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
@@ -79,7 +80,6 @@ class Scheduler:
         self._embed_batch = embed
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
                        "listen": timedelta(0), "sweep": sweep_every}
-        self._limits = {"restricted": max_age_restricted, "members": max_age_members}
         self._clock = clock
         self._jitter = jitter
         self._tick = tick
@@ -153,6 +153,9 @@ class Scheduler:
             self._release(source, kind)
             return False
         except Exception as error:
+            if kind == "content" and isinstance(error, Unfinished):
+                # Everyone sees this time. A channel few people can open must not hold it back.
+                self._store.record_sync(source, slot)
             wait = self._record_failure(source, kind, error)
             log.warning("%s %s failed: %s; next try in %ds",
                         source, kind, describe_error(error), wait.total_seconds())
@@ -210,16 +213,6 @@ class Scheduler:
         with self._db() as db:
             rows = {(r["source"], r["kind"]): r for r in db.execute("SELECT * FROM sync_jobs")}
         return [_status(rows[job]) for job in self._jobs]
-
-    def hidden(self, source: str) -> dict[str, bool]:
-        """Whether the source's restricted and member-wide containers are past their published limit.
-
-        This is the operator's estimate from the last full access sync. The store decides per container.
-        """
-        access = next(s for s in self.status() if (s.source, s.kind) == (source, "access"))
-        now = self._clock()
-        return {mode: access.last_success is None or now - access.last_success > limit
-                for mode, limit in self._limits.items()}
 
     # Job state
 
@@ -296,14 +289,16 @@ class Scheduler:
             row = db.execute("SELECT failures FROM sync_jobs WHERE source = ? AND kind = ?",
                              (source, kind)).fetchone()
             failures = (row[0] if row else 0) + 1
-            wait = self._retry_in(kind, failures, error)
+            wait = self._retry_in(source, kind, failures, error)
             db.execute(
                 """UPDATE sync_jobs SET failures = ?, last_error = ?, next_due = ?,
                    lease_owner = NULL, lease_until = 0 WHERE source = ? AND kind = ? AND lease_owner = ?""",
                 (failures, describe_error(error), (now + wait).timestamp(), source, kind, self._owner))
         return wait
 
-    def _retry_in(self, kind: str, failures: int, error: Exception) -> timedelta:
+    def _retry_in(self, source: str, kind: str, failures: int, error: Exception) -> timedelta:
+        if isinstance(error, Unfinished):
+            return min(self._interval(source, kind), LONGEST_UNFINISHED)
         # An access sync never waits longer than its normal interval, or retries alone could pass the limit.
         longest = self._every["access"] if kind == "access" else LONGEST_RETRY
         wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
@@ -351,6 +346,8 @@ def database_problem(error: sqlite3.Error) -> str | None:
 
 def describe_error(error: Exception) -> str:
     """Messages can hold tokens, URLs and private names, so keep only the type and status."""
+    if isinstance(error, Unfinished):       # its message is made to be shown
+        return str(error)
     if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
         return reason
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)

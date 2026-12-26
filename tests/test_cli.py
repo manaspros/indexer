@@ -11,8 +11,9 @@ from indexer import cli, config
 from indexer.app import App
 from indexer.auth import AgentTokens
 from indexer.config import Config
-from indexer.connectors import slack
+from indexer.connectors import slack, slack_export
 from indexer.models import AccessHealth, Acl, Container, Person, SyncBatch
+from indexer.ports import Unfinished
 from indexer.profiles import profile_names
 from indexer.store import SqliteStore
 
@@ -58,7 +59,7 @@ class AdminStore(FakeStore):
     def record_sync(self, source, at):
         pass
 
-    health = {}
+    health = {"github": AccessHealth(1, 0, 0)}
 
     def access_health(self):
         return self.health
@@ -174,12 +175,12 @@ def test_status_publishes_limits_and_what_is_hidden(ready, capsys):
     assert ready("status", "--json") == 0
     status = json.loads(capsys.readouterr().out)
     assert status["limits_minutes"] == {"restricted": 60, "members": 1440}
-    assert status["sources"]["github"]["hidden"] == {"restricted": True, "members": True}
+    assert status["sources"]["github"]["jobs"]["access"]["last_success"] is None
     ready("sync")
     capsys.readouterr()
     ready("status", "--json")
     status = json.loads(capsys.readouterr().out)
-    assert status["sources"]["github"]["hidden"] == {"restricted": False, "members": False}
+    assert status["sources"]["github"]["jobs"]["access"]["last_success"] is not None
     assert ready("status") == 0
     assert "github" in capsys.readouterr().out
 
@@ -269,11 +270,13 @@ def test_serve_http_binds_to_this_machine(ready, monkeypatch):
 
 def test_doctor_lists_problems_and_fails_on_serious_ones(ready, capsys):
     ready("connect", "github", stdin=SECRET)
+    good, ready.store.health = ready.store.health, {}
     capsys.readouterr()
     assert ready("doctor") == 1
     out = capsys.readouterr().out
-    assert "no access sync" in out and SECRET not in out
+    assert "nothing synced yet" in out and SECRET not in out
     ready("sync")
+    ready.store.health = good
     ready("people", "link", "asha@example.com", "github:user:7")
     ready("agent", "add", "Claude Code", "--person", "asha@example.com")
     capsys.readouterr()
@@ -419,13 +422,16 @@ def test_containers_names_the_hidden_ones_and_why(ready, capsys, monkeypatch):
 def test_an_unfinished_slack_import_is_not_up_to_date(ready, capsys, monkeypatch):
     ready("connect", "slack", stdin=SECRET)
     left = [3]
-    monkeypatch.setattr(slack, "channels_importing", lambda cursor: left[0], raising=False)
+    monkeypatch.setattr(slack, "channels_importing", lambda cursor: left[0])
     capsys.readouterr()
     assert ready("sync") == 0
     out = capsys.readouterr().out
     assert "3 channels are still being imported" in out and "Up to date." not in out
     ready("status")
     assert "3 channels are still being imported" in capsys.readouterr().out
+    left[0] = None
+    ready("status")
+    assert "import of older messages has not started" in capsys.readouterr().out
     left[0] = 0
     ready("sync")
     assert "Up to date." in capsys.readouterr().out
@@ -454,3 +460,30 @@ def test_estimate_shows_quality_only_from_a_recorded_run(tmp_path, capsys):
 def test_estimate_refuses_bad_input_plainly(tmp_path, capsys):
     assert cli.main(["estimate", "--people", "0", "--runs", str(tmp_path)]) == 1
     assert "at least 1" in capsys.readouterr().err
+
+
+def test_an_out_of_date_source_is_a_failure_for_doctor(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    ready.store.health = {"github": AccessHealth(4, 0, 4)}
+    capsys.readouterr()
+    ready("doctor")
+    assert "FAIL  github: 4 of 4 hidden from everyone" in capsys.readouterr().out
+
+
+def test_a_slack_export_says_what_it_could_not_finish(ready, tmp_path, capsys, monkeypatch):
+    class Export:
+        skipped_channels = ["C8"]
+
+        def __init__(self, path, live):
+            pass
+
+        def batches(self):
+            yield SyncBatch("slack", datetime.now(UTC), items=[item("slack:msg:7", "slack:channel:payments")])
+            raise Unfinished("slack: everything else was done, but not C9 (fatal_error)")
+    monkeypatch.setattr(slack_export, "SlackExport", Export)
+    ready("connect", "slack", stdin=SECRET)
+    (tmp_path / "x.zip").write_bytes(b"")
+    capsys.readouterr()
+    assert ready("import-slack", str(tmp_path / "x.zip")) == 1
+    out, err = capsys.readouterr()
+    assert "Imported 1 messages" in out and "but not C9 (fatal_error)" in out and "Unexpected" not in err

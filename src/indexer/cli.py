@@ -22,6 +22,7 @@ from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import AccessHealth, Grant
+from .ports import Unfinished
 from .profiles import describe, estimate, profile_names
 from .sync import Scheduler, database_problem, describe_error, forget_jobs
 
@@ -178,7 +179,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         done = scheduler.run_once(args.source, sweep=args.full)
         for job in scheduler.status():
             if job.last_error:
-                print(f"{job.source} {job.kind} failed: {job.last_error}")
+                print(f"{job.source} {job.kind} did not finish: {job.last_error}")
         unfinished = _unfinished(app, args.source)
     for line in unfinished:
         print(line)
@@ -205,13 +206,19 @@ def _unfinished(app: App, only: str | None = None) -> list[str]:
             if (count := _importing(app, source))]
 
 
+def _import_state(app: App) -> list[str]:
+    if "slack" in app.config.enabled_sources() and _importing(app, "slack") is None:
+        return ["slack: the import of older messages has not started."]
+    return _unfinished(app)
+
+
 def _status(app: App, scheduler: Scheduler) -> dict[str, Any]:
     config, health = app.config, app.store.access_health()
 
     def when(at: datetime | None) -> str | None:
         return at.isoformat(timespec="seconds") if at else None
     sources: dict[str, Any] = {
-        source: {"hidden": scheduler.hidden(source), "containers": asdict(health.get(source, NO_CONTAINERS)),
+        source: {"containers": asdict(health.get(source, NO_CONTAINERS)),
                  "channels_importing": _importing(app, source), "jobs": {}}
         for source in config.enabled_sources()}
     for job in scheduler.status():
@@ -235,12 +242,18 @@ def cmd_import_slack(args: argparse.Namespace) -> int:
     applied = 0
     with closing(build(config)) as app:
         export = SlackExport(args.path, live=make_connector(config, "slack", secret))
-        for batch in export.batches():
-            app.store.apply(batch)
-            applied += len(batch.items)
+        missing = None
+        try:
+            for batch in export.batches():
+                app.store.apply(batch)
+                applied += len(batch.items)
+        except Unfinished as error:
+            missing = error
     print(f"Imported {applied} messages. Skipped {len(export.skipped_channels)} channels the app is not in.\n"
           "Next: indexer sync slack")
-    return 0
+    if missing:
+        print(f"Not finished: {missing}")
+    return 1 if missing else 0
 
 
 def cmd_reset_vectors(args: argparse.Namespace) -> int:
@@ -259,7 +272,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     with closing(build(config)) as app:
         status = _status(app, make_scheduler(app))
-        unfinished = _unfinished(app)
+        unfinished = _import_state(app)
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
@@ -269,8 +282,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not config.enabled_sources():
         print("No source is connected. Run `indexer connect github` first.")
     for source, state in status["sources"].items():
-        hidden = [mode for mode, is_hidden in state.get("hidden", {}).items() if is_hidden]
-        print(f"\n{source}" + (f"   HIDDEN: {', '.join(hidden)}" if hidden else ""))
+        print(f"\n{source}")
         for kind, job in state["jobs"].items():
             line = f"  {kind:<8} last success {job['last_success'] or 'never'}"
             if job["failures"]:
@@ -507,20 +519,19 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
                 continue
             if not has_token:
                 yield "FAIL", f"{source}: no token. Run `indexer connect {source}`"
-            hidden = [mode for mode, is_hidden in scheduler.hidden(source).items() if is_hidden]
-            if hidden:
-                yield "FAIL", (f"{source}: no access sync within the limit, so this content is hidden: "
-                               f"{', '.join(hidden)}. Run `indexer sync`")
-            else:
-                yield "ok", f"{source}: access lists are fresh"
             counts = health.get(source, NO_CONTAINERS)
+            if not counts.containers:
+                yield "FAIL", f"{source}: nothing synced yet. Run `indexer sync`"
+            elif not counts.incomplete and not counts.out_of_date:
+                yield "ok", f"{source}: access lists are fresh"
             if counts.incomplete:
                 yield ("FAIL" if counts.incomplete == counts.containers else "warn",
                        f"{source}: {counts.incomplete} of {counts.containers} hidden from everyone: "
                        f"{_cause(source)}. `indexer containers` shows which")
-            if counts.out_of_date and not hidden:
-                yield "warn", (f"{source}: {counts.out_of_date} of {counts.containers} "
-                               f"hidden from everyone: {OUT_OF_DATE}. `indexer containers` shows which")
+            if counts.out_of_date:
+                yield ("FAIL" if counts.out_of_date == counts.containers else "warn",
+                       f"{source}: {counts.out_of_date} of {counts.containers} hidden from everyone: "
+                       f"{OUT_OF_DATE}. Run `indexer sync`, or see `indexer status`")
             if not any(p.startswith(f"{source}:") for person in people for p in person.principals):
                 yield "warn", f"{source}: no person has an account here, so nobody can read it"
     if not any(a.state(datetime.now(UTC)) == "active"
