@@ -166,6 +166,14 @@ class Grant:
 
 
 @dataclass(frozen=True)
+class AccessHealth:
+    """Container counts for the operator. Callers never see them."""
+    containers: int
+    incomplete: int             # hidden because a reader list could not be read in full
+    out_of_date: int            # hidden because the reader list is too old
+
+
+@dataclass(frozen=True)
 class AdminRules:
     """Content no agent or person may get through this system, whatever the source allows."""
     excluded_sources: frozenset[str] = frozenset()
