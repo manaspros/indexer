@@ -40,6 +40,9 @@ class FakeStore:
     def incarnation(self, container_id):
         return 1
 
+    def reply_threads(self, container_id):
+        return set()
+
     def cursor(self, source):
         return self.cursors.get(source)
 
@@ -51,7 +54,7 @@ class FakeConnector:
         self.fail = set()
         self.error = RuntimeError(f"bad token {SECRET}")
 
-    def sync(self, cursor, incarnation):
+    def sync(self, cursor, incarnation, reply_threads):
         self.calls.append(("content", cursor))
         yield SyncBatch(self.source, self.clock(), cursor="c1")
         if "content" in self.fail:
@@ -284,7 +287,7 @@ def test_a_slow_backfill_does_not_block_access_sync(tmp_path, store, clock, slac
     """The published limit depends on this: a first Slack import can take hours."""
     release, started, access_again = threading.Event(), threading.Event(), threading.Event()
 
-    def slow(cursor, incarnation):
+    def slow(cursor, incarnation, reply_threads):
         started.set()
         release.wait(10)
         yield SyncBatch("slack", clock(), cursor="done")
@@ -336,7 +339,7 @@ def test_stopping_is_not_a_failure(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due(["access"])
 
-    def sync(cursor, incarnation):
+    def sync(cursor, incarnation, reply_threads):
         scheduler._stop.set()
         yield SyncBatch("slack", clock())
     slack.sync = sync
@@ -388,7 +391,7 @@ def test_each_source_keeps_one_connector_between_runs(tmp_path, store, clock, sl
 
 
 def test_an_import_that_used_its_time_budget_continues_at_once(tmp_path, store, clock, slack):
-    def sync(cursor, incarnation):
+    def sync(cursor, incarnation, reply_threads):
         clock.advance(minutes=10)
         yield SyncBatch("slack", clock(), cursor="half")
     slack.sync = sync
@@ -419,7 +422,7 @@ def test_a_source_cannot_be_forgotten_while_it_syncs(tmp_path, store, clock, sla
 
 
 def test_callers_see_the_due_time_not_how_late_or_long_a_run_was(tmp_path, store, clock, slack):
-    def sync(cursor, incarnation):
+    def sync(cursor, incarnation, reply_threads):
         clock.advance(seconds=100)      # as if a channel few people can open were busy
         yield SyncBatch("slack", clock(), cursor="x")
     slack.sync = sync
@@ -440,7 +443,7 @@ def test_nothing_is_stored_after_the_source_was_disconnected_mid_run(tmp_path, s
     scheduler.run_due(["access"])
     store.applied.clear()
 
-    def sync(cursor, incarnation):
+    def sync(cursor, incarnation, reply_threads):
         clock.advance(minutes=-5)       # as after a long sleep: the lease has run out
         scheduler._renew("slack", "content")
         assert forget_jobs(tmp_path / "index.db", "slack") is True

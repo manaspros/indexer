@@ -189,7 +189,8 @@ class Scheduler:
             # One instance per source: connectors remember what they saw between calls.
             connector = self._built.get(source) or self._built.setdefault(source, self._connectors[source]())
         if kind == "content":
-            return connector.sync(self._store.cursor(source), self._store.incarnation)
+            return connector.sync(self._store.cursor(source), self._store.incarnation,
+                                  self._store.reply_threads)
         if kind == "listen":
             return connector.listen(self._stop)
         return connector.access(sweep=kind == "sweep")

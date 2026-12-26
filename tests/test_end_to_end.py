@@ -51,7 +51,7 @@ class FakeSlack:
         yield SyncBatch("slack", self.now(), containers=self._containers(), principals=people,
                         all_containers=frozenset(self.members))
 
-    def sync(self, cursor, incarnation):
+    def sync(self, cursor, incarnation, reply_threads):
         at = self.now() - timedelta(days=1)
         yield SyncBatch(
             "slack", self.now(), cursor="1", containers=self._containers(),
