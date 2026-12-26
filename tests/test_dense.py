@@ -83,7 +83,7 @@ def ids(hits):
 def test_finds_the_closest_chunk_after_embedding(db, dense):
     put(db, dense, [(1, "a", "billing retries fail"), (2, "a", "lunch menu today")])
     assert dense.search(db, scope("a"), "billing retries", 5) == []
-    report = dense.embed_pending(db)
+    report = dense.embed(db)
     assert (report.embedded, report.remaining, report.error) == (2, 0, None)
     hits = dense.search(db, scope("a"), "billing retries", 5)
     assert ids(hits) == [1, 2]
@@ -97,7 +97,7 @@ def test_prefix_is_embedded_with_the_text(db, dense):
     db.execute("INSERT INTO chunks VALUES (1,'i1','a',0,0,?,?)", (chunk.prefix, chunk.text))
     dense.add(db, [chunk])
     db.commit()
-    dense.embed_pending(db)
+    dense.embed(db)
     assert "Payments runbook" in dense.embedder.seen[0] and "restart it" in dense.embedder.seen[0]
 
 
@@ -116,7 +116,7 @@ def test_matches_brute_force_over_many_chunks(db):
     dense = ExactDense(Fixed())
     dense.create(db)
     put(db, dense, [(i, f"c{i % 7}", str(i)) for i in vectors])
-    dense.embed_pending(db)
+    dense.embed(db)
     readable = {"c1", "c4", "c5"}
     truth = {i: v @ query / np.linalg.norm(v) / np.linalg.norm(query)
              for i, v in vectors.items() if f"c{i % 7}" in readable}
@@ -129,7 +129,7 @@ def test_matches_brute_force_over_many_chunks(db):
 
 def test_unreadable_unknown_and_empty_scopes_return_nothing(db, dense):
     put(db, dense, [(1, "secret", "merger plan")])
-    dense.embed_pending(db)
+    dense.embed(db)
     dense.embedder.seen.clear()
     assert dense.search(db, scope("other"), "merger plan", 5) == []
     assert dense.search(db, scope(), "merger plan", 5) == []
@@ -147,7 +147,7 @@ def test_noninterference_hidden_content_changes_nothing(tmp_path):
         dense = ExactDense(HashEmbedder())
         dense.create(db)
         put(db, dense, rows)
-        dense.embed_pending(db, batch_size=7)
+        dense.embed(db, batch_size=7)
         reader = scope("open0", "open1", "open2")
         results.append((
             [dense.search(db, reader, query, limit)
@@ -160,15 +160,15 @@ def test_noninterference_hidden_content_changes_nothing(tmp_path):
 
 def test_incomplete_reports_only_the_callers_scope(db, dense):
     put(db, dense, [(1, "open", "a"), (2, "secret", "b")])
-    dense.embed_pending(db, limit=1)
+    dense.embed(db, limit=1)
     assert dense.incomplete(db, scope("open")) is False
     assert dense.incomplete(db, scope("secret")) is True
     assert dense.incomplete(db, scope()) is False
 
 
-def test_ties_are_ordered_by_item_then_chunk(db, dense):
+def test_ties_are_ordered_by_chunk_id(db, dense):
     put(db, dense, [(i, "a", "same words") for i in (9, 3, 5, 1)])
-    dense.embed_pending(db)
+    dense.embed(db)
     assert ids(dense.search(db, scope("a"), "same words", 2)) == [1, 3]
 
 
@@ -176,11 +176,13 @@ def test_removed_chunks_are_gone_before_and_after_embedding(db, dense):
     chunks = put(db, dense, [(1, "a", "one"), (2, "a", "two"), (3, "a", "three")])
     dense.remove(db, chunks[:1])
     db.commit()
-    dense.embed_pending(db)
+    dense.embed(db)
     dense.remove(db, chunks[1:2])
     assert ids(dense.search(db, scope("a"), "one two", 9)) == [3]
-    for table in ("dense_int8", "dense_float16"):
-        assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM dense_chunks").fetchone() == (1,)
+    assert db.execute("SELECT count, length(vectors) FROM dense_blocks").fetchall() == [(1, DIM)]
+    dense.remove(db, chunks)
+    assert db.execute("SELECT count(*) FROM dense_blocks").fetchone() == (0,)
     assert db.execute("SELECT count(*) FROM dense_pending").fetchone() == (0,)
 
 
@@ -196,7 +198,7 @@ def test_chunk_removed_while_the_model_runs_is_not_stored(db):
     dense.create(db)
     chunks = []
     chunks += put(db, dense, [(1, "a", "keep"), (2, "a", "revoked")])
-    report = dense.embed_pending(db)
+    report = dense.embed(db)
     assert report.embedded == 1
     assert ids(dense.search(db, scope("a"), "revoked", 9)) == [1]
 
@@ -210,20 +212,20 @@ def test_no_transaction_is_open_while_the_model_runs(db):
     dense = ExactDense(Checks())
     dense.create(db)
     put(db, dense, [(i, "a", f"t{i}") for i in range(1, 6)])
-    assert dense.embed_pending(db, batch_size=2).embedded == 5
+    assert dense.embed(db, batch_size=2).embedded == 5
 
 
 def test_embed_pending_refuses_to_run_inside_a_transaction(db, dense):
     put(db, dense, [(1, "a", "x")])
     db.execute("BEGIN")
     with pytest.raises(RuntimeError, match="transaction"):
-        dense.embed_pending(db)
+        dense.embed(db)
 
 
 def test_filters(db, dense):
     put(db, dense, [(1, "a", "x")], source="slack", kind="message", updated_at=100)
     put(db, dense, [(2, "a", "x")], source="github", kind="issue", updated_at=200)
-    dense.embed_pending(db)
+    dense.embed(db)
 
     def found(**kwargs):
         return ids(dense.search(db, scope("a"), "x", 9, Filters(**kwargs)))
@@ -237,21 +239,21 @@ def test_filters(db, dense):
 
 def test_models_are_never_mixed(db, dense):
     put(db, dense, [(1, "a", "x")])
-    dense.embed_pending(db)
+    dense.embed(db)
     for other in (HashEmbedder(name="other"), HashEmbedder(dim=8)):
         with pytest.raises(EmbedderMismatch):
             ExactDense(other).search(db, scope("a"), "x", 5)
         with pytest.raises(EmbedderMismatch):
-            ExactDense(other).embed_pending(db)
+            ExactDense(other).embed(db)
 
 
 def test_reset_queues_everything_for_the_new_model(db, dense):
     put(db, dense, [(1, "a", "x"), (2, "a", "y")])
-    dense.embed_pending(db)
+    dense.embed(db)
     other = ExactDense(HashEmbedder(name="other", dim=8))
     other.reset(db)
     assert other.search(db, scope("a"), "x", 5) == []
-    assert other.embed_pending(db).embedded == 2
+    assert other.embed(db).embedded == 2
     assert ids(other.search(db, scope("a"), "x", 5))[0] == 1
 
 
@@ -259,9 +261,9 @@ def test_a_failing_text_does_not_block_the_others(db):
     dense = ExactDense(HashEmbedder(fail_on="poison"))
     dense.create(db)
     put(db, dense, [(1, "a", "poison"), (2, "a", "fine"), (3, "a", "good")])
-    first = dense.embed_pending(db)
+    first = dense.embed(db)
     assert first.error == "RuntimeError"        # the class only: messages can quote text or keys
-    dense.embed_pending(db)
+    dense.embed(db)
     assert set(ids(dense.search(db, scope("a"), "fine good", 9))) == {2, 3}
     assert dense.incomplete(db, scope("a")) is True
 
@@ -275,17 +277,17 @@ def test_malformed_model_output_is_rejected(db, bad):
     dense = ExactDense(Bad())
     dense.create(db)
     put(db, dense, [(1, "a", "x")])
-    report = dense.embed_pending(db)
+    report = dense.embed(db)
     assert report.embedded == 0 and report.remaining == 1 and report.error
 
 
 def test_adding_a_chunk_again_replaces_it(db, dense):
     chunks = put(db, dense, [(1, "a", "x")])
-    dense.embed_pending(db)
+    dense.embed(db)
     dense.add(db, chunks)
     db.commit()
     assert dense.search(db, scope("a"), "x", 5) == []
-    dense.embed_pending(db)
+    dense.embed(db)
     assert ids(dense.search(db, scope("a"), "x", 5)) == [1]
 
 
@@ -293,8 +295,65 @@ def test_a_rolled_back_sync_leaves_no_trace(db, dense):
     db.execute("BEGIN")
     dense.add(db, [Chunk(1, "i1", "a", 0, 0, "", "x")])
     db.rollback()
-    assert dense.embed_pending(db).remaining == 0
+    assert dense.embed(db).remaining == 0
 
 
 def test_create_is_idempotent(db, dense):
     dense.create(db)
+
+
+def test_embed_pending_opens_its_own_connection_and_returns_what_waits(tmp_path):
+    path = tmp_path / "store.db"
+    db = make_db(path)
+    dense = ExactDense(HashEmbedder(fail_on="poison"), path)
+    dense.create(db)
+    put(db, dense, [(1, "a", "one"), (2, "a", "two"), (3, "a", "poison")])
+    assert dense.embed_pending(2) == 1
+    assert dense.last_error is None
+    assert dense.embed_pending(2) == 1
+    assert dense.last_error == "RuntimeError"
+    assert set(ids(dense.search(db, scope("a"), "one", 9))) == {1, 2}
+    db.close()
+
+
+def test_only_narrows_within_the_scope_and_filters(db, dense):
+    put(db, dense, [(1, "a", "x"), (2, "a", "x y"), (3, "secret", "x")])
+    put(db, dense, [(4, "a", "x")], kind="issue")
+    dense.embed(db)
+    vector = dense.embedder.query("x")
+
+    def found(only, filters=Filters()):
+        return ids(dense.search_vector(db, scope("a"), vector, 9, filters, only))
+
+    assert found({2, 1, 3, 99}) == [1, 2]
+    assert found({3}) == found({99}) == found(set()) == []
+    assert found({1, 4}, Filters(kinds=frozenset({"issue"}))) == [4]
+    everything = dense.search_vector(db, scope("a"), vector, 9)
+    assert dense.search_vector(db, scope("a"), vector, 9, only={1, 2, 4}) == everything
+
+
+def test_random_updates_match_brute_force(db):
+    """Many small adds and removals, so blocks fill, shrink, empty and refill."""
+    rng = np.random.default_rng(5)
+    dense = ExactDense(HashEmbedder())
+    dense.create(db)
+    live, next_id = {}, 1
+    for _ in range(40):
+        rows = [(next_id + i, f"c{rng.integers(3)}", f"w{rng.integers(50)} w{rng.integers(50)}")
+                for i in range(30)]
+        next_id += 30
+        live |= {chunk.id: chunk for chunk in put(db, dense, rows)}
+        dense.embed(db, batch_size=17)
+        gone = rng.choice(sorted(live), 15, replace=False)
+        dense.remove(db, [live.pop(int(i)) for i in gone])
+        db.commit()
+    query = np.array(dense.embedder.query("w1 w2"))
+    query /= np.linalg.norm(query)
+    truth = {}
+    for chunk in live.values():
+        if chunk.container_id != "c0":
+            vector = np.array(dense.embedder._vector(chunk.text))
+            truth[chunk.id] = vector @ query / np.linalg.norm(vector)
+    found = {h.chunk_id: h.score for h in dense.search(db, scope("c1", "c2"), "w1 w2", 10_000)}
+    assert found == pytest.approx(truth, abs=2e-3)
+    assert db.execute("SELECT max(count) FROM dense_blocks").fetchone()[0] <= 128

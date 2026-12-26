@@ -50,7 +50,8 @@ class FastEmbedEmbedder:
         self.name = f"fastembed:{model}"
 
     def documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [vector.tolist() for vector in self._model.passage_embed(list(texts), batch_size=self._batch_size)]
+        vectors = self._model.passage_embed(list(texts), batch_size=self._batch_size)
+        return [vector.tolist() for vector in vectors]
 
     def query(self, text: str) -> list[float]:
         if self._query_prefix is not None:
@@ -73,8 +74,8 @@ class FastEmbedReranker:
 class OpenVINOEmbedder:
     """Qwen3-Embedding on Intel, from a folder such as OpenVINO/Qwen3-Embedding-0.6B-int8-ov."""
 
-    def __init__(self, folder: str | Path, *, device: str = "GPU", max_length: int = 1024, batch_size: int = 8,
-                 task: str = QUERY_TASK) -> None:
+    def __init__(self, folder: str | Path, *, device: str = "GPU", max_length: int = 1024,
+                 batch_size: int = 8, task: str = QUERY_TASK) -> None:
         path = _folder(folder)
         genai = _load("openvino_genai", "openvino-genai")
         config = genai.TextEmbeddingPipeline.Config()
@@ -101,8 +102,8 @@ class OpenVINOEmbedder:
 class OpenVINOReranker:
     """Qwen3-Reranker on Intel, from a folder such as OpenVINO/Qwen3-Reranker-0.6B-int8-ov."""
 
-    def __init__(self, folder: str | Path, *, device: str = "GPU", max_length: int = 1024, batch_size: int = 8,
-                 max_chars: int = 3000, task: str = QUERY_TASK) -> None:
+    def __init__(self, folder: str | Path, *, device: str = "GPU", max_length: int = 2048,
+                 batch_size: int = 8, max_chars: int = 1800, task: str = QUERY_TASK) -> None:
         path = _folder(folder)
         genai = _load("openvino_genai", "openvino-genai")
         config = genai.TextRerankPipeline.Config()
@@ -117,7 +118,7 @@ class OpenVINOReranker:
 
     def scores(self, query: str, texts: Sequence[str]) -> list[float]:
         question = f"{_RERANK_BEFORE}<Instruct>: {self._task}\n<Query>: {query}\n"
-        # Cut here, not by max_length, which would cut off the closing part that the model answers after.
+        # Cut here, not by max_length, which would drop the closing part that the model answers after.
         documents = [f"<Document>: {text[:self._max_chars]}{_RERANK_AFTER}" for text in texts]
         scores = [float("nan")] * len(documents)
         for start in range(0, len(documents), self._batch_size):

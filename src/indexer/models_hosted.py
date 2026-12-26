@@ -7,12 +7,16 @@ docs.voyageai.com/reference and docs.cohere.com/v2/reference. Not tried with a l
 from __future__ import annotations
 
 import os
+import ssl
 import time
 from collections.abc import Callable, Iterator, Sequence
+from functools import lru_cache
 from typing import Any
 
 import httpx
 
+VOYAGE_URL = "https://api.voyageai.com/v1"
+COHERE_URL = "https://api.cohere.com/v2"
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _MAX_WAIT_SECONDS = 30.0
 
@@ -23,21 +27,22 @@ class HostedModelError(RuntimeError):
 
 class _Client:
     def __init__(self, provider: str, key_variable: str, base_url: str, allow_sending_text: bool,
-                 timeout: float, attempts: int, transport: httpx.BaseTransport | None,
-                 sleep: Callable[[float], None]) -> None:
+                 timeout: float, attempts: int) -> None:
         if allow_sending_text is not True:
-            raise HostedModelError(f"{provider} would receive company text: set allow_sending_text=True to allow it")
+            raise HostedModelError(f"{provider} would receive company text: set allow_sending_text=True")
+        url = httpx.URL(base_url)
+        if url.scheme != "https" and url.host not in ("127.0.0.1", "localhost"):
+            raise HostedModelError("base_url must use https")
         key = os.environ.get(key_variable)
         if not key:
             raise HostedModelError(f"{key_variable} is not set")
         self._provider = provider
         self._attempts = attempts
-        self._sleep = sleep
-        self._http = httpx.Client(base_url=base_url, timeout=timeout, transport=transport,
+        self._http = httpx.Client(base_url=base_url, timeout=timeout, verify=_tls(),
                                   headers={"Authorization": f"Bearer {key}"})
 
     def post(self, path: str, body: dict[str, Any], read: Callable[[Any], Any]) -> Any:
-        """POST and pass the decoded reply to `read`. Retries rate limits, server errors and lost connections."""
+        """POST, then `read` the decoded reply. Retries rate limits, server errors and lost connections."""
         for attempt in range(1, self._attempts + 1):
             wait = 2.0 ** (attempt - 1)
             try:
@@ -55,8 +60,14 @@ class _Client:
                     break
                 wait = _retry_after(response) or wait
             if attempt < self._attempts:
-                self._sleep(min(wait, _MAX_WAIT_SECONDS))
+                time.sleep(min(wait, _MAX_WAIT_SECONDS))
         raise HostedModelError(f"{self._provider} request failed: {problem}")
+
+
+@lru_cache
+def _tls() -> ssl.SSLContext:
+    """The usual certificate checks. Shared, because loading the certificates is slow."""
+    return httpx.create_ssl_context()
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -89,11 +100,8 @@ def _in_order(rows: list[dict[str, Any]], value: str, count: int) -> list[Any]:
 
 class VoyageEmbedder:
     def __init__(self, model: str = "voyage-4-large", dim: int = 1024, *, allow_sending_text: bool = False,
-                 timeout: float = 30.0, attempts: int = 4, base_url: str = "https://api.voyageai.com/v1",
-                 transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
-        self._client = _Client("Voyage", "VOYAGE_API_KEY", base_url, allow_sending_text, timeout, attempts,
-                               transport, sleep)
+                 timeout: float = 30.0, attempts: int = 4, base_url: str = VOYAGE_URL) -> None:
+        self._client = _Client("Voyage", "VOYAGE_API_KEY", base_url, allow_sending_text, timeout, attempts)
         self.model = model
         self.dim = dim
         self.name = f"voyage:{model}:{dim}"
@@ -101,7 +109,8 @@ class VoyageEmbedder:
     def documents(self, texts: Sequence[str]) -> list[list[float]]:
         # The limits are 1,000 texts and, for voyage-4-large, 120,000 tokens. Two characters per token is
         # a cautious guess for company text.
-        return [vector for batch in _batches(texts, 1000, 240_000) for vector in self._embed(batch, "document")]
+        return [vector for batch in _batches(texts, 1000, 240_000)
+                for vector in self._embed(batch, "document")]
 
     def query(self, text: str) -> list[float]:
         return self._embed([text], "query")[0]
@@ -114,11 +123,8 @@ class VoyageEmbedder:
 
 class CohereEmbedder:
     def __init__(self, model: str = "embed-v5.0-pro", dim: int = 1024, *, allow_sending_text: bool = False,
-                 timeout: float = 30.0, attempts: int = 4, base_url: str = "https://api.cohere.com/v2",
-                 transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
-        self._client = _Client("Cohere", "COHERE_API_KEY", base_url, allow_sending_text, timeout, attempts,
-                               transport, sleep)
+                 timeout: float = 30.0, attempts: int = 4, base_url: str = COHERE_URL) -> None:
+        self._client = _Client("Cohere", "COHERE_API_KEY", base_url, allow_sending_text, timeout, attempts)
         self.model = model
         self.dim = dim
         self.name = f"cohere:{model}:{dim}"
@@ -144,11 +150,8 @@ class CohereEmbedder:
 
 class VoyageReranker:
     def __init__(self, model: str = "rerank-3", *, allow_sending_text: bool = False,
-                 timeout: float = 10.0, attempts: int = 2, base_url: str = "https://api.voyageai.com/v1",
-                 transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
-        self._client = _Client("Voyage", "VOYAGE_API_KEY", base_url, allow_sending_text, timeout, attempts,
-                               transport, sleep)
+                 timeout: float = 10.0, attempts: int = 2, base_url: str = VOYAGE_URL) -> None:
+        self._client = _Client("Voyage", "VOYAGE_API_KEY", base_url, allow_sending_text, timeout, attempts)
         self.model = model
         self.name = f"voyage:{model}"
 
@@ -162,11 +165,8 @@ class VoyageReranker:
 
 class CohereReranker:
     def __init__(self, model: str = "rerank-v5.0-pro", *, allow_sending_text: bool = False,
-                 timeout: float = 10.0, attempts: int = 2, base_url: str = "https://api.cohere.com/v2",
-                 transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
-        self._client = _Client("Cohere", "COHERE_API_KEY", base_url, allow_sending_text, timeout, attempts,
-                               transport, sleep)
+                 timeout: float = 10.0, attempts: int = 2, base_url: str = COHERE_URL) -> None:
+        self._client = _Client("Cohere", "COHERE_API_KEY", base_url, allow_sending_text, timeout, attempts)
         self.model = model
         self.name = f"cohere:{model}"
 

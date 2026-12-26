@@ -1,16 +1,18 @@
 """Exact vector search over readable containers, stored in the store's SQLite file.
 
 Each chunk has an int8 vector, scanned to pick candidates, and a float16 vector, used to score them.
-The int8 rows are keyed by container, so a search reads only the containers in its scope.
+The int8 vectors are packed in blocks. A block holds chunks of one container, so a search reads only
+the containers in its scope, and reads them in large pieces.
 """
 from __future__ import annotations
 
-import heapq
 import logging
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 
@@ -19,18 +21,20 @@ from .ports import Embedder
 
 log = logging.getLogger(__name__)
 
-# dense_int8.key = container number << 40 | chunk id, so one container is one contiguous key range.
-_CHUNK_BITS = 40
-_SCAN_ROWS = 1024
+_BLOCK_ROWS = 128
 _LOOKUP_ROWS = 500
 _MAX_FAILURES_IN_A_ROW = 3
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS dense_model(one INTEGER PRIMARY KEY CHECK (one = 1), name TEXT, dim INTEGER)",
-    "CREATE TABLE IF NOT EXISTS dense_containers(no INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE)",
-    """CREATE TABLE IF NOT EXISTS dense_int8(
-        key INTEGER PRIMARY KEY, chunk_id INTEGER UNIQUE, item_id TEXT, vector BLOB)""",
-    "CREATE TABLE IF NOT EXISTS dense_float16(chunk_id INTEGER PRIMARY KEY, vector BLOB)",
+    "CREATE TABLE IF NOT EXISTS dense_kinds(id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+    # Row n of a block is chunk_ids[n], kinds[n], updated[n] and vectors[n].
+    """CREATE TABLE IF NOT EXISTS dense_blocks(
+        id INTEGER PRIMARY KEY, container_id TEXT NOT NULL, source TEXT NOT NULL, count INTEGER NOT NULL,
+        chunk_ids BLOB, kinds BLOB, updated BLOB, vectors BLOB)""",
+    "CREATE INDEX IF NOT EXISTS dense_blocks_container ON dense_blocks(container_id, count)",
+    """CREATE TABLE IF NOT EXISTS dense_chunks(
+        chunk_id INTEGER PRIMARY KEY, item_id TEXT NOT NULL, block_id INTEGER NOT NULL, vector BLOB)""",
     # seq identifies one add(): a vector is stored only if its row was not replaced while the model ran.
     """CREATE TABLE IF NOT EXISTS dense_pending(
         seq INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER UNIQUE, container_id TEXT,
@@ -52,9 +56,39 @@ class EmbedReport:
     error: str | None = None    # exception class only: messages can quote content
 
 
+@dataclass
+class _Rows:
+    """The parallel arrays of a block."""
+    chunk_ids: np.ndarray
+    kinds: np.ndarray
+    updated: np.ndarray
+    vectors: np.ndarray
+
+    @classmethod
+    def load(cls, blobs: Sequence[bytes]) -> _Rows:
+        ids = np.frombuffer(blobs[0], np.int64)
+        return cls(ids, np.frombuffer(blobs[1], np.int32), np.frombuffer(blobs[2], np.float64),
+                   np.frombuffer(blobs[3], np.int8).reshape(len(ids), -1))
+
+    def blobs(self) -> tuple[bytes, ...]:
+        return tuple(array.tobytes() for array in self._arrays())
+
+    def take(self, index: slice | np.ndarray) -> _Rows:
+        return _Rows(*(array[index] for array in self._arrays()))
+
+    def followed_by(self, other: _Rows) -> _Rows:
+        return _Rows(*map(np.concatenate, zip(self._arrays(), other._arrays(), strict=True)))
+
+    def _arrays(self) -> tuple[np.ndarray, ...]:
+        return self.chunk_ids, self.kinds, self.updated, self.vectors
+
+
 class ExactDense:
-    def __init__(self, embedder: Embedder | None = None) -> None:
+    def __init__(self, embedder: Embedder, path: str | Path | None = None) -> None:
+        """`path` is the store's file. Only embed_pending needs it, to open its own connection."""
         self.embedder = embedder
+        self.path = path
+        self.last_error: str | None = None      # for operators: class name of the last model failure
 
     # Updated inside the store's transaction.
 
@@ -63,9 +97,22 @@ class ExactDense:
             db.execute(statement)
 
     def remove(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None:
-        ids = [(chunk.id,) for chunk in chunks]
-        for table in ("dense_int8", "dense_float16", "dense_pending"):
-            db.executemany(f"DELETE FROM {table} WHERE chunk_id = ?", ids)
+        gone: dict[int, list[int]] = {}
+        for chunk in chunks:
+            db.execute("DELETE FROM dense_pending WHERE chunk_id = ?", (chunk.id,))
+            row = db.execute("SELECT block_id FROM dense_chunks WHERE chunk_id = ?", (chunk.id,)).fetchone()
+            if row:
+                gone.setdefault(row[0], []).append(chunk.id)
+        for block_id, ids in gone.items():
+            blobs = db.execute("SELECT chunk_ids, kinds, updated, vectors FROM dense_blocks WHERE id = ?",
+                               (block_id,)).fetchone()
+            rows = _Rows.load(blobs)
+            rows = rows.take(~np.isin(rows.chunk_ids, ids))
+            if len(rows.chunk_ids):
+                _update_block(db, block_id, rows)
+            else:
+                db.execute("DELETE FROM dense_blocks WHERE id = ?", (block_id,))
+            db.executemany("DELETE FROM dense_chunks WHERE chunk_id = ?", [(id,) for id in ids])
 
     def add(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None:
         """Queue chunks for embedding. No model runs here, so a sync never waits for one."""
@@ -73,23 +120,35 @@ class ExactDense:
         db.executemany("INSERT INTO dense_pending(chunk_id, container_id) VALUES (?, ?)",
                        [(chunk.id, chunk.container_id) for chunk in chunks])
 
-    # Run separately, on a writable connection with no open transaction.
+    # Run separately from the store's transactions.
 
-    def embed_pending(self, db: sqlite3.Connection, batch_size: int = 64,
-                      limit: int | None = None) -> EmbedReport:
-        """Embed queued chunks, committing after each batch. Model failures are reported, not raised."""
-        embedder = self._embedder()
+    def embed_pending(self, limit: int | None = None) -> int:
+        """Embed up to `limit` queued chunks. Returns how many still wait: for operators, not callers.
+
+        If the number did not fall, the model failed: see last_error, and wait before trying again."""
+        if self.path is None:
+            raise RuntimeError("ExactDense needs the database path to embed")
+        with closing(sqlite3.connect(self.path, isolation_level=None, timeout=30)) as db:
+            report = self.embed(db, limit)
+        self.last_error = report.error
+        return report.remaining
+
+    def embed(self, db: sqlite3.Connection, limit: int | None = None, batch_size: int = 64) -> EmbedReport:
+        """embed_pending on a given writable connection. Commits after each batch.
+        Model failures are reported, not raised."""
+        embedder = self.embedder
         self._check_model(db, embedder.name, embedder.dim)
         if db.in_transaction:
-            raise RuntimeError("embed_pending needs a connection without an open transaction")
+            raise RuntimeError("embedding needs a connection without an open transaction")
         embedded = failures = 0
         error = None
-        last_seen = (0, 0)      # each row is tried at most once per call
+        last_seen = (0, 0)
         budget = limit if limit is not None else float("inf")
         while budget > 0 and failures < _MAX_FAILURES_IN_A_ROW:
             rows = db.execute(
-                """SELECT p.attempts, p.seq, p.chunk_id, p.container_id, c.item_id, c.prefix, c.text
-                   FROM dense_pending p JOIN chunks c ON c.id = p.chunk_id
+                """SELECT p.attempts, p.seq, p.chunk_id, p.container_id, c.item_id,
+                          i.source, i.kind, i.updated_at, c.prefix, c.text
+                   FROM dense_pending p JOIN chunks c ON c.id = p.chunk_id JOIN items i ON i.id = c.item_id
                    WHERE (p.attempts, p.seq) > (?, ?) ORDER BY p.attempts, p.seq LIMIT ?""",
                 (*last_seen, int(min(batch_size, budget)))).fetchall()
             if not rows:
@@ -121,7 +180,7 @@ class ExactDense:
         """Drop all vectors and queue every chunk again, to change the model."""
         with db:
             db.execute("BEGIN IMMEDIATE")
-            for table in ("dense_model", "dense_int8", "dense_float16", "dense_pending"):
+            for table in ("dense_model", "dense_blocks", "dense_chunks", "dense_pending"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("""INSERT INTO dense_pending(chunk_id, container_id)
                           SELECT id, container_id FROM chunks""")
@@ -134,16 +193,19 @@ class ExactDense:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT OR IGNORE INTO dense_model VALUES (1, ?, ?)", (embedder.name, embedder.dim))
             self._check_model(db, embedder.name, embedder.dim)
-            for i, (_, seq, chunk_id, container_id, item_id, *_) in enumerate(rows):
-                if not db.execute("DELETE FROM dense_pending WHERE seq = ?", (seq,)).rowcount:
-                    continue
-                db.execute("INSERT OR IGNORE INTO dense_containers(id) VALUES (?)", (container_id,))
-                number, = db.execute("SELECT no FROM dense_containers WHERE id = ?",
-                                     (container_id,)).fetchone()
-                db.execute("INSERT INTO dense_int8 VALUES (?, ?, ?, ?)",
-                           (number << _CHUNK_BITS | chunk_id, chunk_id, item_id, small[i].tobytes()))
-                db.execute("INSERT INTO dense_float16 VALUES (?, ?)", (chunk_id, exact[i].tobytes()))
-                saved += 1
+            groups: dict[tuple[str, str], list[int]] = {}
+            for i, (_, seq, _, container_id, _, source, *_) in enumerate(rows):
+                if db.execute("DELETE FROM dense_pending WHERE seq = ?", (seq,)).rowcount:
+                    groups.setdefault((container_id, source), []).append(i)
+            for (container_id, source), group in groups.items():
+                new = _Rows(np.array([rows[i][2] for i in group], np.int64),
+                            np.array([_kind_id(db, rows[i][6]) for i in group], np.int32),
+                            np.array([rows[i][7] for i in group], np.float64), small[group])
+                block_of = _append(db, container_id, source, new)
+                db.executemany("INSERT INTO dense_chunks VALUES (?, ?, ?, ?)",
+                               [(rows[i][2], rows[i][4], block_of[rows[i][2]], exact[i].tobytes())
+                                for i in group])
+                saved += len(group)
         return saved
 
     # Reads. All take a Scope.
@@ -152,82 +214,78 @@ class ExactDense:
                filters: Filters = Filters()) -> list[Hit]:
         if not scope.containers or limit <= 0:
             return []
-        embedder = self._embedder()
-        self._check_model(db, embedder.name, embedder.dim)
-        return self.search_vector(db, scope, embedder.query(query), embedder.name, limit, filters)
+        self._check_model(db, self.embedder.name, self.embedder.dim)
+        return self.search_vector(db, scope, self.embedder.query(query), limit, filters)
 
-    def search_vector(self, db: sqlite3.Connection, scope: Scope, vector: Sequence[float], model: str,
-                      limit: int, filters: Filters = Filters()) -> list[Hit]:
-        """Cosine similarity, best first. `model` names the embedder that produced `vector`."""
+    def search_vector(self, db: sqlite3.Connection, scope: Scope, vector: Sequence[float], limit: int,
+                      filters: Filters = Filters(), only: Collection[int] | None = None) -> list[Hit]:
+        """Cosine similarity to a vector from self.embedder, best first. `only` narrows to those chunk ids."""
         if not scope.containers or limit <= 0:
             return []
-        self._check_model(db, model, len(vector))
-        query = _unit_rows([vector], 1, len(vector))[0]
+        self._check_model(db, self.embedder.name, self.embedder.dim)
+        query = _unit_rows([vector], 1, self.embedder.dim)[0]
+        ids, scores = self._scan(db, scope, query, filters, only)
         keep = max(4 * limit, 100)
-        best: list[tuple[float, str, int]] = []
-        for ids, items, scores in self._scan(db, scope, query, filters):
-            # Keep ties at the cut, so that order never depends on where a batch ended.
-            if len(scores) > keep:
-                cut = np.partition(scores, -keep)[-keep]
-                chosen = np.flatnonzero(scores >= cut)
-            else:
-                chosen = range(len(scores))
-            best += [(-float(scores[i]), items[i], ids[i]) for i in chosen]
-            best = heapq.nsmallest(keep, best)
-        exact = self._exact_scores(db, [chunk_id for _, _, chunk_id in best], query)
-        ranked = sorted((-exact[chunk_id], item_id, chunk_id) for _, item_id, chunk_id in best)
-        return [Hit(chunk_id, item_id, -score) for score, item_id, chunk_id in ranked[:limit]]
+        if len(ids) > keep:
+            # Ties at the cut all stay, so that the order never depends on where a vector is stored.
+            ids = ids[scores >= np.partition(scores, -keep)[-keep]]
+        ranked = sorted(self._rescored(db, ids.tolist(), query), key=lambda hit: (-hit.score, hit.chunk_id))
+        return ranked[:limit]
 
     def incomplete(self, db: sqlite3.Connection, scope: Scope) -> bool:
         """Whether a readable chunk still waits for its vector. Says nothing about other containers."""
         sql = "SELECT 1 FROM dense_pending WHERE container_id = ? LIMIT 1"
         return any(db.execute(sql, (container,)).fetchone() for container in scope.containers)
 
-    def _scan(self, db: sqlite3.Connection, scope: Scope, query: np.ndarray,
-              filters: Filters) -> Iterator[tuple[list[int], list[str], np.ndarray]]:
-        """Batches of readable chunks with approximate scores. Memory use does not grow with the index."""
-        join, where, params = _filter_sql(filters)
-        sql = f"""SELECT v.chunk_id, v.item_id, v.vector FROM dense_int8 v {join}
-                  WHERE v.key BETWEEN ? AND ? {where} ORDER BY v.key"""
-        buffer = np.empty((_SCAN_ROWS, len(query)), np.float32)
+    def _scan(self, db: sqlite3.Connection, scope: Scope, query: np.ndarray, filters: Filters,
+              only: Collection[int] | None) -> tuple[np.ndarray, np.ndarray]:
+        """Approximate scores of all readable chunks. Holds one block and 12 bytes per chunk in memory."""
+        sql = "SELECT chunk_ids, kinds, updated, vectors FROM dense_blocks WHERE container_id = ?"
+        sources = sorted(filters.sources) if filters.sources is not None else []
+        if filters.sources is not None:
+            sql += f" AND source IN ({_marks(sources)})"
+        wanted = None if only is None else np.array(sorted(only), np.int64)
+        allowed_kinds = None
+        if filters.kinds is not None:
+            allowed_kinds = [id for id, name in db.execute("SELECT id, name FROM dense_kinds")
+                             if name in filters.kinds]
+        after, before = _epoch(filters.after), _epoch(filters.before)
 
-        def score(rows: list[tuple]) -> tuple[list[int], list[str], np.ndarray]:
-            ids, items, blobs = zip(*rows, strict=True)
-            batch = buffer[:len(rows)]
-            np.copyto(batch, np.frombuffer(b"".join(blobs), np.int8).reshape(batch.shape))
-            norms = np.sqrt(np.einsum("ij,ij->i", batch, batch))
-            return list(ids), list(items), batch @ query / norms
+        buffer = np.empty((_BLOCK_ROWS, len(query)), np.float32)
+        found_ids: list[np.ndarray] = [np.empty(0, np.int64)]
+        found_scores: list[np.ndarray] = [np.empty(0, np.float32)]
+        for container in sorted(scope.containers):
+            for blobs in db.execute(sql + " ORDER BY id", (container, *sources)):
+                rows = _Rows.load(blobs)
+                keep = np.ones(len(rows.chunk_ids), bool)
+                if wanted is not None:
+                    keep &= np.isin(rows.chunk_ids, wanted)
+                if allowed_kinds is not None:
+                    keep &= np.isin(rows.kinds, allowed_kinds)
+                if after is not None:
+                    keep &= rows.updated >= after
+                if before is not None:
+                    keep &= rows.updated < before
+                if not keep.any():
+                    continue
+                batch = buffer[:len(keep)]
+                np.copyto(batch, rows.vectors)
+                scores = batch @ query / np.sqrt(np.einsum("ij,ij->i", batch, batch))
+                found_ids.append(rows.chunk_ids[keep])
+                found_scores.append(scores[keep])
+        return np.concatenate(found_ids), np.concatenate(found_scores)
 
-        waiting: list[tuple] = []
-        for container in sorted(scope.containers):      # batches must not depend on hidden containers
-            row = db.execute("SELECT no FROM dense_containers WHERE id = ?", (container,)).fetchone()
-            if row is None:
-                continue
-            first = row[0] << _CHUNK_BITS
-            cursor = db.execute(sql, (first, first | (1 << _CHUNK_BITS) - 1, *params))
-            while rows := cursor.fetchmany(_SCAN_ROWS - len(waiting)):
-                waiting += rows
-                if len(waiting) == _SCAN_ROWS:
-                    yield score(waiting)
-                    waiting = []
-        if waiting:
-            yield score(waiting)
-
-    def _exact_scores(self, db: sqlite3.Connection, ids: list[int], query: np.ndarray) -> dict[int, float]:
-        scores: dict[int, float] = {}
+    def _rescored(self, db: sqlite3.Connection, ids: list[int], query: np.ndarray) -> list[Hit]:
+        hits: list[Hit] = []
         for start in range(0, len(ids), _LOOKUP_ROWS):
             part = ids[start:start + _LOOKUP_ROWS]
-            rows = db.execute(
-                f"SELECT chunk_id, vector FROM dense_float16 WHERE chunk_id IN ({_marks(part)})", part)
-            for chunk_id, blob in rows:
-                # Scored one at a time: a matrix product can differ in the last bit with the row's position.
-                scores[chunk_id] = float(np.frombuffer(blob, np.float16).astype(np.float32) @ query)
-        return scores
-
-    def _embedder(self) -> Embedder:
-        if self.embedder is None:
-            raise RuntimeError("no embedder configured")
-        return self.embedder
+            rows = db.execute(f"""SELECT chunk_id, item_id, vector FROM dense_chunks
+                                  WHERE chunk_id IN ({_marks(part)})""", part)
+            for chunk_id, item_id, blob in rows:
+                # One at a time: a matrix product can differ in the last bit with the row's position.
+                vector = np.frombuffer(blob, np.float16).astype(np.float32)
+                hits.append(Hit(chunk_id, item_id, float(vector @ query)))
+        return hits
 
     def _check_model(self, db: sqlite3.Connection, name: str, dim: int) -> None:
         stored = db.execute("SELECT name, dim FROM dense_model").fetchone()
@@ -254,22 +312,43 @@ def _marks(values: Sequence[object]) -> str:
     return ",".join("?" * len(values))
 
 
-def _filter_sql(filters: Filters) -> tuple[str, str, list[object]]:
-    conditions: list[str] = []
-    params: list[object] = []
-    for column, allowed in (("source", filters.sources), ("kind", filters.kinds)):
-        if allowed is not None:
-            conditions.append(f"AND i.{column} IN ({_marks(tuple(allowed))})")
-            params += sorted(allowed)
-    for operator, moment in ((">=", filters.after), ("<", filters.before)):
-        if moment is not None:
-            conditions.append(f"AND i.updated_at {operator} ?")
-            params.append(_epoch(moment))
-    join = "JOIN items i ON i.id = v.item_id" if conditions else ""
-    return join, " ".join(conditions), params
+def _kind_id(db: sqlite3.Connection, name: str) -> int:
+    db.execute("INSERT OR IGNORE INTO dense_kinds(name) VALUES (?)", (name,))
+    return db.execute("SELECT id FROM dense_kinds WHERE name = ?", (name,)).fetchone()[0]
 
 
-def _epoch(moment: datetime) -> float:
+def _append(db: sqlite3.Connection, container_id: str, source: str, new: _Rows) -> dict[int, int]:
+    """Fill the container's unfinished blocks, then start new ones. Returns the block of each chunk."""
+    block_of: dict[int, int] = {}
+    while len(new.chunk_ids):
+        row = db.execute(
+            """SELECT id, chunk_ids, kinds, updated, vectors FROM dense_blocks
+               WHERE container_id = ? AND count < ? AND source = ? ORDER BY id LIMIT 1""",
+            (container_id, _BLOCK_ROWS, source)).fetchone()
+        old = _Rows.load(row[1:]) if row else new.take(slice(0))
+        added = new.take(slice(_BLOCK_ROWS - len(old.chunk_ids)))
+        new = new.take(slice(len(added.chunk_ids), None))
+        rows = old.followed_by(added)
+        if row:
+            block_id = row[0]
+            _update_block(db, block_id, rows)
+        else:
+            block_id = db.execute(
+                """INSERT INTO dense_blocks(container_id, source, count, chunk_ids, kinds, updated, vectors)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (container_id, source, len(rows.chunk_ids), *rows.blobs())).lastrowid
+        block_of |= dict.fromkeys(added.chunk_ids.tolist(), block_id)
+    return block_of
+
+
+def _update_block(db: sqlite3.Connection, block_id: int, rows: _Rows) -> None:
+    db.execute("""UPDATE dense_blocks SET count = ?, chunk_ids = ?, kinds = ?, updated = ?, vectors = ?
+                  WHERE id = ?""", (len(rows.chunk_ids), *rows.blobs(), block_id))
+
+
+def _epoch(moment: datetime | None) -> float | None:
+    if moment is None:
+        return None
     if moment.tzinfo is None:
         raise ValueError("filter dates need a time zone")
     return moment.timestamp()
