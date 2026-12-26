@@ -1,9 +1,11 @@
 """BM25 whose statistics come only from the containers the caller can read.
 
 Layout: chunks live in immutable segments, each belonging to one container. A posting list is stored per
-(term, segment), so a query reads rows of readable segments only and sums document counts and lengths over
-exactly those. Removing a chunk marks it dead at once, which takes it out of results and statistics;
-its postings go when the segment is next rewritten. Small segments are merged as they pile up.
+term and segment, so a query reads rows of readable segments only and sums document counts and lengths over
+exactly those. Rows are grouped by partition, 32 consecutive segments, then sorted by term: writes stay in
+one small part of the file, and a query over many containers still finds a term's rows side by side.
+Removing a chunk marks it dead at once, which takes it out of results and statistics; its postings go when
+the segment is next rewritten. Small segments are merged as they pile up.
 
 Terms are stored as 64-bit hashes, so the index holds no readable text. Two terms sharing a hash would be
 treated as one word, which is improbable and affects ranking only, never access.
@@ -26,6 +28,7 @@ import numpy as np
 from .models import Chunk, Filters, Hit, Scope
 
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
+PARTITION_BITS = 5          # 32 segments to a partition
 FANOUT = 8                  # merge once this many segments of similar size exist in a container
 MAX_QUERY_TERMS = 64        # distinct terms scored; later ones in the query are ignored
 
@@ -260,8 +263,8 @@ _SCHEMA = (
         segment INTEGER PRIMARY KEY, ids BLOB NOT NULL, updated BLOB NOT NULL, kinds BLOB NOT NULL,
         terms BLOB NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS lexical_postings(
-        term INTEGER NOT NULL, segment INTEGER NOT NULL, data BLOB NOT NULL,
-        PRIMARY KEY(term, segment)) WITHOUT ROWID""",
+        partition INTEGER NOT NULL, term INTEGER NOT NULL, segment INTEGER NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY(partition, term, segment)) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS lexical_chunks(
         id INTEGER PRIMARY KEY, segment INTEGER NOT NULL, doc INTEGER NOT NULL)""",
 )
@@ -377,8 +380,9 @@ class ScopedBM25:
             lengths = np.frombuffer(lengths, np.int32)
             alive = lengths != DEAD
             rows = db.execute(
-                f"DELETE FROM lexical_postings WHERE segment=? AND term {_IN} RETURNING term, data",
-                (segment, json.dumps(np.frombuffer(terms, np.int64).tolist()))).fetchall()
+                f"DELETE FROM lexical_postings WHERE partition=? AND segment=? AND term {_IN} "
+                "RETURNING term, data", (segment >> PARTITION_BITS, segment,
+                                         json.dumps(np.frombuffer(terms, np.int64).tolist()))).fetchall()
             db.execute("DELETE FROM lexical_segments WHERE segment=?", (segment,))
             db.execute("DELETE FROM lexical_segment_data WHERE segment=?", (segment,))
 
@@ -421,8 +425,9 @@ class ScopedBM25:
         data = postings.tobytes()
         cuts = [*(first * POSTING.itemsize).tolist(), len(data)]
         blobs = [data[a:b] for a, b in pairwise(cuts)]
-        db.executemany("INSERT INTO lexical_postings VALUES(?,?,?)",
-                       zip(terms.tolist(), repeat(segment), blobs, strict=False))
+        db.executemany("INSERT INTO lexical_postings VALUES(?,?,?,?)",
+                       zip(repeat(segment >> PARTITION_BITS), terms.tolist(), repeat(segment), blobs,
+                           strict=False))
 
     # Reading
 
@@ -508,7 +513,9 @@ class _ScopeView:
         """Live documents and term counts for each term that occurs. Also loads the lengths they need."""
         parts: dict[int, tuple[list[int], list[bytes]]] = defaultdict(lambda: ([], []))
         for term, segment, data in self.db.execute(
-                f"SELECT term, segment, data FROM lexical_postings WHERE term {_IN} AND segment {_IN}",
+                "SELECT p.term, p.segment, p.data FROM json_each(?) AS t CROSS JOIN json_each(?) AS s "
+                "CROSS JOIN lexical_postings AS p "
+                f"ON p.partition = s.value >> {PARTITION_BITS} AND p.term = t.value AND p.segment = s.value",
                 (json.dumps(list(terms)), json.dumps(list(self.start)))):
             segments, blobs = parts[term]
             segments.append(segment)

@@ -168,7 +168,7 @@ def main() -> None:
         path = Path(folder) / "bench.db"
         db = sqlite3.connect(path)
         db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;"
-                         "PRAGMA cache_size=-256000;")
+                         "PRAGMA cache_size=-65536;")
         index, text = ScopedBM25(), Text(seed=7)
 
         def report(name: str, value: object) -> None:
