@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -46,8 +46,8 @@ class ChunkIndex(Protocol):
 
 
 class RefExtractor(Protocol):
-    """Finds references in an item's title and body. Pure: no lookups. knowledge.py provides it, and
-    the store calls it inside apply() for new and changed items."""
+    """Finds references in an item's title, body and properties["linked_urls"]. Pure: no lookups.
+    knowledge.py provides it; the store calls it inside apply() for new and changed items."""
 
     def __call__(self, item: Item) -> list[Ref]: ...
 
@@ -58,6 +58,11 @@ class Store(Protocol):
         ...
 
     def cursor(self, source: str) -> str | None: ...
+
+    def incarnation(self, container_id: str) -> int | None:
+        """For syncing only. Rises each time a deleted container is stored again. None if not stored now."""
+        ...
+
     def resolve_scope(self, caller: Caller) -> Scope: ...
     def recheck(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
         """The subset still readable under the current ACL state. Can only remove."""
@@ -123,13 +128,22 @@ class Reranker(Protocol):
 
 
 class Connector(Protocol):
+    """One instance per source and process. sync, access and Slack's listen run at the same time in separate
+    threads, at most one call of each kind (access with and without sweep count as two). Guard shared state
+    with a lock, copy it before iterating, and never hold the lock while waiting or making a request."""
     source: str
 
-    def sync(self, cursor: str | None) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
         """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
-        Containers and their ACLs come before, or with, the first item in them."""
+        Containers and their ACLs come before, or with, the first item in them.
+
+        The caller applies each batch before asking for the next. The cursor records, per container, the
+        incarnation its content was fetched under, read after the container's batch was applied. If the
+        store now reports another one, the content was deleted meanwhile: backfill that container again.
+        """
         ...
 
-    def access(self) -> Iterator[SyncBatch]:
-        """Full reconciliation of containers, ACLs, groups and deletions, without content."""
+    def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
+        """Full reconciliation of containers, ACLs and groups, without content. These come first.
+        With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
