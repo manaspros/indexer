@@ -1,0 +1,33 @@
+[project]
+name = "indexer"
+version = "0.0.1"
+description = "Self-hosted company context for AI agents, limited to what each person can already open"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2", "httpx>=0.27", "mcp>=2.4,<3"]
+
+[project.optional-dependencies]
+local-models = ["fastembed>=0.4"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+indexer = "indexer.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/indexer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+extend-exclude = ["experiments"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]  # frozen dataclass defaults are safe

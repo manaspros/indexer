@@ -1,0 +1,77 @@
+"""Interfaces between modules. Every read takes a Scope: there is no unscoped read to call by mistake."""
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator, Sequence
+from datetime import datetime
+from typing import Protocol
+
+from .models import Caller, Change, Chunk, Filters, Hit, Item, Link, Scope, SyncBatch
+
+
+class ChunkIndex(Protocol):
+    """A search index stored in the same SQLite file, updated inside the store's transaction."""
+
+    def create(self, db: sqlite3.Connection) -> None: ...
+    def remove(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None: ...
+    def add(self, db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None: ...
+
+    def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
+               filters: Filters = Filters()) -> list[Hit]:
+        """Rank only chunks in scope.containers. Statistics must not depend on anything outside the scope."""
+        ...
+
+
+class Store(Protocol):
+    def apply(self, batch: SyncBatch) -> None:
+        """One transaction: removals and restrictions, then grants, then content and index updates."""
+        ...
+
+    def cursor(self, source: str) -> str | None: ...
+    def resolve_scope(self, caller: Caller) -> Scope: ...
+    def recheck(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
+        """The subset still readable under the current ACL state. Can only remove."""
+        ...
+
+    def items(self, scope: Scope, ids: Sequence[str]) -> dict[str, Item]:
+        """Unknown and forbidden ids are both simply absent."""
+        ...
+
+    def chunks(self, scope: Scope, ids: Sequence[int]) -> dict[int, Chunk]: ...
+    def thread(self, scope: Scope, thread_id: str) -> list[Item]: ...
+    def links(self, scope: Scope, item_id: str) -> list[Link]: ...
+    def changes(self, scope: Scope, item_id: str) -> list[Change]: ...
+    def freshness(self, scope: Scope) -> dict[str, datetime]:
+        """Last successful sync per source the caller has at least one readable container in."""
+        ...
+
+    def read(self) -> sqlite3.Connection:
+        """A read-only connection holding one snapshot, for index searches."""
+        ...
+
+
+class Embedder(Protocol):
+    name: str
+    dim: int
+
+    def documents(self, texts: Sequence[str]) -> list[list[float]]: ...
+    def query(self, text: str) -> list[float]: ...
+
+
+class Reranker(Protocol):
+    name: str
+
+    def scores(self, query: str, texts: Sequence[str]) -> list[float]: ...
+
+
+class Connector(Protocol):
+    source: str
+
+    def sync(self, cursor: str | None) -> Iterator[SyncBatch]:
+        """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
+        Containers and their ACLs come before, or with, the first item in them."""
+        ...
+
+    def access(self) -> Iterator[SyncBatch]:
+        """Full reconciliation of containers, ACLs, groups and deletions, without content."""
+        ...

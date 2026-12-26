@@ -1,0 +1,154 @@
+"""Shared records. Every module speaks in these types; change them only through the coordinator."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal
+
+# Ids are strings, stable across syncs, and prefixed by source: "github:repo:42", "slack:msg:C1/171.2".
+# Principal ids look like "github:user:7", "slack:group:S1", "github:team:3".
+
+
+@dataclass(frozen=True)
+class Acl:
+    """Who may read a container.
+
+    mode "members": every active, non-guest member of the source workspace, plus `principals`.
+    mode "restricted": only `principals`.
+    complete=False means the reader list could not be fully read. Such a container is readable by nobody.
+    """
+    mode: Literal["members", "restricted"]
+    principals: frozenset[str]
+    observed_at: datetime
+    complete: bool = True
+
+
+@dataclass(frozen=True)
+class Container:
+    """The access boundary: Slack channel, Linear team, GitHub repository.
+
+    An item whose readers differ from its container's (a Linear issue shared outside a private team)
+    goes in a container of its own. There are no item-level ACLs.
+    """
+    id: str
+    source: str
+    kind: str
+    name: str
+    acl: Acl
+    url: str | None = None
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    source: str
+    kind: Literal["user", "group"]
+    name: str
+    email: str | None = None
+    email_verified: bool = False
+    is_member: bool = True      # False for guests and outside collaborators: "members" ACLs exclude them
+    active: bool = True
+
+
+@dataclass(frozen=True)
+class Item:
+    id: str
+    source: str
+    container_id: str
+    kind: str                   # message, issue, pull_request, comment, document, commit
+    title: str
+    body: str
+    created_at: datetime
+    updated_at: datetime
+    author_id: str | None = None
+    url: str | None = None
+    thread_id: str | None = None    # id of the thread's first item
+    status: str | None = None
+    properties: dict[str, Any] = field(default_factory=dict)  # assignee, lead, labels, due date, ...
+
+
+@dataclass(frozen=True)
+class Link:
+    """A relation between two items or an item and a principal. Visible only if both ends and all evidence are."""
+    src: str
+    rel: str                    # mentions, closes, part_of, blocks, duplicates, supersedes, assigned_to, leads, ...
+    dst: str
+    basis: Literal["recorded", "stated", "inferred"]
+    evidence: tuple[str, ...]   # item ids, never empty
+
+
+@dataclass(frozen=True)
+class Change:
+    """One recorded field change. Follows the item's access today, not at the time."""
+    item_id: str
+    field: str
+    old: str | None
+    new: str | None
+    at: datetime
+    actor_id: str | None = None
+
+
+@dataclass
+class SyncBatch:
+    """Everything a connector learned in one step. Applied in one transaction, restrictions first."""
+    source: str
+    cursor: str | None = None
+    containers: list[Container] = field(default_factory=list)
+    principals: list[Principal] = field(default_factory=list)
+    # Full member list per group. A list replaces the stored one; None means it could not be read,
+    # which removes the group's access until it can.
+    members: dict[str, list[str] | None] = field(default_factory=dict)
+    items: list[Item] = field(default_factory=list)
+    links: list[Link] = field(default_factory=list)
+    changes: list[Change] = field(default_factory=list)
+    deleted_items: list[str] = field(default_factory=list)
+    deleted_containers: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Grant:
+    """What a person allowed one agent to use. Can only narrow the person's own access."""
+    sources: frozenset[str] | None = None       # None: every source
+    private: bool = False                       # allow containers whose ACL mode is "restricted"
+    containers: frozenset[str] = frozenset()    # restricted containers allowed by name, even if private is False
+
+
+@dataclass(frozen=True)
+class Caller:
+    person_id: str
+    grant: Grant = Grant()
+    session_sources: frozenset[str] | None = None
+
+
+@dataclass(frozen=True)
+class Scope:
+    """The containers one request may see. Built only by Store.resolve_scope. Empty means nothing."""
+    caller: Caller
+    containers: frozenset[str]
+    acl_version: int
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: int
+    item_id: str
+    container_id: str
+    ord: int
+    start: int                  # character offset in Item.body
+    prefix: str                 # title and location, indexed with the text
+    text: str
+
+
+@dataclass(frozen=True)
+class Filters:
+    sources: frozenset[str] | None = None
+    kinds: frozenset[str] | None = None
+    after: datetime | None = None       # compared with Item.updated_at
+    before: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Hit:
+    chunk_id: int
+    item_id: str
+    score: float
