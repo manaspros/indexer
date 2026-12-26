@@ -37,6 +37,7 @@ BUGS = {
     "names_hidden_places": "a notice names the private places that were not searched",
     "hidden_next_page": "a next page is offered when hidden matches would fill one",
     "keeps_unknown_teams": "a team whose members cannot be read keeps its old members",
+    "open_until_checked": "items of a container that no access check has reported yet are open",
     "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
@@ -212,6 +213,8 @@ class ReferenceTarget:
             mine = self._principals_of(identity)
             self.scopes[key] = frozenset(
                 c.id for c in self.containers.values() if self._may_open(identity, mine, c))
+            if "open_until_checked" in self.bugs:
+                self.scopes[key] |= {i.container_id for i in self.items.values()} - set(self.containers)
         return self.scopes[key]
 
     def _principals_of(self, identity: Identity) -> frozenset[str]:
@@ -259,6 +262,12 @@ class ReferenceTarget:
         response = self._page(identity, text, 0)
         self.cache[key] = (self.version, response)
         return response
+
+    def exact(self, identity: Identity, text: str) -> Response:
+        chunks, _ = self._visible(self._scope(identity))
+        found = sorted({c.item_id for i in chunks if text.lower() in (c := self.chunks[i]).text.lower()})
+        return Response(tuple(self._result(self.items[i], self.items[i].body, 1.0) for i in found[:PAGE]),
+                        total=len(found))
 
     def next_page(self, identity: Identity, cursor: str) -> Response:
         owner, text, start = self.cursors.get(cursor, (None, "", 0))

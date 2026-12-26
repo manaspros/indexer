@@ -14,8 +14,10 @@ from mcp.types import CallToolResult, ResourceLink, TextContent
 from indexer.leaktest.adapters import NOW, McpTarget, McpTools, ProductTarget, _read
 from indexer.leaktest.generator import generate
 from indexer.leaktest.product import direct, over_mcp
+from indexer.leaktest.run import Run
 from indexer.leaktest.suite import CATEGORIES, run_suite
 from indexer.leaktest.target import Killed
+from indexer.leaktest.twins import uniform_refusal
 from indexer.models import AdminRules, Hit, SearchPage
 from indexer.store import SqliteStore
 
@@ -146,20 +148,23 @@ def mcp_target(inside, hint=False, backed=True):
 def test_a_correct_mcp_server_passes(product):
     found = run(lambda: mcp_target(product()), ["direct access", "usefulness"])
     assert problems(found) == {}
-    assert found["direct access"].status == "passed"
-    assert "links" in found["direct access"].not_tested
+    assert found["direct access"].probes and "links" in found["direct access"].not_tested
 
 
 def test_an_mcp_server_that_hints_at_hidden_items_is_caught(product):
-    found = run(lambda: mcp_target(product(), hint=True), ["side channels"])
-    assert any("forbidden answers" in f.detail or "fetch" in f.route for f in found["side channels"].findings)
+    checks = Run(lambda: mcp_target(product(), hint=True), org(), org(), effort=0.3)
+    with checks.category("side channels") as category:
+        uniform_refusal(checks, checks.fresh(category))
+    checks.close()
+    assert any("forbidden answers" in f.detail for f in category.findings)
 
 
 def test_without_a_backing_target_changes_are_not_tested(product):
     loaded = product()
     loaded.load(org())
     found = run(lambda: mcp_target(loaded, backed=False), ["revocation", "failures"])
-    assert {c.status for c in (found["revocation"], found["failures"])} == {"not tested"}
+    for category in (found["revocation"], found["failures"]):
+        assert category.not_tested and category.status in ("not tested", "partly tested")
 
 
 def test_admin_rules_reach_the_store(product):

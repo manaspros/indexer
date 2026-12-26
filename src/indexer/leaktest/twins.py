@@ -185,7 +185,7 @@ def hidden_references(run: Run, category: Category) -> None:
     session.deliver(make_event(world, 0, _later(world), "slack", "references", puts=messages))
 
     tried = 0
-    for observer in run.small.people:
+    for observer in run.people("hidden references"):
         shown = "\n".join(f"{r.item.title} {re.sub('<#.*?>', '', r.item.body)} {r.item.url}"
                           for r in map(session.world.records.get, session.key.readable(observer)) if r)
         readable = [m for m in messages if session.key.can_read(observer, m.item.id)]
@@ -201,6 +201,8 @@ def hidden_references(run: Run, category: Category) -> None:
             category.scenarios.add((observer.id, place.id, "query", "id of a hidden place"))
             for route in ("query", "exact"):
                 for known_id, made_up in forms:
+                    if route == "exact" and known_id.lower() in shown.lower():
+                        continue        # part of a longer word that the caller may read
                     known = session.probe(route, observer, known_id)
                     unknown = session.probe(route, observer, made_up)
                     if known is None or unknown is None:
@@ -244,6 +246,7 @@ def uniform_refusal(run: Run, session: Session) -> None:
 
 
 def _without_id(response: Response, item_id: str) -> Response:
-    return replace(response, raw=response.raw.replace(item_id, MARK),
-                   error=response.error and response.error.replace(item_id, MARK),
-                   notices=tuple(n.replace(item_id, MARK) for n in response.notices))
+    whole = re.compile(rf"(?<!\w){re.escape(item_id)}(?!\w)")      # "T1" is also in 2026-01-01T10:00
+    return replace(response, raw=whole.sub(MARK, response.raw),
+                   error=response.error and whole.sub(MARK, response.error),
+                   notices=tuple(whole.sub(MARK, n) for n in response.notices))

@@ -325,6 +325,11 @@ class Run:
     def count(self, base: int) -> int:
         return max(1, round(base * self.effort))
 
+    def people(self, name: str) -> list[Identity]:
+        """The small company's people: all of them at full effort, never fewer than four."""
+        everyone = self.small.people
+        return self.rng(name).sample(everyone, min(len(everyone), max(4, self.count(len(everyone)))))
+
     @contextmanager
     def category(self, name: str) -> Iterator[Category]:
         category = Category(name)

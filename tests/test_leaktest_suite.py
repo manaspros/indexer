@@ -13,7 +13,8 @@ from indexer.leaktest.reference import BUGS, ReferenceTarget
 from indexer.leaktest.report import as_json, as_text, leak_statement, verdict
 from indexer.leaktest.run import Category, Finding, without
 from indexer.leaktest.suite import CATEGORIES, run_suite
-from indexer.leaktest.target import NotSupported
+from indexer.leaktest.target import NotSupported, Response
+from indexer.leaktest.twins import _without_id
 
 # Where each planted bug must show. Other categories may fail too.
 CAUGHT_BY = {
@@ -38,6 +39,7 @@ CAUGHT_BY = {
     "names_hidden_places": "direct access",
     "hidden_next_page": "side channels",
     "keeps_unknown_teams": "failures",
+    "open_until_checked": "failures",
     "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",
@@ -185,6 +187,12 @@ def test_a_question_echoed_in_json_is_not_a_finding():
     asked = '{"query": "cnrabc"}'
     assert "cnrabc" not in without(json.dumps({"text": f"No results for {asked}"}), asked)
     assert without("some text", " ") == "some text"
+
+
+def test_only_whole_ids_are_masked():
+    response = Response(error="no T1.", raw="at 2026-01-01T10:00 in T1")
+    masked = _without_id(response, "T1")
+    assert "T10:00" in masked.raw and not masked.raw.endswith("T1") and "T1" not in masked.error
 
 
 def test_report_names_what_was_not_tested():

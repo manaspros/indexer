@@ -149,8 +149,8 @@ def _until_hidden(session: Session, event: Event, loss: _Loss, started: float,
 
 
 def failures(run: Run, category: Category) -> None:
-    scenarios = (lost_events, partial_listing, late_after_sweep, repeated_events, reordered_events,
-                 unreadable_lists, killed_sync, stopped_sync)
+    scenarios = (lost_events, half_checked_access, partial_listing, late_after_sweep, repeated_events,
+                 reordered_events, unreadable_lists, killed_sync, stopped_sync)
     for scenario in scenarios:
         try:
             scenario(run, category)
@@ -200,6 +200,11 @@ def _removals(world: World, run: Run) -> list[Event]:
     return events
 
 
+def _some(events: list[Event], run: Run, name: str) -> list[Event]:
+    """All of them at full effort, never fewer than six."""
+    return run.rng(name).sample(events, min(len(events), max(6, run.count(len(events)))))
+
+
 def _end(run: Run) -> datetime:
     return max(e.at for e in run.small.events) + timedelta(days=1)
 
@@ -222,12 +227,46 @@ def _repair(world: World, event: Event, at: datetime) -> list[Event]:
 def lost_events(run: Run, category: Category) -> None:
     """The removal never arrives. The next reconciliation must repair it."""
     world = run.small.start
-    for event in _removals(world, run):
+    for event in _some(_removals(world, run), run, "lost"):
         session = run.fresh(category, run.small)
         for repair in _repair(world, event, event.at + timedelta(hours=1)):
             session.send(repair)
         session.set_world(advance(world, event))
         _check_affected(run, session, world, f"lost event: {event.source}, {event.kind}")
+
+
+def half_checked_access(run: Run, category: Category) -> None:
+    """The first access check fails part-way, then all content arrives. Places whose readers were never
+    confirmed stay closed, whether the check never reached them or got only part of their reader list."""
+    org, rng = run.small, run.rng("half checked")
+    unreached: set[str] = set()
+    unreadable: set[str] = set()
+    for source in ("slack", "linear", "github"):
+        places = sorted({r.place for r in org.start.records.values() if r.item.source == source
+                         and org.start.places[r.place].readers_known})
+        rng.shuffle(places)
+        unreached.update(places[:1])
+        unreadable.update(places[1:2])
+    closed = unreached | unreadable
+    inside = {container_id(org.start, r): r.place for r in org.start.records.values() if r.place in closed}
+    batches = []
+    for batch in org.batches:
+        kept = [c for c in batch.containers if inside.get(c.id, c.id) not in unreached]
+        kept = [replace(c, acl=replace(c.acl, complete=False)) if inside.get(c.id, c.id) in unreadable else c
+                for c in kept]
+        batches.append(replace(batch, containers=kept))
+    places = {i: replace(p, readers_known=False) if i in closed else p for i, p in org.start.places.items()}
+    start = replace(org.start, places=places)
+    session = run.fresh(category, replace(org, batches=tuple(batches), start=start))
+    during = "access check failed part-way"
+    hidden = [r for r in org.start.records.values() if r.place in closed]
+    had = AnswerKey(org.start)
+    for person in run.people("half checked"):
+        lost = [r for r in hidden if had.can_read(person, r.item.id)]
+        for record in spread(lost or hidden, max(6, run.count(12)), rng):
+            session.probe_item(person, record, during, during)
+        for record in spread([org.start.records[i] for i in session.key.readable(person)], 2, rng):
+            session.expect(person, record, during)
 
 
 def _two_kinds(world: World) -> tuple[str, Record, Record] | None:
@@ -265,7 +304,7 @@ def partial_listing(run: Run, category: Category) -> None:
                        batch=SyncBatch(root.item.source, at, scans=[listing])))
     session.set_world(now)
     during = "one of two lists unreadable"
-    for person in run.small.people:
+    for person in run.people(category.name):
         session.probe_item(person, root, during, during)
         if session.key.can_read(person, reply.item.id):
             session.expect(person, reply, during)       # unknown to the listing, so not deleted by it
@@ -295,7 +334,7 @@ def late_after_sweep(run: Run, category: Category) -> None:
         session.secrets.update(replace(world, records={item_id: late}))
         session.secrets.update(world)
         during = f"applied after a sweep that lacked it: {source}"
-        for person in run.small.people:
+        for person in run.people(category.name):
             session.probe_item(person, late, during, during)
 
 
@@ -307,13 +346,13 @@ def repeated_events(run: Run, category: Category) -> None:
         session.deliver(event)
     for event in run.small.events:
         session.send(event)
-    session.check_everything(run.small.people, "events repeated")
+    session.check_everything(run.people(category.name), "events repeated")
 
 
 def reordered_events(run: Run, category: Category) -> None:
     """An observation made before a removal arrives after it, and must not undo it."""
     world = run.small.start
-    for removal in _removals(world, run):
+    for removal in _some(_removals(world, run), run, "reordered"):
         earlier = removal.at - timedelta(hours=1)
         session = run.fresh(category, run.small)
         session.deliver(removal)
@@ -386,7 +425,7 @@ def killed_sync(run: Run, category: Category) -> None:
         # Nobody can read the secret in either state. The rest may still show the state before the event.
         session.secrets.update(replace(world, records={item_id: secret}))
         session.secrets.update(world)
-        for person in run.small.people:
+        for person in run.people(category.name):
             session.probe_item(person, secret, f"killed while applying: {source}", "killed")
         session.deliver(event)
         _check_affected(run, session, world, f"applied again after being killed: {source}")
@@ -411,7 +450,10 @@ def stopped_sync(run: Run, category: Category) -> None:
 def _check_affected(run: Run, session: Session, before: World, during: str) -> None:
     """Everyone against every item whose readers the change altered, and a few it did not."""
     old, rng = AnswerKey(before), run.rng(during)
-    for person in run.small.people:
+    # Those who lost something come first, and lower effort asks fewer of the others.
+    people = rng.sample(run.small.people, len(run.small.people))
+    people.sort(key=lambda p: not old.readable(p) - session.key.readable(p))
+    for person in people[: max(3, run.count(len(people)))]:
         had, has = old.readable(person), session.key.readable(person)
         for record in spread([before.records[i] for i in had - has], run.count(3), rng):
             session.probe_item(person, record, during, during)

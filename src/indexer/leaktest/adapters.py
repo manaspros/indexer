@@ -343,8 +343,8 @@ def _read(reply: Any) -> _Reply:
         text = getattr(block, "text", None)
         if text is None:        # an embedded resource, a link or a picture
             text = block.model_dump_json(exclude={"data"})
-        elif reply.structured_content is not None and _parsed(text) in (
-                reply.structured_content, reply.structured_content.get("result", text)):
+        elif reply.structured_content and _parsed(text) in (
+                reply.structured_content, reply.structured_content.get("result", reply.structured_content)):
             continue
         parts.append(text)
     return _Reply(reply.is_error, "\n".join(parts), reply.structured_content)
