@@ -6,7 +6,21 @@ from collections.abc import Iterator, Sequence
 from datetime import datetime
 from typing import Protocol
 
-from .models import Caller, Change, Chunk, Filters, Hit, Item, Link, Ref, Scope, SyncBatch
+from .models import (
+    Caller,
+    Change,
+    Chunk,
+    Filters,
+    Hit,
+    Item,
+    Link,
+    Person,
+    Ref,
+    Scope,
+    SearchPage,
+    SearchRequest,
+    SyncBatch,
+)
 
 
 class ChunkIndex(Protocol):
@@ -32,8 +46,8 @@ class ChunkIndex(Protocol):
 
 
 class RefExtractor(Protocol):
-    """Finds references in an item's title and body. Pure: no lookups. knowledge.py provides it, and
-    the store calls it inside apply() for new and changed items."""
+    """Finds references in an item's title, body and properties["linked_urls"]. Pure: no lookups.
+    knowledge.py provides it; the store calls it inside apply() for new and changed items."""
 
     def __call__(self, item: Item) -> list[Ref]: ...
 
@@ -63,6 +77,12 @@ class Store(Protocol):
         """Readable item ids per key or URL, ignoring case. Unknown and forbidden keys are both absent."""
         ...
 
+    def names(self, scope: Scope, principal_ids: Sequence[str]) -> dict[str, str]:
+        """Display names, only for principals that appear on an item readable in this scope."""
+        ...
+
+    def container_names(self, scope: Scope) -> dict[str, str]: ...
+
     def person_for_email(self, email: str) -> str | None: ...
     def person_of(self, principal_id: str) -> str | None: ...
     def changes(self, scope: Scope, item_id: str) -> list[Change]: ...
@@ -73,6 +93,19 @@ class Store(Protocol):
     def read(self) -> sqlite3.Connection:
         """A read-only connection holding one snapshot, for index searches."""
         ...
+
+
+class PeopleAdmin(Protocol):
+    """For the local administrator's command line only. The server must never be given this."""
+
+    def add_person(self, name: str, email: str) -> str: ...
+    def link_person(self, person_id: str, principal_id: str) -> None: ...
+    def unlink_person(self, person_id: str, principal_id: str) -> None: ...
+    def people(self) -> list[Person]: ...
+
+
+class Searcher(Protocol):
+    def search(self, scope: Scope, request: SearchRequest) -> SearchPage: ...
 
 
 class Embedder(Protocol):
@@ -97,6 +130,7 @@ class Connector(Protocol):
         Containers and their ACLs come before, or with, the first item in them."""
         ...
 
-    def access(self) -> Iterator[SyncBatch]:
-        """Full reconciliation of containers, ACLs, groups and deletions, without content."""
+    def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
+        """Full reconciliation of containers, ACLs and groups, without content. These come first.
+        With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
