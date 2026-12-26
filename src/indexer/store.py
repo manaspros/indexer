@@ -24,6 +24,7 @@ from typing import Any
 from . import identity
 from .chunking import chunk_item
 from .models import (
+    AccessHealth,
     AdminRules,
     Caller,
     Change,
@@ -41,8 +42,11 @@ from .ports import ChunkIndex, RefExtractor
 
 log = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_BUSY_TIMEOUT = 30
 _SCAN_MEMORY = 24 * 3600.0
 _RENAME_STEP = 500
+# Seconds after a write until the write-ahead log is emptied. Deleted text is readable in it until then.
+LOG_LIFETIME = 30.0
 
 # after, before, thread_id, include_replies, id_prefix of a Scan
 _Window = tuple[float, float, str | None, bool, str]
@@ -55,6 +59,12 @@ CREATE TABLE IF NOT EXISTS containers(
 CREATE INDEX IF NOT EXISTS containers_source ON containers(source, acl_mode);
 -- How often a container was stored after being absent. Outlives the container.
 CREATE TABLE IF NOT EXISTS incarnations(container_id TEXT PRIMARY KEY, number INTEGER NOT NULL) WITHOUT ROWID;
+-- Lineage, so that an exclusion also covers what comes from an excluded container. Ids only. Both outlive
+-- the container, and former ids also outlive the source: it mentions each of them only once.
+CREATE TABLE IF NOT EXISTS container_parents(
+    container_id TEXT, parent_id TEXT, PRIMARY KEY(container_id, parent_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS former_ids(
+    container_id TEXT, former_id TEXT, PRIMARY KEY(container_id, former_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS acl_principals(
     principal_id TEXT, container_id TEXT, PRIMARY KEY(principal_id, container_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS acl_principals_container ON acl_principals(container_id);
@@ -81,7 +91,8 @@ CREATE TABLE IF NOT EXISTS items(
 CREATE INDEX IF NOT EXISTS items_container_created ON items(container_id, created_at);
 CREATE INDEX IF NOT EXISTS items_container_id ON items(container_id, id);
 DROP INDEX IF EXISTS items_container;
-CREATE INDEX IF NOT EXISTS items_thread ON items(thread_id);
+CREATE INDEX IF NOT EXISTS items_thread_container ON items(thread_id, container_id, id);
+DROP INDEX IF EXISTS items_thread;
 -- Author, assignee, lead and code owners.
 CREATE TABLE IF NOT EXISTS item_principals(
     principal_id TEXT, item_id TEXT, PRIMARY KEY(principal_id, item_id)) WITHOUT ROWID;
@@ -194,9 +205,13 @@ class SqliteStore:
         self._max_age = {"restricted": max_age_restricted, "members": max_age_members}
         self._clock = clock
         self._lock = threading.Lock()
+        self._log_timer: threading.Timer | None = None
+        self._closed = False
         self._idle_readers: list[sqlite3.Connection] = []
         self.rejected: tuple[str, ...] = ()
-        self._db = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=30)
+        self._db = sqlite3.connect(
+            self._path, isolation_level=None, check_same_thread=False, timeout=_BUSY_TIMEOUT
+        )
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = NORMAL")
         self._db.execute("PRAGMA secure_delete = ON")  # overwrite deleted text in the file
@@ -206,11 +221,18 @@ class SqliteStore:
             identity.create(db)
             for index in self._indexes:
                 index.create(db)
+        with self._lock:
+            self._empty_log_later()  # a crash may have left deleted text in it
 
     def close(self) -> None:
         while self._idle_readers:
             self._idle_readers.pop().close()
-        self._db.close()
+        with self._lock:
+            if self._log_timer:
+                self._log_timer.cancel()
+                self._empty_log()
+            self._closed = True
+            self._db.close()
 
     def __enter__(self) -> SqliteStore:
         return self
@@ -347,11 +369,8 @@ class SqliteStore:
                 "oldest_restricted": oldest["restricted"],
             },
         )
-        return Scope(
-            caller,
-            frozenset(id for id, source, mode in readable if self._permitted(caller, id, source, mode)),
-            version,
-        )
+        permitted = {id for id, source, mode in readable if self._permitted(caller, id, source, mode)}
+        return Scope(caller, frozenset(permitted - _excluded(db, self._admin, permitted)), version)
 
     def _oldest_allowed(self) -> dict[str, float]:
         now = self._clock()
@@ -364,14 +383,13 @@ class SqliteStore:
             and (grant.sources is None or source in grant.sources)
             and (caller.session_sources is None or source in caller.session_sources)
             and source not in admin.excluded_sources
-            and container_id not in admin.excluded_containers
         )
 
     # --- reading ------------------------------------------------------------------------------------
 
     def items(self, scope: Scope, ids: Sequence[str]) -> dict[str, Item]:
         with self._view(scope) as (db, containers):
-            return {id: item for id, item in _load_items(db, ids).items() if item.container_id in containers}
+            return _load_items(db, _readable_items(db, containers, ids))
 
     def chunks(self, scope: Scope, ids: Sequence[int]) -> dict[int, Chunk]:
         with self._view(scope) as (db, containers):
@@ -383,10 +401,18 @@ class SqliteStore:
     def thread(self, scope: Scope, thread_id: str) -> list[Item]:
         with self._view(scope) as (db, containers):
             rows = db.execute(
-                f"SELECT {_ITEM} FROM items WHERE thread_id = ?1 OR id = ?1 ORDER BY created_at, id",
+                "SELECT DISTINCT container_id FROM items WHERE thread_id = ?1 UNION"
+                " SELECT container_id FROM items WHERE id = ?1",
                 (thread_id,),
             ).fetchall()
-            return [item for item in map(_item, rows) if item.container_id in containers]
+            readable = _json(id for (id,) in rows if id in containers)
+            rows = db.execute(
+                f"SELECT {_ITEM} FROM items WHERE id IN"
+                " (SELECT id FROM items WHERE (thread_id = ?1 OR id = ?1)"
+                " AND container_id IN (SELECT value FROM json_each(?2))) ORDER BY created_at, id",
+                (thread_id, readable),
+            )
+            return [_item(row) for row in rows]
 
     def changes(self, scope: Scope, item_id: str) -> list[Change]:
         with self._view(scope) as (db, containers):
@@ -463,7 +489,9 @@ class SqliteStore:
 
     def _open_reader(self) -> sqlite3.Connection:
         uri = self._path.as_uri() + "?mode=ro"
-        return sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False, timeout=30)
+        return sqlite3.connect(
+            uri, uri=True, isolation_level=None, check_same_thread=False, timeout=_BUSY_TIMEOUT
+        )
 
     @contextmanager
     def _view(self, scope: Scope) -> Iterator[tuple[sqlite3.Connection, _Containers]]:
@@ -490,13 +518,41 @@ class SqliteStore:
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
+            before = self._db.total_changes
             try:
                 yield self._db
                 self._db.execute("COMMIT")
+                if self._db.total_changes != before:
+                    self._empty_log_later()
             except BaseException:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
                 raise
+
+    def _empty_log_later(self) -> None:
+        """Not at once: many writes share one checkpoint. The caller holds the lock."""
+        if self._log_timer is None:
+            self._log_timer = threading.Timer(LOG_LIFETIME, self._on_log_timer)
+            self._log_timer.daemon = True
+            self._log_timer.start()
+
+    def _on_log_timer(self) -> None:
+        with self._lock:
+            self._log_timer = None
+            if not self._closed and not self._empty_log():
+                self._empty_log_later()
+
+    def _empty_log(self) -> bool:
+        """False if a search or another process is using the log. Never waits for them."""
+        self._db.execute("PRAGMA busy_timeout = 0")
+        try:
+            [(blocked, _, _)] = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return not blocked
+        except sqlite3.OperationalError as error:
+            log.warning("could not empty the log file: %s", error)
+            return False
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT * 1000}")
 
 
 class _Containers:
@@ -543,6 +599,7 @@ class _Apply:
         self.stale_threads: set[str] = set()  # first messages that changed, moved or went away
 
     def run(self) -> list[str]:
+        self._remember_former_ids()
         self._delete()
         containers, principals, members = self._newer_access()
         self._remove_access(containers, members)
@@ -551,6 +608,14 @@ class _Apply:
         self._store_changes()
         self._finish()
         return rejected
+
+    def _remember_former_ids(self) -> None:
+        """From every container, also one whose access data is too old to use."""
+        for container in self.batch.containers:
+            if container.formerly:
+                self._access(
+                    "INSERT OR IGNORE INTO former_ids VALUES (?, ?)", container.id, container.formerly
+                )
 
     # --- deletions ----------------------------------------------------------------------------------
 
@@ -770,6 +835,13 @@ class _Apply:
             "INSERT OR REPLACE INTO containers VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (c.id, c.source, c.kind, c.name, c.url, c.acl.mode, c.acl.complete, at),
         )
+        self._access(
+            f"DELETE FROM container_parents WHERE container_id = ? AND parent_id NOT {_IN}",
+            c.id,
+            _json(c.parents),
+        )
+        for parent in c.parents:
+            self._access("INSERT OR IGNORE INTO container_parents VALUES (?, ?)", c.id, parent)
         for principal in c.acl.principals:
             self._access("INSERT OR IGNORE INTO acl_principals VALUES (?, ?)", principal, c.id)
 
@@ -1019,6 +1091,8 @@ def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> N
         ("acl_principals", "container_id", containers),
         ("acl_principals", "principal_id", principals),
         ("unfinished_renames", "container_id", containers),
+        ("container_parents", "container_id", containers),
+        ("container_parents", "parent_id", containers),
         ("containers", "id", containers),
         ("incarnations", "container_id", containers),
         ("tombstones", "id", items | containers),
@@ -1042,6 +1116,43 @@ def _start_snapshot(db: sqlite3.Connection) -> None:
 
 def _bump_acl_version(db: sqlite3.Connection) -> None:
     db.execute("UPDATE acl_version SET version = version + 1")
+
+
+def _excluded(db: sqlite3.Connection, admin: AdminRules, ids: set[str]) -> set[str]:
+    """Those excluded by their own or an earlier id, or because all their parents are, at any depth."""
+    if not admin.excluded_containers and not admin.excluded_sources:
+        return set()
+    parents, former = defaultdict(set), defaultdict(set)
+    for id, parent in db.execute("SELECT container_id, parent_id FROM container_parents"):
+        parents[id].add(parent)
+    for id, former_id in db.execute("SELECT container_id, former_id FROM former_ids"):
+        former[id].add(former_id)
+
+    named: dict[str, bool] = {}
+
+    def is_named(id: str) -> bool:
+        if id not in named:
+            named[id] = any(
+                known in admin.excluded_containers or known.partition(":")[0] in admin.excluded_sources
+                for known in _reachable(id, former.get)
+            )
+        return named[id]
+
+    def is_excluded(id: str) -> bool:
+        # Walk up, but not past an excluded one. Any other end of the line is an open ancestor.
+        seen = _reachable(id, lambda at: None if is_named(at) else parents.get(at))
+        return any(map(is_named, seen)) and not any(not is_named(at) and at not in parents for at in seen)
+
+    return {id for id in ids if is_excluded(id)}
+
+
+def _reachable(start: str, following: Callable[[str], Iterable[str] | None]) -> set[str]:
+    seen, queue = {start}, [start]
+    while queue:
+        near = set(following(queue.pop()) or ()) - seen
+        queue.extend(near)
+        seen |= near
+    return seen
 
 
 def _readable_items(
@@ -1163,7 +1274,10 @@ def _links(
     rels: Collection[str] | None = None,
 ) -> list[Link]:
     """Links from or to any of these, each once. Only these relations, unless rels is None."""
-    listed = _json(set(ids))
+    # Hidden items are dropped first, so that how much they have cannot be told from the time it takes.
+    ids = set(ids)
+    asked = _readable_items(db, containers, ids)
+    listed = _json(ids - _column(db, f"SELECT id FROM items WHERE id {_IN}", _json(ids - asked)))
     rows = db.execute(f"SELECT {_LINK} FROM links WHERE src {_IN} OR dst {_IN} ORDER BY id", (listed, listed))
     links = [_link(row) for row in rows if rels is None or row[1] in rels]
     ends = {end for link in links for end in (link.src, link.dst)}
@@ -1173,7 +1287,7 @@ def _links(
         link
         for link in links
         if link.evidence and readable.issuperset(link.evidence) and {link.src, link.dst} <= visible
-    ] + _text_links(db, containers, listed, rels)
+    ] + _text_links(db, containers, _json(asked), rels)
 
 
 def _text_links(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -1079,6 +1081,164 @@ def test_access_health_counts_unusable_containers_per_source(store, clock):
         box("s:bad", at=NOW, complete=False)]))  # fmt: skip
     store.apply(batch(clock.now, source="g", containers=[box("g:1", at=clock.now)]))
     assert store.access_health() == {"s": AccessHealth(4, 1, 1), "g": AccessHealth(1, 0, 0)}
+
+
+# --- reviewer's attacks ---------------------------------------------------------------------------
+
+
+ASHA = {"email": "asha@co", "email_verified": True}
+
+
+def test_unlinked_accounts_stay_apart_after_disconnect_and_reconnect(store):
+    def slack(at):
+        store.apply(batch(at, principals=[user("s:1", **ASHA)], containers=[box("s:priv", "s:1", at=at)]))
+
+    store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+    slack(NOW)
+    assert sees(store, "l:1") == {"s:priv", "l:t"}
+    store.unlink_person(store.person_of("l:1"), "s:1")
+    store.forget_source("s")
+    slack(NOW)
+    assert sees(store, "l:1") == {"l:t"}
+
+
+def test_email_blocked_by_a_deactivated_account_stays_blocked_after_forgetting(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(principals=[user("s:1", active=False, **ASHA)]))
+        store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+        store.forget_source("s")
+        store.forget_source("l")
+        assert b"asha@co" not in files(path)
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+        store.apply(batch(source="g", principals=[user("g:1", **ASHA)]))
+        assert sees(store, "g:1") == frozenset()
+
+
+def excluding(path, clock, *ids):
+    return SqliteStore(path, [CopyIndex()], AdminRules(excluded_containers=frozenset(ids)), clock=clock)
+
+
+def derived(id, *parents, formerly=None):
+    return replace(box(id, "s:a"), parents=frozenset(parents), formerly=formerly)
+
+
+def test_container_is_excluded_when_all_its_parents_are(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(principals=[user("s:a")], containers=[
+            box("s:legal", "s:a"), box("s:hr", "s:a"), box("s:open", "s:a"), derived("s:one", "s:legal"),
+            derived("s:both", "s:legal", "s:hr"), derived("s:mixed", "s:legal", "s:open"),
+            derived("s:deep", "s:one", "s:both"), derived("s:deepmixed", "s:one", "s:mixed"),
+            derived("s:unknown", "s:never-stored"), derived("s:self", "s:self", "s:legal"),
+            derived("s:loop1", "s:loop2"), derived("s:loop2", "s:loop1"),
+            derived("s:exit1", "s:exit2"), derived("s:exit2", "s:exit1", "s:legal")]))  # fmt: skip
+        everything = sees(store, "s:a")
+    with excluding(path, clock, "s:legal", "s:hr") as store:  # at once, without another sync
+        gone = {"s:legal", "s:hr", "s:one", "s:both", "s:deep", "s:self", "s:exit1", "s:exit2"}
+        assert sees(store, "s:a") == everything - gone
+        store.apply(batch(deleted_containers=["s:one", "s:legal"]))
+        assert "s:deep" not in sees(store, "s:a"), "also after what lies between was deleted"
+        view = scope(store)
+        store.apply(batch(containers=[derived("s:mixed", "s:legal")], items=[msg("s:m", "s:mixed")]))
+        assert "s:mixed" not in sees(store, "s:a"), "the open parent left"
+        assert store.recheck(view, ["s:m"]) == set()
+        store.apply(batch(containers=[derived("s:both", "s:open")]))
+        assert "s:both" in sees(store, "s:a")
+
+
+def test_exclusion_follows_a_container_whose_id_changes(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with excluding(path, clock, "s:1") as store:
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:1", "s:a"), box("s:x", "s:a")]))
+        store.apply(batch(deleted_containers=["s:1"], containers=[derived("s:2", formerly="s:1")]))
+        store.apply(batch(deleted_containers=["s:2"], containers=[derived("s:3", formerly="s:2")]))
+        store.apply(batch(containers=[box("s:3", "s:a"), derived("s:child", "s:3")]))
+        assert sees(store, "s:a") == {"s:x"}, "later syncs no longer mention the old id"
+        store.apply(batch(deleted_containers=["s:3"]))
+        store.apply(batch(containers=[box("s:3", "s:a")]))
+        assert sees(store, "s:a") == {"s:x"}
+        store.forget_source("s")
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:3", "s:a"), box("s:x", "s:a")]))
+        assert sees(store, "s:a") == {"s:x"}
+
+
+def test_old_batch_still_teaches_the_former_id(tmp_path, clock):
+    with excluding(tmp_path / "x.db", clock, "s:1") as store:
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:2", "s:a")]))
+        old = NOW - timedelta(minutes=1)
+        store.apply(batch(old, containers=[derived("s:2", formerly="s:1")]))
+        assert sees(store, "s:a") == frozenset()
+
+
+@pytest.mark.parametrize("read", ["items", "thread", "chunks", "links", "links_among"])
+def test_big_hidden_item_answers_as_fast_as_a_missing_one(store, read):
+    big = "word " * 400_000
+    fill(store, items=[msg("s:big", "s:hidden", big, properties={"key": "BIG"}), msg("s:1", body="@big")])
+    with store.read() as db:
+        chunk_ids = [id for (id,) in db.execute("SELECT id FROM chunks WHERE item_id = 's:big'")]
+    view = scope(store)
+    calls = {
+        "items": lambda id: store.items(view, [id]),
+        "thread": lambda id: store.thread(view, id),
+        "links": lambda id: store.links(view, id),
+        "links_among": lambda id: store.links_among(view, [id], {"mentions"}),
+        "chunks": lambda id: store.chunks(view, chunk_ids[:1] if id == "s:big" else [10**9]),
+    }
+
+    def measure(id):
+        started = time.perf_counter()
+        assert not calls[read](id)
+        return time.perf_counter() - started
+
+    pairs = [(measure("s:big"), measure("s:none")) for _ in range(150)]
+    big_time, none_time = (statistics.median(times) for times in zip(*pairs, strict=True))
+    assert big_time < none_time * 1.5 + 0.0001
+
+
+def eventually(check):
+    deadline = time.monotonic() + 10
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return check()
+
+
+def test_deleted_text_leaves_the_log_file_soon(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr("indexer.store.LOG_LIFETIME", 0.2)
+    path = tmp_path / "x.db"
+    with SqliteStore(path, [CopyIndex()], clock=clock) as store:
+        fill(store, items=[msg("s:1", body="CANARYTEXT"), msg("s:2", body="CANARYTEXT")])
+        reader = store.read()
+        store.apply(batch(deleted_items=["s:1"], items=[msg("s:2", body="edited")]))
+        time.sleep(0.5)
+        assert b"CANARYTEXT" in files(path), "a running search still needs the old text"
+        store.apply(batch(items=[msg("s:3")]))  # and does not make the sync fail or wait
+        reader.close()
+        assert eventually(lambda: b"CANARYTEXT" not in files(path))
+
+
+def test_log_is_emptied_at_most_once_per_interval_and_not_after_close(tmp_path, clock, monkeypatch):
+    path = tmp_path / "x.db"
+    store = SqliteStore(path, clock=clock)
+    before = threading.active_count()
+    for n in range(20):
+        store.apply(batch(principals=[user(f"s:{n}")]))
+    assert threading.active_count() <= before + 1
+    store.close()
+    assert eventually(lambda: threading.active_count() < before + 1)
+
+
+def test_text_left_in_the_log_by_a_crash_is_cleared_after_the_next_start(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr("indexer.store.LOG_LIFETIME", 0.2)
+    path = tmp_path / "x.db"
+    holder = SqliteStore(path, clock=clock)._open_reader()  # keeps the log file when the store is dropped
+    log = tmp_path / "x.db-wal"
+    try:
+        with SqliteStore(path, clock=clock):
+            assert eventually(lambda: log.stat().st_size == 0)
+    finally:
+        holder.close()
 
 
 # --- randomised ------------------------------------------------------------------------------------
