@@ -14,6 +14,7 @@ from typing import Literal, NamedTuple
 
 from .dense import ExactDense
 from .knowledge import exact_items, text_keys
+from .lexical import holds_phrase
 from .models import Chunk, Filters, Hit, Hits, Scope, SearchPage, SearchRequest
 from .ports import ChunkIndex, Embedder, Reranker, Store
 
@@ -25,6 +26,9 @@ _ALL = 1_000_000        # "no limit" for an index search
 DENSE = "dense"
 DENSE_INCOMPLETE = "dense_incomplete"       # some readable chunks have no vector yet
 RERANKER = "reranker"
+# A keyword index requires a phrase between these, so text from outside is never passed on with them.
+_QUOTES = str.maketrans(dict.fromkeys('"“”', " "))
+_QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”')
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,7 @@ class SearchConfig:
     rerank_depth: int = 50
     per_item: int = 2               # chunks per item in the results
     per_thread: int | None = 3      # results per thread before its rest moves to the end. None: no limit
+    phrase_boost: float = 0.0       # raises the fused score of chunks holding a phrase quoted in a query
     named_items: bool = True        # put items named by id, key or URL first, and let exact terms name them
 
     def __post_init__(self) -> None:
@@ -44,6 +49,8 @@ class SearchConfig:
             raise ValueError(f"unknown fusion {self.fusion!r}")
         if not 0 <= self.dense_weight <= 1:
             raise ValueError("dense_weight must be between 0 and 1")
+        if not 0 <= self.phrase_boost < math.inf:
+            raise ValueError("phrase_boost must be at least 0")
         per_thread = 1 if self.per_thread is None else self.per_thread
         if min(self.candidates, self.rerank_depth, self.per_item, per_thread) < 1 or self.rrf_k < 0:
             raise ValueError("candidates, rerank_depth, per_item and per_thread must be at least 1, "
@@ -81,8 +88,7 @@ class SearchPipeline:
 
     def search(self, scope: Scope, request: SearchRequest) -> SearchPage:
         queries = [query for query in request.queries if query.strip()]
-        # Quotes mark phrases in a keyword query, so a term cannot contain them.
-        exact = [term.replace('"', " ").strip() for term in request.exact]
+        exact = [term.translate(_QUOTES).strip() for term in request.exact]
         if not all(exact):
             raise ValueError("an exact term is empty")
         if not queries and not exact:
@@ -96,7 +102,8 @@ class SearchPipeline:
         chunks = self._readable(scope, [hit for hits in (*lexical, *dense, named) for hit in hits])
         lexical, dense = ([[hit for hit in hits if hit.chunk_id in chunks] for hits in lists]
                           for lists in (lexical, dense))
-        ranked = [chunks[hit.chunk_id] for hit in fuse(lexical, dense, self.config)]
+        fused = self._boost_phrases(queries, fuse(lexical, dense, self.config), chunks)
+        ranked = [chunks[hit.chunk_id] for hit in fused]
         ranked = self._rerank("\n".join(queries or exact), ranked, degraded)
         first = _best_chunks([hit.item_id for hit in named],
                              [*ranked, *(chunks[hit.chunk_id] for hit in named if hit.chunk_id in chunks)])
@@ -116,7 +123,8 @@ class SearchPipeline:
 
     def _candidates(self, scope: Scope, request: SearchRequest, queries: list[str], exact: list[str],
                     degraded: list[str]) -> _Candidates:
-        named_by = [self._named(scope, text) for text in (*queries, *exact)]
+        words = [query.translate(_QUOTES) for query in queries]
+        named_by = [self._named(scope, text) for text in (*words, *exact)]
         # A term can match an item by name only if the whole term is the name, not a phrase around it.
         exact_named = [{id for id in ids if _is_name(term, id)}
                        for term, ids in zip(exact, named_by[len(queries):], strict=True)]
@@ -151,7 +159,7 @@ class SearchPipeline:
                                   (json.dumps(sorted(request.within)),))
                 only = {id for (id,) in rows}
 
-            for query in queries:
+            for query in words:
                 if only is None:
                     lexical.append(find(query, limit))
                 elif only:
@@ -201,6 +209,18 @@ class SearchPipeline:
         return {id: chunk for id, chunk in chunks.items()
                 if chunk.container_id in scope.containers and chunk.item_id in allowed
                 and chunk.item_id == items.get(id)}
+
+    def _boost_phrases(self, queries: list[str], fused: list[Hit], chunks: dict[int, Chunk]) -> list[Hit]:
+        phrases = [a or b for query in queries for a, b in _QUOTED.findall(query)]
+        if not self.config.phrase_boost or not phrases:
+            return fused
+
+        def score(hit: Hit) -> float:
+            chunk = chunks[hit.chunk_id]
+            held = any(holds_phrase(t, phrase) for phrase in phrases for t in (chunk.prefix, chunk.text))
+            return hit.score * (1 + self.config.phrase_boost * held)
+
+        return sorted(fused, key=score, reverse=True)       # equal scores keep their order
 
     def _rerank(self, query: str, ranked: list[Chunk], degraded: list[str]) -> list[Chunk]:
         if self.reranker is None:
