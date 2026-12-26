@@ -12,7 +12,7 @@ The server returns evidence (passages with source, author, dates and links), nev
 | Access rules, search, MCP server | Tested with invented companies, including a fake source running through the real store and server |
 | Search quality | Not measured in this README. No claim is made here |
 | Cost | Not measured |
-| Large companies, or months of running | Not tested on real data. A review with invented data found problems at about 200 people. The ones it found are fixed or listed in the docs |
+| Large companies, or months of running | Not tested on real data. A review with invented data found problems at about 200 people. The serious ones are fixed, but only tested with invented data |
 
 Expect to find bugs in the connectors first. Try it on a test organisation or workspace before real data.
 
