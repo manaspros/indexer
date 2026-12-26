@@ -445,7 +445,7 @@ def estimate(
     assume: Assume = Assume(),
     draws: int = 1_000,
 ) -> Estimate:
-    """Cost of a profile, and its quality from the run files in `runs`. The same input gives the same output."""
+    """Cost of a profile, and its quality from the run files in `runs`. Repeatable for the same input."""
     if people < 1:
         raise ValueError("people must be at least 1")
     chosen = by_name(profile)

@@ -36,7 +36,7 @@ def quick_intervals(monkeypatch):
 
 @pytest.fixture(scope="module")
 def server():
-    """Ranks readable documents, gold first. The token is the case key; '!' in front means no access checks."""
+    """Ranks readable documents, gold first. The token is the case key; a leading "!" turns access off."""
     app = MCPServer("fake")
 
     def visible(ctx):
@@ -77,7 +77,7 @@ def server():
 
 
 class FakeModel:
-    """Answers through the real tools and judges everything as right. `fail` maps a call number to an error."""
+    """Answers through the real tools, judges everything as right. `fail` maps a call number to an error."""
 
     def __init__(self, fail=None):
         self.fail, self.answers, self.judged, self.lock = dict(fail or {}), 0, 0, threading.Lock()

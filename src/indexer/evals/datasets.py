@@ -351,5 +351,6 @@ def _duckdb() -> Any:
     except ImportError:
         raise DatasetError("Reading the benchmark files needs duckdb: uv sync --extra evals") from None
     db = duckdb.connect()
-    db.execute("set threads = 2; set memory_limit = '1GB'")
+    # Without the last setting DuckDB reads all of ERB's text, 1.3 GB in one piece, into memory at once.
+    db.execute("set threads = 2; set memory_limit = '800MB'; set disable_parquet_prefetching = true")
     return db

@@ -67,7 +67,7 @@ def _open(home: Path, arm: Arm, port: int = 8765) -> App:
 
 
 def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:
-    """Acronyms the corpus spells out. Each container gives its own term, readable with that container alone."""
+    """Acronyms the corpus spells out. Each container gives its own terms, readable by its readers."""
     places: dict[str, list[Any]] = {}
     for doc in dataset.docs:
         container = overlay.container_of[doc.id]

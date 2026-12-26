@@ -306,7 +306,7 @@ def markdown(run: Row) -> str:
                         ),
                         _number(a["per_question"]["tool_calls"], ".1f"),
                         _number(a["per_question"]["input_tokens"]),
-                        f"{_number(a['per_question']['seconds_p50'])} / {_number(a['per_question']['seconds_p95'])}",
+                        " / ".join(_number(a["per_question"][f]) for f in ("seconds_p50", "seconds_p95")),
                         _pct(a["per_question"]["machine_load"]) + "%",
                     ]
                     for name, a in by_cost
@@ -341,7 +341,7 @@ def markdown(run: Row) -> str:
                     for name, d in run["differences"].items()
                 ],
             ),
-            "The smallest detectable difference is the true gap this many questions would find 80% of the time.",
+            "The smallest detectable difference is the true gap this many questions find 80% of the time.",
         ]
     shares = sorted({s for a in arms.values() for s in a["by_share"]}, key=float)
     if len(shares) > 1:

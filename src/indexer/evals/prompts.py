@@ -86,8 +86,8 @@ ERB_FACT = (
 
 # The dataset asks one question per fact. One call for all of an answer's facts is several times cheaper.
 FACTS_TOGETHER = """You will get several statements about one answer. Apply the instructions below to \
-each statement on its own, as if it were the only one. Do not let one verdict influence another. Return one boolean \
-per statement, in the same order: true where the instructions say yes or covered.
+each statement on its own, as if it were the only one. Do not let one verdict influence another. \
+Return one boolean per statement, in the same order: true where the instructions say yes or covered.
 
 """
 
