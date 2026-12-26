@@ -23,21 +23,36 @@ What a few facts mean
 - "code_owned_by" covers the owners named in the CODEOWNERS file, except in rules a later one replaces
   outright. Which path each owns is in properties["rules"], where the last match wins.
 - A document has no author. GitHub cheaply gives only its last commit: see properties["last_changed_by"].
+
+Issues that leave
+A deleted or transferred issue just vanishes from its repository's lists. GitHub documents a "transferred"
+event, but on the issue in its new repository, not in the feed of the old one. So each sync asks for the
+number of issues and pull requests, 100 repositories to a query, and lists a repository's issues again when
+it has fewer than we know of. Deleted single comments and reviews wait for the sweep.
+
+What a sync costs
+Lists are asked for with the ETag of the last answer, and GitHub does not count a "not modified" reply. The
+tree of files is skipped while pushed_at and the default branch stay the same. Reader lists come from the
+last access check, and are read again before anything new is stored if they are older than ACL_AGE.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 
 from ..models import Acl, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError, RateLimited, default_limited
+from .http import Api, Etags, HttpError, RateLimited, code, default_limited, unfinished
+from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
 
@@ -48,8 +63,11 @@ DOCS_PER_QUERY = 10
 MAX_DOC_BYTES = 1_000_000
 NOT_OURS = ("NOT_FOUND", "FORBIDDEN")     # GraphQL errors for a linked record this token cannot open
 GONE = {404, 451}
-MAX_FAILURES = 3        # repositories that may fail before the source itself is taken to be down
-UNAVAILABLE = {403, 404, 409, 410, 451}     # 409: empty repository, 410: issues switched off
+UNAVAILABLE = {403, 404, 409, 410, 451}
+EXPECTED = {409, 410}   # 409: empty repository, 410: issues switched off. Nothing is wrong.
+READERS_LAST = timedelta(hours=1)           # how old an access check may be for a sync to build on it
+SLOW_CHECK = timedelta(minutes=40)          # the store hides private content an hour after its check
+RETRIES_PER_SYNC = 50
 
 DOC_FOLDERS = {"doc", "docs", "documentation"}
 VENDORED = {"node_modules", "vendor", "third_party"}
@@ -77,6 +95,11 @@ REVIEW_IDS = """query ReviewIds($owner: String!, $name: String!, $after: String)
   repository(owner: $owner, name: $name) { pullRequests(first: 50, after: $after) {
     nodes { id number reviews(first: 100) { nodes { body state url } pageInfo { hasNextPage endCursor } } }
     pageInfo { hasNextPage endCursor } } } }"""
+
+COUNTS = """query Counts($ids: [ID!]!) { nodes(ids: $ids) { ... on Repository { databaseId
+  issues { totalCount } pullRequests { totalCount } } } }"""
+
+ALIVE = "query Alive { rateLimit { remaining } }"
 
 EMAILS = """query Emails($ids: [ID!]!, $org: String!) { nodes(ids: $ids) {
   ... on User { databaseId organizationVerifiedDomainEmails(login: $org) } } }"""
@@ -128,6 +151,11 @@ def is_document(path: str) -> bool:
     return bool(DOC_FOLDERS & set(folders)) and suffix in DOC_SUFFIXES
 
 
+def is_markdown(path: str) -> bool:
+    """GitHub shows other text files, a README without a suffix among them, with everything in them."""
+    return path.lower().rpartition(".")[2] in ("md", "mdx", "markdown")
+
+
 def parse_codeowners(text: str) -> list[dict[str, Any]]:
     """The rules in file order. In GitHub the last matching rule wins."""
     rules = []
@@ -145,6 +173,38 @@ def effective_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not any(later["path"] in ("*", "**", rule["path"]) for later in rules[i + 1:])]
 
 
+def add_number(ranges: list[list[int]], n: int) -> bool:
+    """Add n to sorted ranges such as [[1, 250], [252, 300]]. False if it was there."""
+    i = bisect_right(ranges, [n, float("inf")])
+    if i and ranges[i - 1][1] >= n:
+        return False
+    before, after = i > 0 and ranges[i - 1][1] == n - 1, i < len(ranges) and ranges[i][0] == n + 1
+    if before and after:
+        ranges[i - 1][1] = ranges.pop(i)[1]
+    elif before:
+        ranges[i - 1][1] = n
+    elif after:
+        ranges[i][0] = n
+    else:
+        ranges.insert(i, [n, n])
+    return True
+
+
+@dataclass
+class _Checked:
+    """What the last complete access check found, and the store has been given. Syncs build on it."""
+    at: datetime
+    # The repository as its reader list was read, and when, by id.
+    readers: dict[str, tuple[dict, datetime]] = field(default_factory=dict)
+    people: dict[int, Principal] = field(default_factory=dict)
+    logins: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _Shared:
+    checked: _Checked | None = None
+
+
 class GitHubConnector:
     source = "github"
 
@@ -157,9 +217,11 @@ class GitHubConnector:
         self._now = now
         client = client or httpx.Client(timeout=30)
 
+        self._shared, etags = _Shared(), Etags()
+
         def api(reserve: float) -> Api:
             return Api(base_url, self._auth, client=client, now=now, sleep=sleep, reserve=reserve,
-                       limited=_limited)
+                       limited=_limited, etags=etags)
 
         # A sweep reads as much as a backfill, so it must not hold up the light check either.
         self._content_api, self._sweep_api, self._access_api = api(0.1), api(0.1), api(0.0)
@@ -169,7 +231,7 @@ class GitHubConnector:
                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "indexer"}
 
     def _run(self, api: Api) -> _Run:
-        return _Run(api, self._now, self._include, self._token().startswith("ghs_"))
+        return _Run(api, self._now, self._include, self._token().startswith("ghs_"), self._shared)
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
              reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
@@ -183,11 +245,40 @@ class _Run:
     """One call of sync() or access(). It holds all changing state, so calls may run side by side."""
     source = GitHubConnector.source
 
-    def __init__(self, api: Api, now: Callable[[], float], include: set[str], installation: bool) -> None:
+    def __init__(self, api: Api, now: Callable[[], float], include: set[str], installation: bool,
+                 shared: _Shared) -> None:
         self._api, self._now, self._include, self._installation = api, now, include, installation
+        self._shared = shared
+        self._failed: list[tuple[str, HttpError]] = []      # what could not be read, for the end of the run
+        self._counts: dict[str, tuple[int, datetime]] = {}  # issues and pull requests, and when we asked
         self._org_groups: dict[str, str] = {}       # organisation login to the group of its members
         self._people: dict[int, Principal] = {}     # already sent
         self._logins: dict[str, str] = {}
+
+    # Failures
+
+    def _fail(self, what: str, error: HttpError) -> None:
+        """Note it and carry on, unless every other request would fail as well."""
+        if isinstance(error, RateLimited) or error.status == 401:
+            raise error
+        if error.status is None or error.status >= 500:
+            self._alive(error)
+        log.warning("GitHub: could not read %s%s", what, code(error))
+        self._failed.append((what, error))
+
+    def _alive(self, error: HttpError) -> None:
+        """Raise the error if GitHub as a whole is down, rather than fail at everything one by one."""
+        try:
+            if isinstance(error, GraphQLError) or "graphql" in str(error):
+                self._graphql(ALIVE, {})
+            else:
+                self._api.get("rate_limit")     # not counted
+        except HttpError:
+            raise error from None
+
+    def _finish(self) -> None:
+        if self._failed:
+            raise unfinished(self._failed)
 
     # Requests
 
@@ -203,20 +294,21 @@ class _Run:
 
     def _list(self, path: str, params: dict | None = None, key: str | None = None) -> list[dict]:
         rows: list[dict] = []
-        for page in self._api.pages(path, {"per_page": PAGE, **(params or {})}):
+        for page in self._api.pages(path, {"per_page": PAGE, **(params or {})}, cached=True):
             rows += page.json()[key] if key else page.json()
         return rows
 
     def _updated_since(self, path: str, since: datetime | None, **params: str) -> Iterator[list[dict]]:
         """Pages in order of update. Each page starts from the last time seen, not from a page number, because
         an item updated while we read moves to the end and would push its neighbours past a page border."""
-        def read(number: int) -> httpx.Response:
+        def read(number: int, cached: bool = False) -> httpx.Response:
             return self._api.get(path, {"sort": "updated", "direction": "asc", "per_page": PAGE,
-                                        "page": number, "since": _stamp(since), **params})
+                                        "page": number, "since": _stamp(since), **params}, cached=cached)
 
-        page, restarts, before = 1, 0, []
+        page, restarts, before, first = 1, 0, [], True
         while True:
-            response = read(page)
+            response = read(page, cached=first)     # if nothing changed, there is only this one
+            first = False
             rows = response.json()
             if page > 1 and [x["id"] for x in read(page - 1).json()] != [x["id"] for x in before]:
                 # Something moved, so a row may have slipped past the border between these pages.
@@ -264,7 +356,7 @@ class _Run:
                 found[org] = self._list(f"orgs/{org}/members")
                 batch.members = {group: [_user(u["id"]) for u in found[org]]}
             except HttpError as e:
-                log.warning("members of a GitHub organisation could not be read: %s", e)
+                self._fail(f"members of {group}", e)
                 batch.members = {group: None}
             yield batch
         batch = SyncBatch(self.source, self._clock())
@@ -285,7 +377,7 @@ class _Run:
                     if node and node.get("organizationVerifiedDomainEmails"):
                         emails[node["databaseId"]] = node["organizationVerifiedDomainEmails"][0]
         except HttpError as e:
-            log.warning("verified emails of a GitHub organisation could not be read: %s", e)
+            self._fail(f"verified emails of {self._org_groups[org]}", e)
         return emails
 
     def _principals(self, users: Iterable[dict | None],
@@ -311,7 +403,7 @@ class _Run:
             users = self._list(f"repos/{repo['full_name']}/collaborators", {"affiliation": "all"})
             complete = True
         except HttpError as e:
-            log.warning("readers of repository %s could not be read: %s", repo["id"], e)
+            self._fail(f"readers of github:repo:{repo['id']}", e)
             users, complete = [], False
         readers = {_user(u["id"]) for u in users if (u.get("permissions") or {}).get("pull") is True}
         public = repo.get("private") is False and repo.get("visibility", "public") == "public"
@@ -321,64 +413,92 @@ class _Run:
         return (Container(f"github:repo:{repo['id']}", self.source, "repository", repo["full_name"], acl,
                           repo["html_url"]), users)
 
-    def _access(self, repos: dict[str, tuple[dict, datetime]], state: dict | None = None
-                ) -> Iterator[SyncBatch]:
-        """Batches that settle who can read what. Fills `repos` with each repository and when it was read."""
-        read_at = self._clock()
+    def _access(self, repos: dict[str, _Guard], state: dict | None = None) -> Iterator[SyncBatch]:
+        """Batches that settle who can read what. Fills `repos` with a guard for each repository."""
+        checked = _Checked(self._clock())
+        read_at = checked.at
         listed = {str(r["id"]): r for r in self._repositories()}
-        if state is not None:
-            state["repos"] = {k: v for k, v in state["repos"].items() if k in listed}
-        yield SyncBatch(self.source, read_at, _dump(state),
-                        all_containers=frozenset(f"github:repo:{i}" for i in listed))
+        yield self._all_containers(listed, read_at, state)
         users: list[dict] = []
-        for rid, repo in listed.items():
+
+        def settle(rid: str, repo: dict) -> SyncBatch:
             container, readers = self._container(repo, read_at)
-            repos[rid] = repo, read_at
-            users += readers
-            yield SyncBatch(self.source, read_at, containers=[container])
+            repos[rid] = _Guard(self, repo, read_at)
+            checked.readers[rid] = repo, read_at
+            users.extend(readers)
+            return SyncBatch(self.source, read_at, containers=[container])
+
+        warned = False
+        for n, (rid, repo) in enumerate(listed.items(), 1):
+            yield settle(rid, repo)
+            if not warned and self._clock() - checked.at > SLOW_CHECK:
+                warned = True
+                log.warning("GitHub: only %d of %d repositories were checked in %s. The store hides private "
+                            "content whose readers were last checked an hour ago", n, len(listed), SLOW_CHECK)
         # Readers are asked for by name. If a name changed hands meanwhile, they belong to another repository.
         read_at = self._clock()
         again = {str(r["id"]): r for r in self._repositories()}
         for rid in listed.keys() - again.keys():
-            del repos[rid]
+            del repos[rid], checked.readers[rid]
             yield SyncBatch(self.source, read_at, deleted_containers=[f"github:repo:{rid}"])
         for rid, repo in again.items():
             if rid not in listed or _identity(repo) != _identity(listed[rid]):
-                container, readers = self._container(repo, read_at)
-                repos[rid] = repo, read_at
-                users += readers
-                yield SyncBatch(self.source, read_at, containers=[container])
+                yield settle(rid, repo)
         yield from self._people_batches(users)
+        if warned:
+            self._failed.append((f"all reader lists in time: they took {self._clock() - checked.at}, and "
+                                 "private content is hidden after an hour", HttpError("slow")))
+        # The caller asked for more, so the store has all of it by now. A sync that built on readers the store
+        # lacks could put new private text under an old public list.
+        checked.people, checked.logins = dict(self._people), dict(self._logins)
+        if not self._shared.checked or self._shared.checked.at <= checked.at:
+            self._shared.checked = checked
+
+    def _all_containers(self, listed: dict[str, dict], read_at: datetime, state: dict | None) -> SyncBatch:
+        if state is not None:
+            state["repos"] = {k: v for k, v in state["repos"].items() if k in listed}
+        return SyncBatch(self.source, read_at, _dump(state),
+                         all_containers=frozenset(f"github:repo:{i}" for i in listed))
+
+    def _reuse(self, repos: dict[str, _Guard], state: dict, incarnation: Callable[[str], int | None]
+               ) -> SyncBatch | None:
+        """Build on the last access check, if it still describes the repositories we see now."""
+        checked, read_at = self._shared.checked, self._clock()
+        if not checked or read_at - checked.at > READERS_LAST:
+            return None
+        listed = {str(r["id"]): r for r in self._repositories()}
+        for rid, repo in listed.items():
+            known = checked.readers.get(rid)
+            if (not known or _identity(known[0]) != _identity(repo)
+                    or incarnation(f"github:repo:{rid}") is None):
+                repos.clear()
+                return None
+            repos[rid] = _Guard(self, repo, known[1])
+        self._people, self._logins = dict(checked.people), dict(checked.logins)
+        return self._all_containers(listed, read_at, state)
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         """The sweep covers issues and comments. sync() lists documents in full whenever they change."""
-        repos: dict[str, tuple[dict, datetime]] = {}
+        repos: dict[str, _Guard] = {}
         yield from self._access(repos)
-        failure: HttpError | None = None
-        for repo, read_at in repos.values() if sweep else ():
-            guard = _Guard(self, repo, read_at)
-            for prefix, ids_of in (("issue", self._issue_ids), ("comment", self._comment_ids),
-                                   ("review_comment", self._review_comment_ids),
-                                   ("review", self._review_ids)):
+        for guard in repos.values() if sweep else ():
+            for prefix, what, ids_of in (("issue", "issues", self._issue_ids),
+                                         ("comment", "comments", self._comment_ids),
+                                         ("review_comment", "review comments", self._review_comment_ids),
+                                         ("review", "reviews", self._review_ids)):
                 observed = self._clock()
                 try:
-                    ids = frozenset(ids_of(repo))
+                    ids = frozenset(ids_of(guard.repo))
                     if update := guard.confirm():
                         yield update
-                except RateLimited:
-                    raise
                 except Gone:
                     break
                 except HttpError as e:
-                    if e.status == 401:
-                        raise
-                    # sync() deals with a list that is closed to us; anything else is reported at the end.
-                    failure = failure or (None if e.status in UNAVAILABLE else e)
-                    log.warning("a list of repository %s could not be read in full: %s", repo["id"], e)
+                    if e.status not in EXPECTED:
+                        self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
                     continue
-                yield SyncBatch(self.source, observed, scans=[_scan(repo["id"], prefix, ids)])
-        if failure:
-            raise failure
+                yield SyncBatch(self.source, observed, scans=[_scan(guard.repo["id"], prefix, ids)])
+        self._finish()
 
     def _issue_ids(self, repo: dict) -> set[str]:
         pages = self._updated_since(f"repos/{repo['full_name']}/issues", None, state="all")
@@ -407,118 +527,222 @@ class _Run:
 
     # Content
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """The cursor holds, per repository, the last update time seen in each list, the last file tree, and
         the incarnation of the stored container these belong to."""
         state = json.loads(cursor) if cursor else {"v": 1, "repos": {}}
-        repos: dict[str, tuple[dict, datetime]] = {}
-        yield from self._access(repos, state)
-        failures: list[HttpError] = []
-        for rid, (repo, read_at) in repos.items():
+        repos: dict[str, _Guard] = {}
+        if reused := self._reuse(repos, state, incarnation):
+            yield reused
+        else:
+            yield from self._access(repos, state)
+            self._failed.clear()        # reader lists are for access() to report
+        self._count(repos)
+        for rid, guard in repos.items():
             progress = state["repos"].setdefault(rid, {})
             # Titles, keys and URLs contain the name, so a renamed repository is read again too.
-            basis = {"name": repo["full_name"], "incarnation": incarnation(f"github:repo:{rid}")}
+            basis = {"name": guard.repo["full_name"], "incarnation": incarnation(f"github:repo:{rid}")}
             if progress.get("basis") != basis:
                 progress.clear()
                 progress["basis"] = basis
             try:
-                for batch in self._content(_Guard(self, repo, read_at), progress):
-                    batch.cursor = _dump(state)
+                for batch in self._content(guard, progress):
+                    if not batch.containers:    # these come before the content that `progress` already has
+                        batch.cursor = _dump(state)
                     yield batch
             except Gone:
                 state["repos"].pop(rid, None)
                 yield SyncBatch(self.source, self._clock(), _dump(state),
                                 deleted_containers=[f"github:repo:{rid}"])
-            except RateLimited:
-                raise
             except HttpError as e:
-                log.warning("repository %s could not be read: %s", rid, e)
-                if e.status in UNAVAILABLE:
-                    continue
-                failures.append(e)
-                if e.status == 401 or len(failures) == MAX_FAILURES:
-                    raise
-        if failures:        # the others are up to date, but the caller must know that this sync was not whole
-            raise failures[0]
+                self._fail(f"github:repo:{rid}", e)
+        yield SyncBatch(self.source, self._clock(), _dump(state))
+        self._finish()
+
+    def _count(self, repos: dict[str, _Guard]) -> None:
+        ids = [g.repo["node_id"] for g in repos.values()]
+        for i in range(0, len(ids), PAGE):
+            asked = self._clock()
+            try:
+                nodes = self._graphql(COUNTS, {"ids": ids[i:i + PAGE]}, tolerate=NOT_OURS)["nodes"]
+            except HttpError as e:
+                self._fail("the number of issues in each repository", e)
+                continue
+            for n in nodes:
+                if n:
+                    total = n["issues"]["totalCount"] + n["pullRequests"]["totalCount"]
+                    self._counts[str(n["databaseId"])] = total, asked
 
     def _content(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
-        for prefix, stream in (("issue", self._issues), ("comment", self._comments),
-                               ("review_comment", self._review_comments), ("doc", self._documents)):
+        """Each list on its own, so that one we cannot read does not hold up the others."""
+        for prefix, what, stream in (("retry", "records that failed before", self._again),
+                                     ("issue", "issues", self._issues),
+                                     ("comment", "comments", self._comments),
+                                     ("review_comment", "review comments", self._review_comments),
+                                     ("doc", "documents", self._documents)):
             observed = self._clock()
             try:
                 yield from stream(guard, progress)
-            except GraphQLError as e:       # the cursor has not passed this page: read it next time
-                log.warning("a page of repository %s could not be read: %s", guard.repo["id"], e)
-            except HttpError as e:
-                if e.status not in UNAVAILABLE:
-                    raise
-                if update := guard.confirm():
+            except HttpError as e:      # the cursor has not passed the page that failed
+                closed = e.status in UNAVAILABLE and prefix != "retry"
+                if closed and (update := guard.confirm()):
                     yield update
-                # The repository is there but this list is closed, such as issues switched off. We can not
-                # learn any more what is deleted from it, so drop what we have, and read it all if it reopens.
-                log.warning("a list of repository %s is closed: %s", guard.repo["id"], e)
-                for name in {"issue": ("issues", "retry"), "comment": ("comments",),
-                             "review_comment": ("review_comments",), "doc": ("tree", "docs")}[prefix]:
+                if e.status not in EXPECTED:
+                    self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
+                if not closed:
+                    continue
+                # The repository is there but this list is closed to us. We can not learn any more what is
+                # deleted from it, so drop what we have, and read it all if it reopens.
+                for name in {"issue": ("issues", "numbers", "gap"), "comment": ("comments",),
+                             "review_comment": ("review_comments",),
+                             "doc": ("tree", "docs", "pushed", "bad_docs")}[prefix]:
                     progress.pop(name, None)
+                    progress.pop(f"{name}_seen", None)
                 scans = [_scan(guard.repo["id"], prefix)]
                 if prefix == "issue":       # reviews are read with their pull request
                     scans.append(_scan(guard.repo["id"], "review"))
                 yield SyncBatch(self.source, observed, scans=scans)
 
     def _changed(self, guard: _Guard, progress: dict, name: str, path: str,
-                 add: Callable[[SyncBatch, dict, list[dict]], None], **params: str) -> Iterator[SyncBatch]:
+                 add: Callable[[_Guard, dict, SyncBatch, list[dict]], None], **params: str
+                 ) -> Iterator[SyncBatch]:
         since = _time(progress[name]) - OVERLAP if name in progress else None
         pages = self._updated_since(f"repos/{guard.repo['full_name']}/{path}", since, **params)
+        first = True
         while True:
             batch = SyncBatch(self.source, self._clock())
             rows = next(pages, None)
             if rows is None:
                 return
-            if rows:
-                add(batch, guard.repo, rows)
+            # The overlap brings back the newest rows every time. They need no work if nothing in them moved.
+            seen = _digest(rows)
+            if rows and not (first and seen == progress.get(f"{name}_seen")):
+                add(guard, progress, batch, rows)
                 if update := guard.confirm():
                     yield update
                 progress[name] = max(progress.get(name, ""), rows[-1]["updated_at"])
+                progress[f"{name}_seen"] = seen
                 yield batch
+            first = False
 
-    def _issues(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
-        def add(batch: SyncBatch, repo: dict, rows: list[dict]) -> None:
-            details: dict[str, dict] = {}
-            for i in range(0, len(rows), 50):
-                ids = [x["node_id"] for x in rows[i:i + 50]]
-                data = self._graphql(NODES, {"ids": ids}, tolerate=NOT_OURS)
-                details |= {n["id"]: n for n in data["nodes"] if n and "id" in n}
-            retry = progress.setdefault("retry", {})
-            for row in rows:
-                number = str(row["number"])
-                if row["node_id"] in details:
-                    retry.pop(number, None)
-                else:       # reviews and links are missing: ask again on the next syncs, but not for ever
-                    retry[number] = retry.get(number, 0) + 1
-                    if retry[number] > 5:
-                        del retry[number]
-                self._add_issue(batch, repo, row, details.get(row["node_id"], {}))
+    # A record that fails is stored as far as it can be, and stays in progress["retry"] by its path with the
+    # number of tries. Every sync tries again and reports it, until it works or is deleted.
 
-        if progress.get("retry"):
-            batch, rows = SyncBatch(self.source, self._clock()), []
-            for number in list(progress["retry"]):
-                try:
-                    row = self._api.get(f"repos/{guard.repo['full_name']}/issues/{number}").json()
-                except HttpError as e:
-                    if e.status not in GONE | {410}:
-                        raise
-                    row = None
-                if row and row["html_url"].startswith(guard.repo["html_url"] + "/"):
-                    rows.append(row)
-                else:       # deleted, or moved to another repository
-                    del progress["retry"][number]
-                    batch.deleted_items.append(_issue(guard.repo["id"], number))
-            if rows:
-                add(batch, guard.repo, rows)
+    def _again(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
+        waiting = progress.get("retry") or {}
+        batch = SyncBatch(self.source, self._clock())
+        rows: dict[str, list[dict]] = {"issues": [], "issues/comments": [], "pulls/comments": []}
+        for path in sorted(waiting, key=waiting.get)[:RETRIES_PER_SYNC]:
+            kind, number = path.rsplit("/", 1)
+            try:
+                row = self._api.get(f"repos/{guard.repo['full_name']}/{path}").json()
+            except HttpError as e:
+                if e.status not in GONE | {410}:
+                    waiting[path] += 1
+                    self._fail(f"{path} of github:repo:{guard.repo['id']}", e)
+                    continue
+                row = None
+            if row and row["html_url"].startswith(guard.repo["html_url"] + "/"):
+                rows[kind].append(row)
+            else:       # deleted, or moved to another repository
+                del waiting[path]
+                batch.deleted_items.append({
+                    "issues": _issue(guard.repo["id"], number), "issues/comments": f"github:comment:{number}",
+                    "pulls/comments": f"github:review_comment:{number}"}[kind])
+        for kind, add in (("issues", self._put_issues), ("issues/comments", self._put_comments),
+                          ("pulls/comments", self._put_review_comments)):
+            if rows[kind]:
+                add(guard, progress, batch, rows[kind])
+        if batch.items or batch.deleted_items:
             if update := guard.confirm():
                 yield update
             yield batch
+
+    def _build(self, guard: _Guard, progress: dict, batch: SyncBatch, path: str,
+               *ways: Callable[[SyncBatch], None], broken: bool = False) -> None:
+        """Add a record to the batch in the first of these ways that works. Only the first is complete."""
+        error: Exception | None = GraphQLError("no details", 200) if broken else None
+        retry = progress.setdefault("retry", {})
+        for way in ways:
+            part = SyncBatch(self.source, batch.observed_at)
+            try:
+                way(part)
+            except RateLimited:
+                raise
+            except (HttpError, KeyError, TypeError, ValueError, AttributeError) as e:
+                error = error or e
+                continue
+            for name in ("principals", "items", "links", "changes"):
+                getattr(batch, name).extend(getattr(part, name))
+            break
+        if error:
+            retry[path] = retry.get(path, 0) + 1
+            self._fail(f"{path} of github:repo:{guard.repo['id']}", error if isinstance(error, HttpError)
+                       else HttpError(f"{type(error).__name__} in {path}", 200))
+        else:
+            retry.pop(path, None)
+
+    # Issues
+
+    def _put_issues(self, guard: _Guard, progress: dict, batch: SyncBatch, rows: list[dict]) -> None:
+        def read(ids: list[str]) -> dict:
+            data = self._graphql(NODES, {"ids": ids}, tolerate=NOT_OURS)
+            return {n["id"]: n for n in data["nodes"] if n and "id" in n}
+
+        details: dict[str, dict] = {}
+        for i in range(0, len(rows), 50):
+            details |= self._api.split([x["node_id"] for x in rows[i:i + 50]], read, self._alive)[0]
+        for row in rows:
+            more = details.get(row["node_id"])
+            self._build(guard, progress, batch, f"issues/{row['number']}",
+                        lambda part, row=row, more=more: self._add_issue(part, guard.repo, row, more or {}),
+                        lambda part, row=row: self._add_issue(part, guard.repo, row, {}),
+                        broken=more is None)
+
+    def _issues(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
+        numbers, new = progress.setdefault("numbers", []), []
+
+        def add(guard: _Guard, progress: dict, batch: SyncBatch, rows: list[dict]) -> None:
+            self._put_issues(guard, progress, batch, rows)
+            new.extend(row for row in rows if add_number(numbers, row["number"]))
+
         yield from self._changed(guard, progress, "issues", "issues", add, state="all")
+        yield from self._departed(guard, progress, new)
+
+    def _departed(self, guard: _Guard, progress: dict, new: list[dict]) -> Iterator[SyncBatch]:
+        """Remove the issues that were deleted or transferred, with everything said in them."""
+        if not (counted := self._counts.get(str(guard.repo["id"]))):
+            return
+        total, asked = counted
+
+        def gap(known: int, rows: list[dict]) -> int:
+            """How many more GitHub counts than we know. Its count lacks what was opened after we asked."""
+            return total - known + sum(_time(row["created_at"]) > asked for row in rows)
+
+        known = sum(b - a + 1 for a, b in progress["numbers"])
+        now, usual = gap(known, new), progress.get("gap", 0)    # usual: GitHub may count what it won't list
+        if now >= usual:
+            progress["gap"] = now
+            return
+        observed = self._clock()
+        pages = self._updated_since(f"repos/{guard.repo['full_name']}/issues", None, state="all")
+        rows = [x for page in pages for x in page]
+        if update := guard.confirm():
+            yield update
+        there = {x["number"]: x for x in rows}
+        gone = [n for a, b in progress["numbers"] for n in range(a, b + 1) if n not in there]
+        for i in range(0, len(gone), 500):
+            yield SyncBatch(self.source, observed, scans=[
+                Scan(f"github:repo:{guard.repo['id']}", frozenset(), thread_id=_issue(guard.repo["id"], n))
+                for n in gone[i:i + 500]])
+        for n in gone:
+            progress.get("retry", {}).pop(f"issues/{n}", None)
+        # Only after the scans were stored, so that a crash repeats them.
+        progress["numbers"][:] = []
+        for n in sorted(there):
+            add_number(progress["numbers"], n)
+        progress["gap"] = gap(len(there), list(there.values()))
 
     def _add_issue(self, batch: SyncBatch, repo: dict, row: dict, more: dict) -> None:
         rid, iid = repo["id"], _issue(repo["id"], row["number"])
@@ -536,8 +760,9 @@ class _Run:
             merged_at=(pull or {}).get("merged_at"),
             reviews=[_present(by=_author(r), state=r["state"].lower(), at=r["submittedAt"]) for r in reviews])
         batch.items.append(Item(
-            iid, self.source, f"github:repo:{rid}", "pull_request" if pull else "issue", row["title"],
-            row.get("body") or "", _time(row["created_at"]), _time(row["updated_at"]),
+            iid, self.source, f"github:repo:{rid}", "pull_request" if pull else "issue",
+            visible_title(row["title"]), visible_markdown(row.get("body") or ""),
+            _time(row["created_at"]), _time(row["updated_at"]),
             _user(row["user"]["id"]) if row["user"] else None, row["html_url"], iid,
             "merged" if pull and pull.get("merged_at") else row["state"], properties))
 
@@ -568,7 +793,8 @@ class _Run:
             if r["body"]:       # an approval without text is a property of the pull request, not an item
                 batch.items.append(Item(
                     _review_id(r["url"]), self.source, f"github:repo:{rid}", "comment", f"Review of {key}",
-                    r["body"], _time(r["submittedAt"]), _time(r["updatedAt"]), _author(r), r["url"], iid,
+                    visible_markdown(r["body"]), _time(r["submittedAt"]), _time(r["updatedAt"]), _author(r),
+                    r["url"], iid,
                     r["state"].lower(), {"type": "review"}))
 
     def _all_reviews(self, pull: dict) -> list[dict]:
@@ -583,23 +809,30 @@ class _Run:
         return reviews
 
     def _comments(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
-        def add(batch: SyncBatch, repo: dict, rows: list[dict]) -> None:
-            for row in rows:
-                self._add_comment(batch, repo, row, f"github:comment:{row['id']}", row["issue_url"],
-                                  "Comment on", {"type": "comment"})
+        return self._changed(guard, progress, "comments", "issues/comments", self._put_comments)
 
-        return self._changed(guard, progress, "comments", "issues/comments", add)
+    def _put_comments(self, guard: _Guard, progress: dict, batch: SyncBatch, rows: list[dict]) -> None:
+        for row in rows:
+            self._build(guard, progress, batch, f"issues/comments/{row['id']}",
+                        lambda part, row=row: self._add_comment(
+                            part, guard.repo, row, f"github:comment:{row['id']}", row["issue_url"],
+                            "Comment on", {"type": "comment"}))
 
     def _review_comments(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
-        def add(batch: SyncBatch, repo: dict, rows: list[dict]) -> None:
-            for row in rows:
-                reply = row.get("in_reply_to_id")
-                self._add_comment(batch, repo, row, f"github:review_comment:{row['id']}",
-                                  row["pull_request_url"], f"Comment on {row['path']} in",
-                                  _present(type="review_comment", path=row["path"], line=row.get("line"),
-                                           in_reply_to=f"github:review_comment:{reply}" if reply else None))
+        return self._changed(guard, progress, "review_comments", "pulls/comments", self._put_review_comments)
 
-        return self._changed(guard, progress, "review_comments", "pulls/comments", add)
+    def _put_review_comments(self, guard: _Guard, progress: dict, batch: SyncBatch,
+                             rows: list[dict]) -> None:
+        def add(part: SyncBatch, row: dict) -> None:
+            reply = row.get("in_reply_to_id")
+            self._add_comment(part, guard.repo, row, f"github:review_comment:{row['id']}",
+                              row["pull_request_url"], f"Comment on {row['path']} in",
+                              _present(type="review_comment", path=row["path"], line=row.get("line"),
+                                       in_reply_to=f"github:review_comment:{reply}" if reply else None))
+
+        for row in rows:
+            self._build(guard, progress, batch, f"pulls/comments/{row['id']}",
+                        lambda part, row=row: add(part, row))
 
     def _add_comment(self, batch: SyncBatch, repo: dict, row: dict, cid: str, parent_url: str, prefix: str,
                      properties: dict) -> None:
@@ -607,7 +840,7 @@ class _Run:
         batch.principals += self._principals([author])
         batch.items.append(Item(
             cid, self.source, f"github:repo:{repo['id']}", "comment",
-            f"{prefix} {repo['full_name']}#{number}", row.get("body") or "",
+            f"{prefix} {repo['full_name']}#{number}", visible_markdown(row.get("body") or ""),
             _time(row["created_at"]), _time(row["updated_at"]), _user(author["id"]) if author else None,
             row["html_url"], _issue(repo["id"], number), None, properties))
 
@@ -617,7 +850,7 @@ class _Run:
         """The hash of every document by path, and the tree's own id."""
         def read(ref: str, folder: str) -> tuple[list[dict], str]:
             path = f"repos/{repo['full_name']}/git/trees/{ref}"
-            tree = self._api.get(path, {"recursive": 1}).json()
+            tree = self._api.get(path, {"recursive": 1}, cached=True).json()
             if not tree["truncated"]:
                 return [e | {"path": folder + e["path"]} for e in tree["tree"]], tree["sha"]
             tree = self._api.get(path).json()       # too large in one piece: go folder by folder
@@ -649,10 +882,19 @@ class _Run:
             return None
 
     def _documents(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
-        for _ in range(2):      # the second time catches what was pushed during the first
-            yield from self._one_tree(guard, progress)
+        repo = guard.repo
+        pushed = [repo.get("pushed_at"), repo["default_branch"]]
+        if pushed == progress.get("pushed") and "docs" not in progress and not progress.get("bad_docs"):
+            return
+        began = self._clock()
+        if (yield from self._one_tree(guard, progress)):
+            yield from self._one_tree(guard, progress)      # catches what was pushed during the first
+        # pushed_at has whole seconds, so a push just now could be followed by one with the same time.
+        if pushed[0] and began - _time(pushed[0]) > timedelta(minutes=1):
+            progress["pushed"] = pushed
 
-    def _one_tree(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
+    def _one_tree(self, guard: _Guard, progress: dict) -> Generator[SyncBatch, None, bool]:
+        """False if there was nothing to do."""
         repo, run = guard.repo, progress.get("docs")
         files = self._old_tree(repo, run["tree"]) if run else None
         if run is None or files is None:
@@ -665,14 +907,18 @@ class _Run:
                 files, run["tree"] = {}, EMPTY
         # Every batch carries the time this tree was current, however long ago the run began.
         read_at = _time(run["at"])
-        if run["tree"] == progress.get("tree"):
+        bad = [p for p in progress.get("bad_docs", ()) if p in files]
+        if run["tree"] == progress.get("tree") and not bad:
             progress.pop("docs", None)
-            return
+            progress.pop("bad_docs", None)
+            return False
         old = self._old_tree(repo, progress.get("tree")) or {}
-        todo = [p for p in sorted(files) if p > run["after"] and files[p] != old.get(p)]
+        todo = [p for p in sorted(files) if p > run["after"] and (files[p] != old.get(p) or p in bad)]
         for i in range(0, len(todo), DOCS_PER_QUERY):
             batch, paths = SyncBatch(self.source, read_at), todo[i:i + DOCS_PER_QUERY]
-            self._add_documents(batch, repo, {p: files[p] for p in paths})
+            failed = self._add_documents(batch, repo, {p: files[p] for p in paths})
+            progress["bad_docs"] = sorted(set(bad) - set(paths) | set(failed))
+            bad = progress["bad_docs"]
             if update := guard.confirm():
                 yield update
             progress["docs"] = run | {"after": paths[-1]}
@@ -683,8 +929,10 @@ class _Run:
         progress.pop("docs", None)
         ids = frozenset(_doc(repo["id"], p) for p in files)
         yield SyncBatch(self.source, read_at, scans=[_scan(repo["id"], "doc", ids)])
+        return not bad      # what failed just now can wait for the next sync
 
-    def _add_documents(self, batch: SyncBatch, repo: dict, files: dict[str, str]) -> None:
+    def _read_files(self, repo: dict, files: dict[str, str]) -> dict[str, tuple[dict, dict]]:
+        """The content and last commit of each path."""
         owner, name = repo["full_name"].split("/")
         variables: dict[str, Any] = {"owner": owner, "name": name,
                                      "branch": f"refs/heads/{repo['default_branch']}"}
@@ -701,12 +949,20 @@ class _Run:
             f" ref(qualifiedName: $branch) {{ target {{ ... on Commit {{{dates} }} }} }} }} }}",
             variables)["repository"]
         commits = (found["ref"] or {}).get("target") or {}
-        for i, path in enumerate(files):
-            blob = found[f"b{i}"]
+        return {path: (found[f"b{i}"],
+                       next(iter((commits.get(f"h{i}") or {}).get("nodes") or ()), None))
+                for i, path in enumerate(files)}
+
+    def _add_documents(self, batch: SyncBatch, repo: dict, files: dict[str, str]) -> list[str]:
+        """Returns the paths that could not be read."""
+        found, bad = self._api.split(
+            list(files), lambda part: self._read_files(repo, {p: files[p] for p in part}), self._alive)
+        if bad:
+            self._fail(f"{len(bad)} documents of github:repo:{repo['id']}", GraphQLError("no content", 200))
+        for path, (blob, commit) in found.items():
             if not blob or blob["text"] is None:      # binary
                 batch.deleted_items.append(_doc(repo["id"], path))
                 continue
-            commit = next(iter((commits.get(f"h{i}") or {}).get("nodes") or ()), None)
             changed = _time(commit["committedDate"]) if commit else _time(repo["created_at"])
             author = ((commit or {}).get("author") or {}).get("user")
             if author:
@@ -721,9 +977,11 @@ class _Run:
                 title = f"Code owners of {repo['full_name']}"
             # GitHub gives a file's last commit cheaply, not its first, so both dates are the last change.
             batch.items.append(Item(
-                did, self.source, f"github:repo:{repo['id']}", "document", title, blob["text"],
+                did, self.source, f"github:repo:{repo['id']}", "document", title,
+                visible_markdown(blob["text"]) if is_markdown(path) else blob["text"],
                 changed, changed,
                 None, f"{repo['html_url']}/blob/{repo['default_branch']}/{path}", None, None, properties))
+        return bad
 
     def _code_owners(self, batch: SyncBatch, repo: dict, did: str, text: str) -> dict[str, Any]:
         """Owners we can name exactly become links from the file. The rules keep the others as written."""
@@ -736,7 +994,7 @@ class _Run:
                 teams = {f"@{org}/{t['slug']}".lower(): t
                          for t in self._list(f"repos/{repo['full_name']}/teams")}
             except HttpError as e:
-                log.warning("teams of repository %s could not be read: %s", repo["id"], e)
+                log.warning("GitHub: could not read teams of github:repo:%s%s", repo["id"], code(e))
         owners = []
         for name in names:
             if name in teams:
@@ -761,7 +1019,7 @@ class _Guard:
         """A batch to apply first, if the readers had to be read again."""
         now = self.run._clock()
         try:
-            repo = self.run._api.get(f"repos/{self.repo['full_name']}").json()
+            repo = self.run._api.get(f"repos/{self.repo['full_name']}", cached=True).json()
         except HttpError as e:
             if e.status in GONE:
                 raise Gone from e
@@ -790,6 +1048,10 @@ def _author(review: dict) -> str | None:
 
 def _scan(repo_id: Any, prefix: str, ids: frozenset[str] = frozenset()) -> Scan:
     return Scan(f"github:repo:{repo_id}", ids, include_replies=True, id_prefix=f"github:{prefix}:")
+
+
+def _digest(rows: list[dict]) -> str:
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def _doc(repo_id: Any, path: str) -> str:
