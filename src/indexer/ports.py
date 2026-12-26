@@ -46,8 +46,8 @@ class ChunkIndex(Protocol):
 
 
 class RefExtractor(Protocol):
-    """Finds references in an item's title and body. Pure: no lookups. knowledge.py provides it, and
-    the store calls it inside apply() for new and changed items."""
+    """Finds references in an item's title, body and properties["linked_urls"]. Pure: no lookups.
+    knowledge.py provides it; the store calls it inside apply() for new and changed items."""
 
     def __call__(self, item: Item) -> list[Ref]: ...
 
@@ -130,6 +130,7 @@ class Connector(Protocol):
         Containers and their ACLs come before, or with, the first item in them."""
         ...
 
-    def access(self) -> Iterator[SyncBatch]:
-        """Full reconciliation of containers, ACLs, groups and deletions, without content."""
+    def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
+        """Full reconciliation of containers, ACLs and groups, without content. These come first.
+        With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
