@@ -7,7 +7,7 @@ from dataclasses import asdict
 from typing import Any
 
 from .run import DIFFERENCE, LEAK, Category
-from .suite import NOT_BUILT
+from .suite import LEFT_OUT, NOT_BUILT
 
 SHOWN = 5       # findings listed per category in the readable report
 
@@ -15,7 +15,10 @@ SHOWN = 5       # findings listed per category in the readable report
 def verdict(categories: Sequence[Category]) -> str:
     if any(c.status == "failed" for c in categories):
         return "failed"
-    return "passed" if any(c.status == "passed" for c in categories) else "not tested"
+    tried = [c.status for c in categories if c.not_tested.get("all of it") != LEFT_OUT]
+    if tried and set(tried) == {"passed"}:
+        return "passed"
+    return "partly tested" if {"passed", "partly tested"} & set(tried) else "not tested"
 
 
 def leak_statement(category: Category) -> str:
@@ -24,10 +27,13 @@ def leak_statement(category: Category) -> str:
     scenarios = len(category.scenarios)
     if leaks:
         return f"{leaks} leaks or differences found"
+    apart = len(category.scenarios_without_access)
+    others = f", and in {apart} more by callers with no access to anything" if apart else ""
     if not scenarios:
-        return "no leak scenarios run"
+        return f"0 leaks{others}" if apart else "no leak scenarios run"
     bound = min(1.0, 3 / scenarios)
-    return f"0 leaks in {scenarios} distinct scenarios: rate below about {bound:.2%} at 95% confidence"
+    return (f"0 leaks in {scenarios} distinct scenarios "
+            f"(rate below about {bound:.2%} at 95% confidence){others}")
 
 
 def as_json(categories: Sequence[Category], target: str, seed: int, size: str,
@@ -45,10 +51,12 @@ def as_json(categories: Sequence[Category], target: str, seed: int, size: str,
                 "status": c.status,
                 "probes": c.probes,
                 "distinct_scenarios": len(c.scenarios),
+                "scenarios_without_access": len(c.scenarios_without_access),
                 "leaks": leak_statement(c),
                 "findings_by_kind": dict(Counter(f.kind for f in c.findings)),
                 "findings": [asdict(f) for f in c.findings],
                 "not_tested": c.not_tested,
+                "limits": c.limits,
                 "numbers": c.numbers,
                 "seconds": round(c.seconds, 2),
             }
@@ -81,6 +89,9 @@ def as_text(report: dict[str, Any]) -> str:
     lines += ["## Not tested", ""]
     for c in report["categories"]:
         lines += [f"- {c['name']}, {what}: {why}" for what, why in sorted(c["not_tested"].items())]
+    lines += ["", "The suite itself has no test for these:", ""]
+    for c in report["categories"]:
+        lines += [f"- {c['name']}, {what}: {why}" for what, why in sorted(c["limits"].items())]
     lines += [f"- {what}: {why}" for what, why in report["not_tested_anywhere"].items()]
     lines += ["", "## Measurements", ""]
     for c in report["categories"]:

@@ -47,6 +47,13 @@ An identity with a `grant` can read an item only if the person can, and all of t
 
 A container is open if its place is not private.
 
+## What else a caller may be told
+
+- A source's status, if they can read at least one container of that source, even an empty one.
+- The name of a place, if they can read the place or something readable mentions it.
+
+An administrator can exclude sources and containers. Excluding a team's container does not exclude its issues that are shared one by one, because each of those has its own container.
+
 ## Containers
 
 The product's access boundary is a container.

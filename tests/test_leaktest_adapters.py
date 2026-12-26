@@ -4,13 +4,14 @@ from __future__ import annotations
 import itertools
 import re
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import cache
 
 import pytest
 from mcp.server import MCPServer
+from mcp.types import CallToolResult, ResourceLink, TextContent
 
-from indexer.leaktest.adapters import McpTarget, McpTools, ProductTarget
+from indexer.leaktest.adapters import NOW, McpTarget, McpTools, ProductTarget, _read
 from indexer.leaktest.generator import generate
 from indexer.leaktest.product import direct, over_mcp
 from indexer.leaktest.suite import CATEGORIES, run_suite
@@ -45,8 +46,8 @@ def product(tmp_path):
     count = itertools.count()
 
     def make(unscoped=False):
-        def open_product(rules):
-            store = SqliteStore(tmp_path / f"{next(count)}.db", admin=rules)
+        def open_product(rules, clock, crash):
+            store = SqliteStore(tmp_path / f"{next(count)}.db", [crash], rules, clock=clock)
             return store, WordCount(store, unscoped)
 
         return ProductTarget(open_product, "store and word count")
@@ -70,8 +71,9 @@ def problems(categories):
 def test_the_product_passes_every_category():
     categories = run(direct, CATEGORIES)
     assert problems(categories) == {}
-    assert {name for name, c in categories.items() if c.status == "passed"} == set(CATEGORIES)
-    assert "borrowed cursors" in categories["shared state"].not_tested
+    # Paging is the caller's business at this level, so there are no cursors to borrow.
+    assert {n: c.not_tested for n, c in categories.items() if c.status != "passed"} == {
+        "shared state": {"borrowed cursors": "the target does not offer next_page"}}
 
 
 def test_the_products_mcp_server_passes():
@@ -91,7 +93,16 @@ def test_observation_times_keep_their_order_and_stay_fresh(product):
     target.load(org())
     times = [target._time(e.at) for e in org().events]
     assert times == sorted(times)
-    assert datetime.now(UTC) - timedelta(minutes=30) < times[0] and times[-1] <= datetime.now(UTC)
+    assert NOW - timedelta(minutes=30) < times[0] and times[-1] <= NOW
+
+
+def test_nothing_in_an_mcp_reply_is_dropped():
+    text = TextContent(type="text", text="a hidden body")
+    same = TextContent(type="text", text='{"results": []}')
+    link = ResourceLink(type="resource_link", uri="slack:msg:C9/1", name="secret plan")
+    reply = _read(CallToolResult(content=[same, text, link], structured_content={"results": []}))
+    assert reply.text.count("results") == 1
+    assert "a hidden body" in reply.text and "slack:msg:C9/1" in reply.text
 
 
 def test_a_killed_sync_stores_nothing(product):

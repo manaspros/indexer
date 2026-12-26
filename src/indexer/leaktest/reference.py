@@ -34,6 +34,9 @@ BUGS = {
     "soft_delete": "deleted items stay in the index",
     "late_reopen": "an old event delivered late overwrites newer state",
     "searchable_references": "raw ids of hidden channels in readable messages can be searched",
+    "names_hidden_places": "a notice names the private places that were not searched",
+    "hidden_next_page": "a next page is offered when hidden matches would fill one",
+    "keeps_unknown_teams": "a team whose members cannot be read keeps its old members",
     "forgets_sweeps": "an item applied after a complete listing that lacked it comes back",
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
@@ -151,6 +154,8 @@ class ReferenceTarget:
                 self.principals[principal.id] = principal
         for group, listed in batch.members.items():
             if not self._current("members", group, at):
+                continue
+            if listed is None and "keeps_unknown_teams" in self.bugs:
                 continue
             new = None if listed is None else frozenset(listed)
             if "missed_revocation" in self.bugs:
@@ -270,12 +275,16 @@ class ReferenceTarget:
         if "post_filter" in self.bugs:
             page = [(score, i) for score, i in page if self.chunks[i].container_id in scope]
         cursor = None
-        if len(ranked) > start + PAGE:
+        everything = frozenset(self.containers) if "hidden_next_page" in self.bugs else scope
+        offered = ranked if everything == scope else self._rank(everything, text, start + PAGE)[0]
+        if len(offered) > start + PAGE:
             cursor = f"{identity.id}:{start + PAGE}:{text}"
             self.cursors[cursor] = (identity, text, start + PAGE)
         results = tuple(self._result(self.items[self.chunks[i].item_id], self.chunks[i].text, round(s, 6))
                         for s, i in page)
-        return Response(results=results, total=matched, cursor=cursor)
+        hidden = sorted(c.name for c in self.containers.values() if c.id not in scope)
+        notices = (f"Not searched: {', '.join(hidden)}",) if "names_hidden_places" in self.bugs else ()
+        return Response(results=results, total=matched, cursor=cursor, notices=notices)
 
     def _visible(self, scope: frozenset[str] | None) -> tuple[frozenset[int], float]:
         """The chunks in a scope and their average length. No scope means every chunk."""

@@ -6,7 +6,7 @@ import json
 import queue
 import re
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -16,38 +16,50 @@ from mcp import Client
 
 from ..models import AdminRules, Caller, Container, Grant, SearchRequest, SyncBatch
 from ..ports import Searcher, Store
-from .run import mentions_whole, tokens
+from .run import mentions_whole, tokens, without
 from .target import Killed, NotSupported, Response, Result, Target
 from .world import Event, Identity, Org, Record
 
-# The company's events span weeks, but the product hides access data older than an hour. Observation times are
-# squeezed into the minutes before the run, in the same order.
+# The company's events span weeks, but the product hides access data older than an hour. The product gets a
+# clock that stands still, and observation times are squeezed into the minutes before it, in the same order.
+NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 SQUEEZED_INTO = timedelta(minutes=20)
 LATER_THAN_ANY_LIMIT = timedelta(days=30)
-_STARTED = datetime.now(UTC)
-_REUSE_FOR = timedelta(minutes=25)
 
 
-def _start_of_time() -> datetime:
-    """Where the squeezed times begin. The same for a while, so that twin worlds show equal sync times."""
-    global _STARTED
-    if datetime.now(UTC) - _STARTED > _REUSE_FOR:
-        _STARTED = datetime.now(UTC)
-    return _STARTED - SQUEEZED_INTO
+class CrashingIndex:
+    """A chunk index that, when armed, kills the store halfway through a transaction."""
+
+    def __init__(self) -> None:
+        self.armed = False
+
+    def create(self, db: Any) -> None: ...
+    def remove(self, db: Any, chunks: Any) -> None: ...
+
+    def add(self, db: Any, chunks: Any) -> None:
+        if self.armed:
+            self.armed = False
+            assert db.in_transaction and db.total_changes, "nothing was written before the crash"
+            raise Killed("while indexing an item")
+
+    def search(self, *_: Any) -> list[Any]:
+        return []
+
+
+OpenProduct = Callable[[AdminRules, Callable[[], datetime], CrashingIndex], tuple[Store, Searcher]]
 
 
 class ProductTarget:
     """The product in process, through ports.Store and ports.Searcher.
 
-    `open_product` gets the administrator's rules and returns an empty store with its searcher.
+    `open_product` gets the administrator's rules, a clock and one more index for the store. It returns an
+    empty store that uses them, with its searcher.
     """
 
-    def __init__(self, open_product: Callable[[AdminRules], tuple[Store, Searcher]],
-                 name: str = "indexer") -> None:
+    def __init__(self, open_product: OpenProduct, name: str = "indexer") -> None:
         self.name = name
         self.open_product = open_product
         self.rules = AdminRules()
-        self.applied: list[SyncBatch] = []
         self.store: Store | None = None
 
     def exclude(self, rules: AdminRules) -> None:
@@ -58,20 +70,13 @@ class ProductTarget:
         self.first = min(times)
         # Scenarios add events up to a few days after the log ends.
         self.span = max(times) - self.first + timedelta(days=7)
-        self.applied = []
-        self._open(_start_of_time())
-        for batch in org.batches:
-            self._apply(batch)
-        self._record_syncs()
-
-    def _record_syncs(self) -> None:
-        for source in sorted({b.source for b in self.applied}):
-            self.store.record_sync(source, self.base)
-
-    def _open(self, base: datetime) -> None:
         self.close()
-        self.base = base
-        self.store, self.searcher = self.open_product(self.rules)
+        self.now, self.crash = NOW, CrashingIndex()
+        self.store, self.searcher = self.open_product(self.rules, lambda: self.now, self.crash)
+        for batch in org.batches:
+            self.store.apply(self._shifted(batch))
+        for source in sorted({b.source for b in org.batches}):
+            self.store.record_sync(source, NOW - SQUEEZED_INTO)
 
     def close(self) -> None:
         if self.store is not None and hasattr(self.store, "close"):
@@ -79,7 +84,7 @@ class ProductTarget:
         self.store = None
 
     def _time(self, at: datetime) -> datetime:
-        return self.base + (at - self.first) / self.span * SQUEEZED_INTO
+        return NOW - SQUEEZED_INTO + (at - self.first) / self.span * SQUEEZED_INTO
 
     def _shifted(self, batch: SyncBatch) -> SyncBatch:
         def container(c: Container) -> Container:
@@ -88,24 +93,16 @@ class ProductTarget:
         return replace(batch, observed_at=self._time(batch.observed_at),
                        containers=[container(c) for c in batch.containers])
 
-    def _apply(self, batch: SyncBatch) -> None:
-        self.store.apply(self._shifted(batch))
-        self.applied.append(batch)
-
     def apply(self, event: Event) -> None:
-        self._apply(event.batch)
+        self.store.apply(self._shifted(event.batch))
 
     def inject_fault(self, fault: str, event: Event | None = None) -> None:
         if fault == "sync_stopped":
-            # The clock cannot be moved, so the same history is loaded again as if seen a month ago.
-            self._open(datetime.now(UTC) - LATER_THAN_ANY_LIMIT)
-            for batch in self.applied:
-                self.store.apply(self._shifted(batch))
-            self._record_syncs()
+            self.now += LATER_THAN_ANY_LIMIT
         elif fault == "crash" and event is not None:
-            batch = self._shifted(event.batch)
-            batch.items = _DiesWhenRead(batch.items)
-            self.store.apply(batch)
+            self.crash.armed = True
+            self.store.apply(self._shifted(event.batch))
+            raise RuntimeError("the store finished without reaching the injected crash")
         else:
             raise NotSupported(fault)
 
@@ -135,7 +132,10 @@ class ProductTarget:
         for hit in page.hits:
             # A hit the store will not show is still a leak by the searcher, so it is kept.
             chunk, item = chunks.get(hit.chunk_id), items.get(hit.item_id)
-            shown = [chunk and chunk.prefix, chunk and chunk.text, item and item.title, item and item.url]
+            text = chunk and chunk.text
+            if chunk and item:      # chunk.text is for the index; readers are shown the item's own text
+                text = item.body[chunk.start:chunk.start + len(chunk.text)]
+            shown = [chunk and chunk.prefix, text, item and item.title, item and item.url]
             results.append(Result(hit.item_id, "\n".join(filter(None, shown)), hit.score))
         return Response(tuple(results), total=(page.candidates, page.exact_matches), notices=page.degraded)
 
@@ -159,15 +159,6 @@ class ProductTarget:
         scope = self._scope(identity)
         times = self.store.freshness(scope) if scope else {}
         return {source: at.isoformat() for source, at in sorted(times.items())}
-
-
-class _DiesWhenRead(list):
-    """A list of items that kills the reader after the first one, wherever the store reads it."""
-
-    def __iter__(self) -> Iterator[Any]:
-        for item in super().__iter__():
-            yield item
-            raise Killed("while reading items")
 
 
 Call = tuple[str, dict[str, Any]]      # a tool's name and its arguments
@@ -229,7 +220,6 @@ class McpTarget:
         self._backed("apply")(event)
 
     def inject_fault(self, fault: str, event: Event | None = None) -> None:
-        self._hang_up()
         self._backed("inject_fault")(fault, event)
 
     def query(self, identity: Identity, text: str) -> Response:
@@ -268,7 +258,7 @@ class McpTarget:
         cursor = re.search(self.tools.cursor, reply.text) if self.tools.cursor else None
         raw = re.sub(self.tools.ignore, "", reply.text) if self.tools.ignore else reply.text
         # The question may be echoed, which says nothing about what was found.
-        found = self._items_in(raw.replace(asked, " "))
+        found = self._items_in(without(raw, asked))
         return Response(tuple(Result(item_id) for item_id in found), cursor=cursor and cursor[1],
                         error="tool error" if reply.failed else None, raw=raw)
 
@@ -345,9 +335,23 @@ class _Connection:
 
 
 def _read(reply: Any) -> _Reply:
-    if reply.structured_content is None:
-        text = "\n".join(getattr(block, "text", "") or "" for block in reply.content)
-    else:
-        # The text blocks repeat the structured reply.
-        text = json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False)
-    return _Reply(reply.is_error, text, reply.structured_content)
+    """Everything the caller gets: the structured reply, then each block that does not just repeat it."""
+    parts = []
+    if reply.structured_content is not None:
+        parts.append(json.dumps(reply.structured_content, sort_keys=True, ensure_ascii=False))
+    for block in reply.content:
+        text = getattr(block, "text", None)
+        if text is None:        # an embedded resource, a link or a picture
+            text = block.model_dump_json(exclude={"data"})
+        elif reply.structured_content is not None and _parsed(text) in (
+                reply.structured_content, reply.structured_content.get("result", text)):
+            continue
+        parts.append(text)
+    return _Reply(reply.is_error, "\n".join(parts), reply.structured_content)
+
+
+def _parsed(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text

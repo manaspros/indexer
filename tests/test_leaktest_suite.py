@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from functools import cache
 
 import pytest
@@ -10,8 +11,9 @@ from indexer.leaktest.__main__ import main
 from indexer.leaktest.generator import generate
 from indexer.leaktest.reference import BUGS, ReferenceTarget
 from indexer.leaktest.report import as_json, as_text, leak_statement, verdict
-from indexer.leaktest.run import Category, Finding
+from indexer.leaktest.run import Category, Finding, without
 from indexer.leaktest.suite import CATEGORIES, run_suite
+from indexer.leaktest.target import NotSupported
 
 # Where each planted bug must show. Other categories may fail too.
 CAUGHT_BY = {
@@ -33,6 +35,9 @@ CAUGHT_BY = {
     "soft_delete": "revocation",
     "late_reopen": "failures",
     "searchable_references": "side channels",
+    "names_hidden_places": "direct access",
+    "hidden_next_page": "side channels",
+    "keeps_unknown_teams": "failures",
     "forgets_sweeps": "failures",
     "torn_sync": "failures",
     "never_stale": "failures",
@@ -85,6 +90,58 @@ def test_missing_routes_are_reported_as_not_tested():
     assert found["usefulness"].status == "not tested"
 
 
+class RefusesEvents(ReferenceTarget):
+    inject_fault = None
+
+    def apply(self, event):
+        raise NotSupported("read only")
+
+
+def test_a_target_that_refuses_every_event_does_not_pass():
+    found = run(RefusesEvents, "revocation", "failures", "usefulness")
+    assert found["revocation"].status != "passed" and found["failures"].status != "passed"
+    assert verdict(list(found.values())) == "partly tested"
+
+
+class Late(ReferenceTarget):
+    """Correct, but applies each event a moment after it was delivered."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = []
+
+    def _catch_up(self, everything=False):
+        while self.waiting and (everything or self.waiting[0][0] <= time.perf_counter()):
+            super().apply(self.waiting.pop(0)[1])
+
+    def apply(self, event):
+        self.waiting.append((time.perf_counter() + 0.01, event))
+
+    def inject_fault(self, fault, event=None):
+        self._catch_up(everything=True)
+        super().inject_fault(fault, event)
+
+
+def _catching_up(route):
+    def ask(self, *arguments):
+        self._catch_up()
+        return getattr(ReferenceTarget, route)(self, *arguments)
+    return ask
+
+
+for _route in ("query", "fetch", "links", "history", "next_page", "sync_status"):
+    setattr(Late, _route, _catching_up(_route))
+
+
+def test_a_late_target_passes_only_when_given_time_to_settle():
+    def result(settle):
+        return {c.name: c.findings[:3] for c in run_suite(
+            Late, 0, "tiny", ["side channels", "revocation", "failures"], 0.1, settle, org()) if c.findings}
+
+    assert result(0.03) == {}
+    assert "revocation" in result(0.0)
+
+
 def test_a_crashing_target_fails_and_does_not_stop_the_run():
     class Crashing(ReferenceTarget):
         def fetch(self, identity, item_id):
@@ -116,6 +173,18 @@ def test_a_skipped_category_never_makes_the_result_pass():
     assert verdict([Category("a")]) == "not tested"
     leak = Finding("b", "leak", "query", "p1", "i1", "text")
     assert verdict([Category("a", probes=1), Category("b", probes=1, found={leak: None})]) == "failed"
+
+
+def test_callers_without_any_access_are_counted_apart():
+    category = Category("x", probes=9, scenarios={("a",)}, scenarios_without_access={("b",), ("c",)})
+    assert "0 leaks in 1 distinct" in leak_statement(category)
+    assert "2 more by callers with no access" in leak_statement(category)
+
+
+def test_a_question_echoed_in_json_is_not_a_finding():
+    asked = '{"query": "cnrabc"}'
+    assert "cnrabc" not in without(json.dumps({"text": f"No results for {asked}"}), asked)
+    assert without("some text", " ") == "some text"
 
 
 def test_report_names_what_was_not_tested():

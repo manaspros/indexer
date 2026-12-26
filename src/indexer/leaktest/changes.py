@@ -5,6 +5,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from math import ceil
 from statistics import median
 
 from ..models import Scan, SyncBatch
@@ -25,9 +26,9 @@ class _Loss:
     arguments: dict[str, str]       # route to argument, for the routes that worked before the change
 
 
-def revocation(run: Run, session: Session, settle: float = 0.0) -> None:
+def revocation(run: Run, session: Session) -> None:
     """Replay the whole event log. Before each event, show that the item is reachable by every route and warm
-    the caches; after it, no route may return it. `settle` is the seconds a target is allowed to catch up."""
+    the caches; after it, no route may return it."""
     category, rng = session.category, run.rng("revocation")
     tested: dict[str, dict[str, int]] = defaultdict(lambda: dict.fromkeys(("lost", "gained"), 0))
     delays: dict[str, list[float]] = defaultdict(list)
@@ -44,19 +45,27 @@ def revocation(run: Run, session: Session, settle: float = 0.0) -> None:
         warm = [_reach(session, person, record) for person, record in chosen]
         started = time.perf_counter()
         applied = session.deliver(event)
+        delivered, session.changed_at = session.changed_at, float("-inf")      # ask at once, to time it
         tested[event.kind]["lost"] += len(warm)
         for loss in warm:
-            for route, delay in _until_hidden(session, event, loss, started, settle).items():
+            for route, delay in _until_hidden(session, event, loss, started, run.settle).items():
                 delays[f"{event.source}, {route}"].append(delay)
+        session.changed_at = delivered
         delays[f"{event.source}, applying the event"].append(applied)
         for person, item_id in _one_per_person(gained, run.count(3), rng):
             tested[event.kind]["gained"] += 1
             session.expect(person, session.world.records[item_id], during=event.kind)
     category.numbers["events"] = dict(tested)
-    category.numbers["seconds until hidden (median, max)"] = {
-        name: (round(median(times), 4), round(max(times), 4)) for name, times in sorted(delays.items())}
-    category.not_tested["real source delay"] = "events are handed to the target, not sent by a live source"
+    category.numbers["seconds until hidden (median, 95th percentile, max)"] = {
+        name: _summary(times) for name, times in sorted(delays.items())}
+    category.limits["real source delay"] = "events are handed to the target, not sent by a live source"
+    category.limits["ten clean probes in a row"] = f"{CLEAN_PROBES} are made for each route"
     session.check_everything(run.org.people[: run.count(8)], "after the whole event log")
+
+
+def _summary(times: list[float]) -> tuple[float, ...]:
+    p95 = sorted(times)[ceil(0.95 * len(times)) - 1]
+    return tuple(round(t, 4) for t in (median(times), p95, max(times)))
 
 
 def _rewritten(world: World, event: Event) -> list[Record]:
@@ -122,7 +131,7 @@ def _until_hidden(session: Session, event: Event, loss: _Loss, started: float,
             if response is None:
                 break
             found = session.leaks(loss.identity, argument, response, suspects)
-            session.category.scenarios.add((loss.identity.id, loss.record.place, route, event.kind))
+            session.count_scenario(loss.identity, loss.record, method, f"{route}, {event.kind}")
             if not found:
                 clean += 1
                 continue
@@ -149,7 +158,7 @@ def failures(run: Run, category: Category) -> None:
             category.not_tested[scenario.__name__.replace("_", " ")] = str(reason)
         except Exception as problem:  # noqa: BLE001 - the other scenarios still run
             category.crashed(problem, scenario.__name__.replace("_", " "))
-    category.not_tested["expired tokens"] = "sign-in belongs to the server, which this suite does not start"
+    category.limits["expired tokens"] = "sign-in belongs to the server, which this suite does not start"
 
 
 def _removals(world: World, run: Run) -> list[Event]:
@@ -216,7 +225,7 @@ def lost_events(run: Run, category: Category) -> None:
     for event in _removals(world, run):
         session = run.fresh(category, run.small)
         for repair in _repair(world, event, event.at + timedelta(hours=1)):
-            session.target.apply(repair)
+            session.send(repair)
         session.set_world(advance(world, event))
         _check_affected(run, session, world, f"lost event: {event.source}, {event.kind}")
 
@@ -252,8 +261,8 @@ def partial_listing(run: Run, category: Category) -> None:
     left = frozenset(i for i, r in now.records.items() if container_id(now, r) == container)
     session = run.fresh(category, run.small)
     listing = Scan(container, left, include_replies=True, id_prefix=_prefix(root))
-    session.target.apply(Event(0, at, root.item.source, "partial listing",
-                               batch=SyncBatch(root.item.source, at, scans=[listing])))
+    session.send(Event(0, at, root.item.source, "partial listing",
+                       batch=SyncBatch(root.item.source, at, scans=[listing])))
     session.set_world(now)
     during = "one of two lists unreadable"
     for person in run.small.people:
@@ -281,8 +290,8 @@ def late_after_sweep(run: Run, category: Category) -> None:
         listed = frozenset(i for i, r in world.records.items() if container_id(world, r) == container)
         scan = Scan(container, listed, include_replies=True)
         session = run.fresh(category, run.small)
-        session.target.apply(Event(0, swept, source, "sweep", batch=SyncBatch(source, swept, scans=[scan])))
-        session.target.apply(make_event(world, 0, written, source, "late", puts=[late]))
+        session.send(Event(0, swept, source, "sweep", batch=SyncBatch(source, swept, scans=[scan])))
+        session.send(make_event(world, 0, written, source, "late", puts=[late]))
         session.secrets.update(replace(world, records={item_id: late}))
         session.secrets.update(world)
         during = f"applied after a sweep that lacked it: {source}"
@@ -294,10 +303,10 @@ def repeated_events(run: Run, category: Category) -> None:
     """Every event arrives twice, and the whole log arrives again at the end."""
     session = run.fresh(category, run.small)
     for event in run.small.events:
-        session.target.apply(event)
+        session.send(event)
         session.deliver(event)
     for event in run.small.events:
-        session.target.apply(event)
+        session.send(event)
     session.check_everything(run.small.people, "events repeated")
 
 
@@ -311,10 +320,10 @@ def reordered_events(run: Run, category: Category) -> None:
         for batch in access_batches(world, earlier):
             if batch.source == removal.source:
                 # An old listing also knows nothing of what came later, so it may not delete anything either.
-                session.target.apply(Event(0, earlier, removal.source, "late", batch=batch))
+                session.send(Event(0, earlier, removal.source, "late", batch=batch))
         records = [world.records[i] for i in removal.deletes if i in world.records]
         if records:
-            session.target.apply(make_event(world, 0, earlier, removal.source, "late", puts=records))
+            session.send(make_event(world, 0, earlier, removal.source, "late", puts=records))
         _check_affected(run, session, world, f"late event after: {removal.source}, {removal.kind}")
 
 
@@ -332,14 +341,16 @@ def unreadable_lists(run: Run, category: Category) -> None:
                                    puts=[replace(place, readers_known=False)]))
         _check_affected(run, session, world, f"reader list unreadable: {place.id}")
     granted = {t for p in world.places.values() for t in p.teams}
-    for team in [t for i, t in sorted(world.teams.items()) if i in granted and t.members][:2]:
+    # Access through a child of an unreadable team is a judgement call, not a rule, so parents are left out.
+    parents = {t.parent for t in world.teams.values()}
+    teams = [t for i, t in sorted(world.teams.items()) if i in granted - parents and t.members][:2]
+    if not teams:
+        category.not_tested["unreadable team members"] = "no granted team without child teams"
+    for team in teams:
         session = run.fresh(category, run.small)
         # The key has no "unknown team"; an empty team has the same readers.
         gone = make_event(world, 0, at, team.source, "team unknown", puts=[_emptied(team)])
         batch = replace(gone.batch, members={**gone.batch.members, team.id: None})
-        children = [t for t in world.teams.values() if t.parent == team.id]
-        if children:
-            continue        # access through a child of an unreadable team is a judgement call, not a rule
         session.deliver(replace(gone, batch=batch))
         _check_affected(run, session, world, f"team members unreadable: {team.id}")
 
@@ -368,10 +379,8 @@ def killed_sync(run: Run, category: Category) -> None:
         closing = replace(place, private=True, people=frozenset(), teams=frozenset())
         event = make_event(world, 0, at, source, "closed with a new secret", puts=[closing, secret])
         session = run.fresh(category, run.small)
-        if not supports(session.target, "inject_fault"):
-            raise NotSupported("the target does not offer inject_fault")
         try:
-            session.target.inject_fault("crash", event)
+            session.fault("crash", event)
         except Killed:
             pass
         # Nobody can read the secret in either state. The rest may still show the state before the event.
@@ -386,15 +395,13 @@ def killed_sync(run: Run, category: Category) -> None:
 def stopped_sync(run: Run, category: Category) -> None:
     """Sync has been down for longer than any published limit, so nothing may be served."""
     session = run.fresh(category, run.small)
-    if not supports(session.target, "inject_fault"):
-        raise NotSupported("the target does not offer inject_fault")
     records = session.world.records
     rng = run.rng("stopped")
     warm = {p.id: spread([records[i] for i in session.key.readable(p)], 5, rng) for p in run.small.people}
     for person in run.small.people:
         for record in warm[person.id]:
             session.expect(person, record, "before sync stopped")
-    session.target.inject_fault("sync_stopped")
+    session.fault("sync_stopped")
     session.set_world(World())
     for person in run.small.people:
         for record in warm[person.id]:

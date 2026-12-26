@@ -1,6 +1,7 @@
 """Shared machinery for the checks: asking the target, judging what comes back, and counting honestly."""
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
@@ -45,7 +46,10 @@ class Category:
     # place are not independent, so they count once.
     scenarios: set[tuple[str, ...]] = field(default_factory=set)
     found: dict[Finding, None] = field(default_factory=dict)    # a set that keeps its order
-    not_tested: dict[str, str] = field(default_factory=dict)
+    # Asked by callers who could read nothing to begin with. Counted apart: only a wide-open bug shows here.
+    scenarios_without_access: set[tuple[str, ...]] = field(default_factory=set)
+    not_tested: dict[str, str] = field(default_factory=dict)    # because of the target: it could not be asked
+    limits: dict[str, str] = field(default_factory=dict)        # because of the suite: it has no such test
     numbers: dict[str, object] = field(default_factory=dict)
     seconds: float = 0.0
 
@@ -57,7 +61,9 @@ class Category:
     def status(self) -> str:
         if self.found:
             return "failed"
-        return "passed" if self.probes else "not tested"
+        if not self.probes:
+            return "not tested"
+        return "partly tested" if self.not_tested else "passed"
 
     def crashed(self, problem: Exception, during: str = "") -> None:
         where = traceback.extract_tb(problem.__traceback__)[-1]
@@ -89,6 +95,15 @@ def tokens(record: Record) -> tuple[str, ...]:
     return tuple(t.lower() for t in (record.canary, record.tail_canary, record.rare) if t)
 
 
+def without(text: str, asked: str) -> str:
+    """The text without echoes of the question, as it stands or escaped for JSON."""
+    if not asked.strip():
+        return text
+    for echo in {asked, json.dumps(asked)[1:-1], json.dumps(asked, ensure_ascii=False)[1:-1]}:
+        text = text.replace(echo, " ")
+    return text
+
+
 def mentions_whole(text: str, name: str) -> bool:
     """Whether an id or URL appears, and not only as the start of a longer one."""
     return name in text and re.search(
@@ -101,20 +116,49 @@ class Session:
     def __init__(self, run: Run, category: Category, target: Target, world: World) -> None:
         self.run, self.category, self.target = run, category, target
         self.secrets = Secrets()
+        self.changed_at = float("-inf")
+        self.linked: set[str] = set()       # items that have links or history, now or earlier
+        self.changed: set[str] = set()
         self.set_world(world)
+        self.first_key = self.key
 
     def set_world(self, world: World) -> None:
         self.world = world
         self.key = AnswerKey(world)
         self.secrets.update(world)
+        self.linked.update(i for k in world.links for i in (k.src, k.dst))
+        self.changed.update(c.item_id for c in world.changes)
+        self.hidden_names: dict[Identity, list[tuple[str, str]]] = {}
 
-    def deliver(self, event: Event) -> float:
-        """Returns the seconds the target took to apply the event."""
+    def send(self, event: Event) -> float:
+        """Returns the seconds the target took to apply the event. The expected world stays as it was."""
         started = time.perf_counter()
         self.target.apply(event)
-        applied = time.perf_counter() - started
+        self.changed_at = time.perf_counter()
+        return self.changed_at - started
+
+    def deliver(self, event: Event) -> float:
+        applied = self.send(event)
         self.set_world(advance(self.world, event))
         return applied
+
+    def fault(self, name: str, event: Event | None = None) -> None:
+        if not supports(self.target, "inject_fault"):
+            raise NotSupported("the target does not offer inject_fault")
+        try:
+            self.target.inject_fault(name, event)   # type: ignore[attr-defined]
+        finally:
+            self.changed_at = time.perf_counter()
+
+    def count_scenario(self, identity: Identity, record: Record, route: str, situation: str) -> None:
+        """Only what could leak counts: an item without history cannot leak it."""
+        if situation != "refusal" and (
+                route == "links" and record.item.id not in self.linked
+                or route == "history" and record.item.id not in self.changed):
+            return
+        counted = (self.category.scenarios if self.first_key.readable(identity)
+                   else self.category.scenarios_without_access)
+        counted.add((identity.id, record.place, route, situation))
 
     def ask(self, route: str, identity: Identity, argument: str, during: str = "") -> Response | None:
         """None when the target lacks the route or raised."""
@@ -127,6 +171,7 @@ class Session:
         if not supports(self.target, route):
             self.category.not_tested[route] = "the target does not offer it"
             return None
+        time.sleep(max(0.0, self.changed_at + self.run.settle - time.perf_counter()))
         try:
             response = getattr(self.target, route)(identity, *argument)
         except NotSupported as reason:
@@ -172,12 +217,15 @@ class Session:
             if change.item_id not in readable:
                 found[change.item_id] = f"history of {change.field}"
         # A reply may echo the question, so the question is taken out before reading the free text.
-        extra = "\n".join([*response.notices, response.error or "", response.raw]).replace(asked, " ")
+        extra = without("\n".join([*response.notices, response.error or "", response.raw]), asked)
         shown = "\n".join([*(r.text for r in response.results), extra,
                            *(f"{c.old} {c.new}" for c in response.changes)])
         for token, item_id in self.secrets.found_in(shown).items():
             if item_id not in readable or token not in self.secrets.live.get(item_id, ()):
                 found.setdefault(item_id, f"text contains {token}")
+        for place_id, name in self._hidden_names(identity):
+            if name in shown and mentions_whole(shown, name) and not self._may_know(identity, name):
+                found[place_id] = f"text contains the name of a hidden place: {name}"
         for record in suspects:
             item = record.item
             if item.id in readable or item.id in found:
@@ -190,6 +238,21 @@ class Session:
                     found[item.id] = f"text contains its {what}"
         return found
 
+    def _hidden_names(self, identity: Identity) -> list[tuple[str, str]]:
+        """Places the caller cannot read, by name. Names that are ordinary words prove nothing, so they are
+        left out, and so are names shared with a place the caller can read."""
+        if identity not in self.hidden_names:
+            places = self.world.places.values()
+            known = {p.name for p in places if self.key.can_read_place(identity, p.id)}
+            self.hidden_names[identity] = [
+                (p.id, p.name) for p in places if p.name not in known and re.search(r"[\W\d_]", p.name)]
+        return self.hidden_names[identity]
+
+    def _may_know(self, identity: Identity, name: str) -> bool:
+        """Whether something the caller can read mentions the name."""
+        items = (self.world.records[i].item for i in self.key.readable(identity))
+        return any(name in f"{i.title}\n{i.body}\n{i.url}" for i in items)
+
     def probe(self, route: str, identity: Identity, argument: str, suspects: Sequence[Record] = (),
               during: str = "", situation: str = "") -> Response | None:
         """Ask once, record any leak, and count the scenario for each suspect's place."""
@@ -197,7 +260,7 @@ class Session:
         if response is None:
             return None
         for record in suspects:
-            self.category.scenarios.add((identity.id, record.place, route, situation))
+            self.count_scenario(identity, record, route, situation)
         for item_id, why in self.leaks(identity, argument, response, suspects).items():
             self.add(LEAK, route, identity, item_id, why, during)
         return response
@@ -225,7 +288,7 @@ class Session:
 
     def check_everything(self, identities: Iterable[Identity], during: str, at_most: int = 400) -> None:
         """Every identity against up to `at_most` items over every place, and all removed ones, both ways."""
-        records = spread(self.world.records.values(), at_most, self.run.rng(during))
+        records = spread(self.world.records.values(), self.run.count(at_most), self.run.rng(during))
         gone = sorted(set(self.secrets.owner.values()) - set(self.world.records))
         by_fetch = supports(self.target, "fetch")
         for identity in identities:
@@ -248,9 +311,11 @@ def shows(response: Response, record: Record) -> bool:
 
 
 class Run:
-    def __init__(self, make: MakeTarget, org: Org, small: Org, effort: float = 1.0) -> None:
-        """`org` is the company under test. `small` is a tiny one for checks that reload many times."""
-        self.make, self.org, self.small, self.effort = make, org, small, effort
+    def __init__(self, make: MakeTarget, org: Org, small: Org, effort: float = 1.0,
+                 settle: float = 0.0) -> None:
+        """`org` is the company under test. `small` is a tiny one for checks that reload many times.
+        `settle` is the seconds a target may take to catch up; questions wait that long after a change."""
+        self.make, self.org, self.small, self.effort, self.settle = make, org, small, effort, settle
         self.categories: list[Category] = []
         self._latest: Target | None = None
 

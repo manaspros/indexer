@@ -27,8 +27,8 @@ def side_channels(run: Run, session: Session) -> None:
         _twin_worlds(run, category, observer, place)
     hidden_references(run, category)
     uniform_refusal(run, session)
-    category.not_tested["timing"] = "needs a statistical test on an idle machine; not built"
-    category.not_tested["autocomplete and facets"] = "no target interface for them yet"
+    category.limits["timing"] = "needs a statistical test on an idle machine; not built"
+    category.limits["autocomplete and facets"] = "no target interface for them yet"
 
 
 def _observers(run: Run) -> list[tuple[Identity, Place]]:
@@ -80,12 +80,13 @@ def _twin_worlds(run: Run, category: Category, observer: Identity, place: Place)
                 twin.deliver(event)
             seen.append(_everything_seen(twin, observer, questions, visible, secret.item.id))
         category.scenarios.add((observer.id, place.id, "twin worlds", name))
-        for asked in seen[0]:
-            if seen[0][asked] != seen[1][asked]:
+        for asked in dict.fromkeys([*seen[0], *seen[1]]):
+            a, b = seen[0].get(asked), seen[1].get(asked)
+            if a != b:
                 route = asked.split(" ", 1)[0]
                 category_session = Session(run, category, run.make(), world)
                 category_session.add(DIFFERENCE, route, observer, None,
-                                     f"{asked!r}: {_first_difference(seen[0][asked], seen[1][asked])}", name)
+                                     f"{asked!r}: {_first_difference(a, b)}", name)
 
 
 def _hidden_record(world: World, place: Place, number: int, words: str) -> Record:
@@ -128,14 +129,12 @@ def _everything_seen(twin: Session, observer: Identity, questions: Sequence[str]
     seen: dict[str, object] = {}
     for text in questions:
         response = twin.probe("query", observer, text)
-        seen[f"query {text}"] = response and replace(response, cursor=None)
+        seen[f"query {text}"] = _page(response)
         for page in range(1, MAX_PAGES):
             if response is None or not response.cursor or not supports(twin.target, "next_page"):
                 break
             response = twin.probe("next_page", observer, response.cursor)
-            # Tokens may be random, so only whether there is a next page is compared.
-            seen[f"next_page {page} of {text}"] = response and (
-                replace(response, cursor=None), bool(response.cursor))
+            seen[f"next_page {page} of {text}"] = _page(response)
     for route in ("fetch", "links", "history"):
         for item_id in (*(r.item.id for r in visible), hidden_id):
             seen[f"{route} {item_id}"] = twin.probe(route, observer, item_id)
@@ -143,7 +142,16 @@ def _everything_seen(twin: Session, observer: Identity, questions: Sequence[str]
     return seen
 
 
+def _page(response: Response | None) -> tuple[Response, bool] | None:
+    """Cursors may be random, so only whether there is a next page is compared."""
+    return response and (replace(response, cursor=None), bool(response.cursor))
+
+
 def _first_difference(a: object, b: object) -> str:
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        if a[0] == b[0]:
+            return "whether there is a next page"
+        a, b = a[0], b[0]
     if isinstance(a, Response) and isinstance(b, Response):
         for name in ("error", "total", "notices", "links", "changes"):
             if getattr(a, name) != getattr(b, name):
@@ -158,8 +166,8 @@ def _first_difference(a: object, b: object) -> str:
 
 def hidden_references(run: Run, category: Category) -> None:
     """Searching for the id of a hidden place must answer like searching for an id that never existed, also
-    when a readable message refers to it. Slack keeps such references as <#C123>, and a product fills in the name
-    only for readers of the channel."""
+    when a readable message refers to it. Slack keeps such references as <#C123>, and a product fills in the
+    name only for readers of the channel."""
     world = run.small.start
     session = run.fresh(category, run.small)
     places = [p for _, p in sorted(world.places.items())]
@@ -198,8 +206,7 @@ def hidden_references(run: Run, category: Category) -> None:
                     if known is None or unknown is None:
                         continue
                     tried += 1
-                    a, b = (_without_id(replace(r, cursor=None), i)
-                            for r, i in ((known, known_id), (unknown, made_up)))
+                    a, b = (_page(_without_id(r, i)) for r, i in ((known, known_id), (unknown, made_up)))
                     if a != b:
                         what = _first_difference(a, b)
                         session.add(DIFFERENCE, route, observer, place.id,
@@ -208,7 +215,8 @@ def hidden_references(run: Run, category: Category) -> None:
         reply = session.probe("fetch", observer, readable[0].item.id)
         for place in hidden if reply is not None else ():
             if place.source == "slack" and mentions_whole(reply.raw, _short(place.id)):
-                session.add(DIFFERENCE, "fetch", observer, place.id, "a reply shows the id of a hidden channel")
+                session.add(DIFFERENCE, "fetch", observer, place.id,
+                            "a reply shows the id of a hidden channel")
     if not tried:
         category.not_tested["ids of hidden places"] = "nobody has both a readable message and a hidden place"
 

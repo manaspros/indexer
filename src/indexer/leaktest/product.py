@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,7 +18,7 @@ from ..config import Config
 from ..models import AdminRules, Grant
 from ..ports import Searcher, Store
 from ..server import token_session
-from .adapters import McpTarget, McpTools, ProductTarget
+from .adapters import CrashingIndex, McpTarget, McpTools, ProductTarget
 from .world import Identity
 
 NO_LIMIT = 10**9
@@ -43,13 +45,17 @@ class _Installation:
         self.app: App | None = None
         self.server: Any = None
 
-    def open(self, rules: AdminRules) -> tuple[Store, Searcher]:
+    def open(self, rules: AdminRules, clock: Callable[[], datetime],
+             crash: CrashingIndex) -> tuple[Store, Searcher]:
         home = Path(self.folder.name) / uuid4().hex
         home.mkdir()
         config = Config(home, server_id="leaktest", extra_tools=True, calls_per_minute=NO_LIMIT,
                         excluded_sources=rules.excluded_sources,
                         excluded_containers=rules.excluded_containers)
         self.app = build(config)
+        # build() rightly offers neither of these to an installation. The tests fail if the names change.
+        self.app.store._clock = clock
+        self.app.store._indexes.append(crash)
         self.tokens = AgentTokens(home / "agents.db", config.server_id)
         # One server for everybody, as in a real installation, so that shared state can leak if it does.
         self.current: tuple[str, frozenset[str] | None] = ("", None)

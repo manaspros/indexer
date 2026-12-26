@@ -63,7 +63,7 @@ def main(arguments: list[str] | None = None) -> int:
         (options.out / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")    # type: ignore[union-attr]
     print(text)
-    return {"passed": 0, "failed": 1, "not tested": 3}[report["result"]]
+    return {"passed": 0, "failed": 1, "partly tested": 3, "not tested": 3}[report["result"]]
 
 
 if __name__ == "__main__":
