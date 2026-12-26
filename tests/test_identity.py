@@ -189,3 +189,35 @@ def test_find_person_for_email_only_when_certain(db):
     assert identity.person_for_email(db, "ben@co.com") is None
     put(db, "slack:2", "asha@co.com")
     assert identity.person_for_email(db, "asha@co.com") is None
+
+
+def test_relinking_a_separated_account_does_not_bring_back_the_email_join(db):
+    put(db, "slack:x", "shared@co.com")
+    put(db, "github:g", "shared@co.com")
+    put(db, "linear:z")
+    identity.unlink(db, "person:github:g", "slack:x")
+    identity.link(db, identity.person_of(db, "linear:z"), "slack:x")
+    assert together(db, "slack:x", "linear:z")
+    assert not together(db, "github:g", "linear:z")
+
+
+@pytest.mark.parametrize("other", ["bob@strasse.de", "bob@STRASSE.de"])
+def test_emails_that_only_look_equal_after_unicode_folding_do_not_join(db, other):
+    put(db, "slack:1", "bob@straße.de")
+    put(db, "github:1", other)
+    put(db, "slack:2", "\u212aim@co.com")
+    put(db, "github:2", "kim@co.com")
+    assert not together(db, "slack:1", "github:1")
+    assert not together(db, "slack:2", "github:2")
+
+
+def test_adding_a_person_twice_changes_nothing_even_if_the_email_is_ambiguous(db):
+    put(db, "slack:1", "asha@co.com")
+    put(db, "github:1", "asha@co.com")
+    identity.unlink(db, "person:slack:1", "github:1")
+    first = identity.add_person(db, "Asha", "asha@co.com")
+    put(db, "linear:1", "asha@co.com")
+    assert together(db, "slack:1", "linear:1")
+    again = identity.add_person(db, "Asha", "asha@co.com")
+    assert identity.principals_of(db, first) == identity.principals_of(db, again)
+    assert together(db, "slack:1", "linear:1")

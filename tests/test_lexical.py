@@ -506,7 +506,8 @@ def test_works_inside_the_real_store(tmp_path) -> None:
                     Container("s:closed", "slack", "channel", "closed", private)],
         principals=[Principal("s:u1", "slack", "user", "One", "one@example.com", True),
                     Principal("s:u2", "slack", "user", "Two", "two@example.com", True)],
-        items=[item("m1", "s:open", "deploy the billing service"), item("m2", "s:closed", "deploy secretly")]))
+        items=[item("m1", "s:open", "deploy the billing service"), item("m2", "s:closed",
+                    "deploy secretly")]))
 
     def found(email: str) -> set[str]:
         caller = Caller(store.person_for_email(email), Grant(private=True))

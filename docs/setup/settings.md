@@ -1,0 +1,29 @@
+# Settings
+
+Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME`). Restart the server after changing them.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `host`, `port` | `"127.0.0.1"`, `8765` | Where the HTTP server listens |
+| `public_url` | `""` | The `https://` address others use. Required if `host` isn't this machine |
+| `extra_tools` | `false` | Adds `get_entity` and `get_history` |
+| `calls_per_minute` | `120` | Limit for each agent |
+| `content_minutes` | `5` | How often to fetch new content |
+| `access_minutes` | `15` | How often to copy access lists. At most half of either limit below |
+| `max_age_restricted_minutes` | `60` | Private content is hidden when its access list is older than this |
+| `max_age_members_minutes` | `1440` | The same for content open to all members |
+| `excluded_sources` | `[]` | Never show these sources to anyone |
+| `excluded_containers` | `[]` | Never show these channels, teams or repositories, by id |
+| `semantic_search` | `false` | Also search by meaning, with a local model. Needs `uv sync --extra local-models`. Its effect on quality is not measured here |
+| `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
+| `slack_direct_messages` | `false` | Index direct messages too |
+| `server_id` | random | Ties agent tokens to this server. Changing it cancels every token |
+| `[sources]` | | Which sources are connected |
+
+Raising the two `max_age` limits means a person who lost access can keep it here for longer when syncing fails.
+
+`excluded_sources` and `excluded_containers` hide content that is already stored. They don't delete it: use `indexer disconnect` for that.
+
+**Approved terms.** Put company terms your team has reviewed in `terms.json` in the same folder. `get_entity` then accepts them as names.
+
+**Secrets** are files in `secrets/`, readable only by you, or environment variables: `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN`, `INDEXER_SLACK_TOKEN`, `INDEXER_SLACK_APP_TOKEN` and `INDEXER_AGENT_TOKEN` (for `serve --stdio` without `--agent`). The environment wins. The server refuses a secret file that other users can read.
