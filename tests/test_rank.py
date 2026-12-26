@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from indexer import lexical as lexical_module
 from indexer.knowledge import extract_refs
 from indexer.lexical import ScopedBM25
 from indexer.models import (
@@ -15,6 +16,7 @@ from indexer.models import (
     Filters,
     Grant,
     Hit,
+    Hits,
     Item,
     Principal,
     Scope,
@@ -81,7 +83,8 @@ class FakeIndex:
         if self.error:
             raise self.error
         phrases = re.findall('"([^"]+)"', query)
-        return [h for h in self.hits if all(p in self.store.rows[h.chunk_id][2] for p in phrases)][:limit]
+        found = [h for h in self.hits if all(p in self.store.rows[h.chunk_id][2] for p in phrases)]
+        return Hits(found[:limit])
 
 
 class FakeEmbedder:
@@ -107,7 +110,7 @@ class FakeDense(FakeIndex):
         self.calls.append((vector, limit, filters))
         if self.error:
             raise self.error
-        return [hit for hit in self.hits if only is None or hit.chunk_id in only][:limit]
+        return Hits([hit for hit in self.hits if only is None or hit.chunk_id in only][:limit])
 
     def incomplete(self, db, scope):
         return self.waiting
@@ -383,7 +386,7 @@ def world(tmp_path):
         def search(*queries, **kw):
             return pipeline.search(scope, SearchRequest(queries, **kw))
 
-        search.store = store
+        search.store, search.pipeline = store, pipeline
         return search
 
     yield build
@@ -483,6 +486,55 @@ def test_a_hidden_key_behaves_like_a_made_up_one(world):
         return [(names(page), page.candidates, page.exact_matches) for page in pages]
 
     assert answers(with_secret, "PAY-66") == answers(with_secret, "PAY-77") == answers(without, "PAY-66")
+
+
+@pytest.mark.parametrize("queries, exact, count", [
+    ((), ("red blue",), 1),
+    ((), ("PAY-12", "red blue"), 0),            # the lookup that joins a named item with the other term
+    (("red blue",), ("red blue",), 1),
+    (('"red blue"',), (), None),
+    (("PAY-12", 'why "red blue"'), (), None),
+])
+def test_an_unfinished_phrase_check_is_reported_from_readable_chunks_only(
+        world, monkeypatch, queries, exact, count):
+    monkeypatch.setattr(lexical_module, "MAX_PHRASE_CHECKS", 10)
+    items = [issue("PAY-12"), note("yes", "red blue")]
+    noise = [note(f"n{n}", "blue red red") for n in range(20)]          # both words, never the phrase
+    hidden = [note(f"h{n}", text, "hidden") for n, text in enumerate(["blue red red", "red blue"] * 20)]
+
+    def answer(rows):
+        page = world(rows)(*queries, exact=exact)
+        return names(page), page.candidates, page.exact_matches, page.exact_complete    # chunk ids differ
+
+    assert answer(items)[2:] == (count, True)
+    assert answer(items + hidden) == answer(items)
+    assert answer(items + noise)[3] is False
+    assert answer(items + noise + hidden) == answer(items + noise)
+
+
+def test_unquoted_queries_are_always_complete(world, monkeypatch):
+    monkeypatch.setattr(lexical_module, "MAX_PHRASE_CHECKS", 10)
+    search = world([issue("PAY-12"), *(note(n, "blue red") for n in range(20))])
+    assert search("red blue").exact_complete and search("PAY-12").exact_complete
+
+
+@pytest.mark.parametrize("incomplete", range(4))
+def test_any_unfinished_lookup_makes_the_page_incomplete(world, incomplete):
+    """Exact terms together, then "checkout" alone for the named item, then each query."""
+    search = world([issue("PAY-12", "checkout"), note(1, "PAY-12 checkout")])
+    index = search.pipeline.lexical
+    real, calls = index.search, []
+
+    def counted(*args):
+        hits = real(*args)
+        hits.complete = len(calls) != incomplete
+        calls.append(args[2])
+        return hits
+
+    index.search = counted
+    page = search("one", "two", exact=("PAY-12", "checkout"))
+    assert calls == ['"PAY-12" "checkout"', '"checkout"', "one", "two"]
+    assert (page.exact_matches, page.exact_complete) == (2, False)
 
 
 def test_access_to_a_named_item_is_rechecked(world):
