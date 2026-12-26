@@ -1062,6 +1062,18 @@ def test_many_thread_scans_of_a_big_channel_are_quick(store):
     assert len(dump(store)["items"]) == 20_000 - 100 - 5
 
 
+def test_reply_threads_reads_only_an_index(store):
+    statements = []
+    with store._snapshot() as db:
+        db.set_trace_callback(statements.append)
+    store.reply_threads("s:c")
+    [query] = [sql for sql in statements if "FROM items" in sql]
+    with store._snapshot() as db:
+        db.set_trace_callback(None)
+        plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+    assert "COVERING INDEX" in plan
+
+
 def test_renaming_a_big_channel_does_not_hold_the_lock(store, monkeypatch):
     fill(store, items=[msg(f"s:{n}") for n in range(1200)])
     waits = []
