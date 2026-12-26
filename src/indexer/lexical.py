@@ -1,9 +1,11 @@
 """BM25 whose statistics come only from the containers the caller can read.
 
 Layout: chunks live in immutable segments, each belonging to one container. A posting list is stored per
-(term, segment), so a query reads rows of readable segments only and sums document counts and lengths over
-exactly those. Removing a chunk marks it dead at once, which takes it out of results and statistics;
-its postings go when the segment is next rewritten. Small segments are merged as they pile up.
+term and segment, so a query reads rows of readable segments only and sums document counts and lengths over
+exactly those. Rows are grouped by partition, 32 consecutive segments, then sorted by term: writes stay in
+one small part of the file, and a query over many containers still finds a term's rows side by side.
+Removing a chunk marks it dead at once, which takes it out of results and statistics; its postings go when
+the segment is next rewritten. Small segments are merged as they pile up.
 
 Terms are stored as 64-bit hashes, so the index holds no readable text. Two terms sharing a hash would be
 treated as one word, which is improbable and affects ranking only, never access.
@@ -23,11 +25,13 @@ from itertools import chain, groupby, pairwise, repeat
 
 import numpy as np
 
-from .models import Chunk, Filters, Hit, Scope
+from .models import Chunk, Filters, Hit, Hits, Scope
 
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
+PARTITION_BITS = 5          # 32 segments to a partition
 FANOUT = 8                  # merge once this many segments of similar size exist in a container
 MAX_QUERY_TERMS = 64        # distinct terms scored; later ones in the query are ignored
+MAX_PHRASE_CHECKS = 5_000   # chunks whose text one query may read to verify phrases, best-scoring first
 
 POSTING = np.dtype([("doc", "<u2"), ("tf", "u1")])  # term counts above 255 are stored as 255
 DEAD = -1                   # length of a removed document
@@ -253,15 +257,17 @@ class _Phrase:
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS lexical_segments(
         segment INTEGER PRIMARY KEY, container TEXT NOT NULL, source TEXT NOT NULL,
-        docs INTEGER NOT NULL, live INTEGER NOT NULL, tokens INTEGER NOT NULL,  -- tokens: of live documents
-        lengths BLOB NOT NULL)""",
+        docs INTEGER NOT NULL, live INTEGER NOT NULL, tokens INTEGER NOT NULL)  -- tokens: of live documents
+    """,
     "CREATE INDEX IF NOT EXISTS lexical_segments_container ON lexical_segments(container)",
+    # Apart from the segment table, which every query scans, and from the data that never changes.
+    "CREATE TABLE IF NOT EXISTS lexical_lengths(segment INTEGER PRIMARY KEY, lengths BLOB NOT NULL)",
     """CREATE TABLE IF NOT EXISTS lexical_segment_data(
         segment INTEGER PRIMARY KEY, ids BLOB NOT NULL, updated BLOB NOT NULL, kinds BLOB NOT NULL,
         terms BLOB NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS lexical_postings(
-        term INTEGER NOT NULL, segment INTEGER NOT NULL, data BLOB NOT NULL,
-        PRIMARY KEY(term, segment)) WITHOUT ROWID""",
+        partition INTEGER NOT NULL, term INTEGER NOT NULL, segment INTEGER NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY(partition, term, segment)) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS lexical_chunks(
         id INTEGER PRIMARY KEY, segment INTEGER NOT NULL, doc INTEGER NOT NULL)""",
 )
@@ -339,12 +345,13 @@ class ScopedBM25:
             by_segment[segment].append(doc)
         db.execute(f"DELETE FROM lexical_chunks WHERE id {_IN}", (wanted,))
         for segment, docs in by_segment.items():
-            [blob] = db.execute("SELECT lengths FROM lexical_segments WHERE segment=?", (segment,)).fetchone()
+            [blob] = db.execute("SELECT lengths FROM lexical_lengths WHERE segment=?", (segment,)).fetchone()
             lengths = np.frombuffer(blob, np.int32).copy()
             lengths[docs] = DEAD
             alive = lengths[lengths != DEAD]
-            db.execute("UPDATE lexical_segments SET live=?, tokens=?, lengths=? WHERE segment=?",
-                       (len(alive), int(alive.sum()), lengths.tobytes(), segment))
+            db.execute("UPDATE lexical_lengths SET lengths=? WHERE segment=?", (lengths.tobytes(), segment))
+            db.execute("UPDATE lexical_segments SET live=?, tokens=? WHERE segment=?",
+                       (len(alive), int(alive.sum()), segment))
             if len(alive) <= 0.75 * len(lengths):
                 self._rewrite(db, [segment])
 
@@ -373,14 +380,17 @@ class ScopedBM25:
         for segment in segments:
             container, source, lengths, ids, updated, kinds, terms = db.execute(
                 "SELECT container, source, lengths, ids, updated, kinds, terms FROM lexical_segments "
-                "JOIN lexical_segment_data USING(segment) WHERE segment=?", (segment,)).fetchone()
+                "JOIN lexical_lengths USING(segment) JOIN lexical_segment_data USING(segment) "
+                "WHERE segment=?",
+                (segment,)).fetchone()
             lengths = np.frombuffer(lengths, np.int32)
             alive = lengths != DEAD
             rows = db.execute(
-                f"DELETE FROM lexical_postings WHERE segment=? AND term {_IN} RETURNING term, data",
-                (segment, json.dumps(np.frombuffer(terms, np.int64).tolist()))).fetchall()
-            db.execute("DELETE FROM lexical_segments WHERE segment=?", (segment,))
-            db.execute("DELETE FROM lexical_segment_data WHERE segment=?", (segment,))
+                f"DELETE FROM lexical_postings WHERE partition=? AND segment=? AND term {_IN} "
+                "RETURNING term, data", (segment >> PARTITION_BITS, segment,
+                                         json.dumps(np.frombuffer(terms, np.int64).tolist()))).fetchall()
+            for table in ("lexical_segments", "lexical_lengths", "lexical_segment_data"):
+                db.execute(f"DELETE FROM {table} WHERE segment=?", (segment,))
 
             postings = np.frombuffer(b"".join(data for _, data in rows), POSTING)
             term = np.repeat(np.array([t for t, _ in rows], np.int64),
@@ -407,9 +417,9 @@ class ScopedBM25:
                doc: np.ndarray, tf: np.ndarray) -> None:
         """Store one segment. term, doc and tf are parallel, sorted by term and then document."""
         segment = db.execute(
-            "INSERT INTO lexical_segments(container, source, docs, live, tokens, lengths) "
-            "VALUES(?,?,?,?,?,?)",
-            (container, source, len(ids), len(ids), int(lengths.sum()), lengths.tobytes())).lastrowid
+            "INSERT INTO lexical_segments(container, source, docs, live, tokens) VALUES(?,?,?,?,?)",
+            (container, source, len(ids), len(ids), int(lengths.sum()))).lastrowid
+        db.execute("INSERT INTO lexical_lengths VALUES(?,?)", (segment, lengths.tobytes()))
         first = _run_starts(term)
         terms = term[first]
         db.execute("INSERT INTO lexical_segment_data VALUES(?,?,?,?,?)",
@@ -421,19 +431,20 @@ class ScopedBM25:
         data = postings.tobytes()
         cuts = [*(first * POSTING.itemsize).tolist(), len(data)]
         blobs = [data[a:b] for a, b in pairwise(cuts)]
-        db.executemany("INSERT INTO lexical_postings VALUES(?,?,?)",
-                       zip(terms.tolist(), repeat(segment), blobs, strict=False))
+        db.executemany("INSERT INTO lexical_postings VALUES(?,?,?,?)",
+                       zip(repeat(segment >> PARTITION_BITS), terms.tolist(), repeat(segment), blobs,
+                           strict=False))
 
     # Reading
 
     def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
-               filters: Filters = Filters()) -> list[Hit]:
+               filters: Filters = Filters()) -> Hits:
         """Every word is optional, but a "quoted phrase" with at least one word must appear in the chunk.
 
         Filters select results; they never change scores. db must hold one snapshot, as Store.read() does.
         """
         if limit <= 0 or not scope.containers:
-            return []
+            return Hits()
         phrases = []
         required: set[int] = set()
         for phrase in _PHRASE.findall(query):
@@ -443,14 +454,14 @@ class ScopedBM25:
                 required |= words
         weights = _query_weights(query, required)
         if not weights:
-            return []
+            return Hits()
 
         view = _ScopeView(db, scope)
         if not view.tokens:
-            return []
+            return Hits()
         postings = view.postings(weights.keys() | required)
         if not required <= postings.keys():
-            return []
+            return Hits()
         average = view.tokens / view.live
         scores = np.zeros(view.docs)
         for term, weight in weights.items():
@@ -467,22 +478,23 @@ class ScopedBM25:
             allowed &= has_term
         view.apply_filters(filters, allowed)
         found = np.flatnonzero(allowed)
-        if phrases:
-            return self._verified(db, scope, view.ranked(found, scores[found]), phrases, limit)
-        if len(found) > limit:
-            cutoff = np.partition(scores[found], len(found) - limit)[len(found) - limit]
+        wanted = MAX_PHRASE_CHECKS if phrases else limit
+        complete = len(found) <= wanted
+        if not complete:
+            cutoff = np.partition(scores[found], len(found) - wanted)[len(found) - wanted]
             found = found[scores[found] >= cutoff]
-        return _hits(db, scope, view.ranked(found, scores[found])[:limit], [])
+        ranked = view.ranked(found, scores[found])[:wanted]
+        if not phrases:
+            return Hits(_hits(db, scope, ranked, []))
 
-    @staticmethod
-    def _verified(db: sqlite3.Connection, scope: Scope, ranked: list[tuple[int, float]],
-                  phrases: list[_Phrase], limit: int) -> list[Hit]:
-        hits: list[Hit] = []
+        hits = Hits()
         start, size = 0, min(max(64, 2 * limit), 4096)
         while start < len(ranked) and len(hits) < limit:
             hits += _hits(db, scope, ranked[start:start + size], phrases)
             start, size = start + size, min(2 * size, 4096)
-        return hits[:limit]
+        hits.complete = complete or len(hits) >= limit
+        del hits[limit:]
+        return hits
 
 
 class _ScopeView:
@@ -508,13 +520,15 @@ class _ScopeView:
         """Live documents and term counts for each term that occurs. Also loads the lengths they need."""
         parts: dict[int, tuple[list[int], list[bytes]]] = defaultdict(lambda: ([], []))
         for term, segment, data in self.db.execute(
-                f"SELECT term, segment, data FROM lexical_postings WHERE term {_IN} AND segment {_IN}",
+                "SELECT p.term, p.segment, p.data FROM json_each(?) AS t CROSS JOIN json_each(?) AS s "
+                "CROSS JOIN lexical_postings AS p "
+                f"ON p.partition = s.value >> {PARTITION_BITS} AND p.term = t.value AND p.segment = s.value",
                 (json.dumps(list(terms)), json.dumps(list(self.start)))):
             segments, blobs = parts[term]
             segments.append(segment)
             blobs.append(data)
         self.matched = sorted({s for segments, _ in parts.values() for s in segments})
-        self._load("lexical_segments", "lengths", self.matched, self.lengths)
+        self._load("lexical_lengths", "lengths", self.matched, self.lengths)
 
         found = {}
         for term, (segments, blobs) in parts.items():
