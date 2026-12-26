@@ -16,6 +16,7 @@ class MiniStore:
         self.changes: set[Change] = set()
         self.cursor: str | None = None
         self.item_seen: dict = {}
+        self.incarnations: dict[str, int] = {}
 
     def run(self, batches: Iterable[SyncBatch]) -> MiniStore:
         for batch in batches:
@@ -43,7 +44,10 @@ class MiniStore:
                     counts &= item.created_at < scan.before
                 if counts and item.id not in scan.ids:
                     self._drop_item(item.id)
-        self.containers |= {c.id: c for c in b.containers}
+        for c in b.containers:
+            if c.id not in self.containers:
+                self.incarnations[c.id] = self.incarnations.get(c.id, 0) + 1
+            self.containers[c.id] = c
         self.principals |= {p.id: p for p in b.principals}
         self.members |= b.members
         for item in b.items:
@@ -58,6 +62,9 @@ class MiniStore:
         self.changes |= set(b.changes)
         if b.cursor is not None:
             self.cursor = b.cursor
+
+    def incarnation(self, container_id: str) -> int | None:
+        return self.incarnations[container_id] if container_id in self.containers else None
 
     def _drop_item(self, iid: str) -> None:
         self.items.pop(iid, None)
