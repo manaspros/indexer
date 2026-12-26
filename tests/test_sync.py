@@ -49,8 +49,8 @@ class FakeConnector:
             raise self.error
         yield SyncBatch(self.source, self.clock(), cursor="c2")
 
-    def access(self):
-        self.calls.append(("access", None))
+    def access(self, sweep=True):
+        self.calls.append(("sweep" if sweep else "access", None))
         if "access" in self.fail:
             raise self.error
         yield SyncBatch(self.source, self.clock())
@@ -192,7 +192,7 @@ def test_http_errors_show_their_status_code(tmp_path, store, clock, slack):
 
 
 def test_batches_from_another_source_are_refused(tmp_path, store, clock, slack):
-    slack.access = lambda: iter([SyncBatch("github", clock())])
+    slack.access = lambda sweep: iter([SyncBatch("github", clock())])
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due()
     assert store.applied == []
@@ -218,7 +218,11 @@ def test_status_survives_a_restart(tmp_path, store, clock, slack):
 def test_two_processes_do_not_run_the_same_job(tmp_path, store, clock, slack):
     first, second = make(tmp_path, store, clock, slack), make(tmp_path, store, clock, slack)
     seen = []
-    slack.access = lambda: (seen.append(second.run_due(["access"])), iter([SyncBatch("slack", clock())]))[1]
+
+    def access(sweep):
+        seen.append(second.run_due(["access"]))
+        yield SyncBatch("slack", clock())
+    slack.access = access
     first.run_due(["access"])
     assert seen == [0]
 
@@ -226,7 +230,7 @@ def test_two_processes_do_not_run_the_same_job(tmp_path, store, clock, slack):
 def test_a_crashed_process_frees_its_job_after_the_lease(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack)
 
-    def die():
+    def die(sweep):
         raise KeyboardInterrupt
         yield
     slack.access, original = die, slack.access
@@ -278,10 +282,10 @@ def test_a_slow_backfill_does_not_block_access_sync(tmp_path, store, clock, slac
     slack.sync = slow
     original = slack.access
 
-    def access():
+    def access(sweep):
         if started.is_set():
             access_again.set()
-        return original()
+        return original(sweep)
     slack.access = access
     scheduler = make(tmp_path, store, clock, slack, tick=0.01)
     scheduler.start()
@@ -336,3 +340,16 @@ def test_a_one_off_sync_does_not_wait_on_the_event_stream(tmp_path, store, clock
         raise AssertionError("must not be opened")
         yield
     assert make(tmp_path, store, clock, slack, listeners={"slack": listen}).run_once() is True
+
+
+def test_the_full_sweep_runs_daily_and_on_request(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert "sweep" not in [kind for kind, _ in slack.calls]
+    assert scheduler.run_once("slack") is True
+    assert "sweep" not in [kind for kind, _ in slack.calls]
+    assert scheduler.run_once("slack", sweep=True) is True
+    assert [kind for kind, _ in slack.calls].count("sweep") == 1
+    clock.advance(days=1)
+    scheduler.run_due()
+    assert [kind for kind, _ in slack.calls].count("sweep") == 2

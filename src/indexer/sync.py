@@ -51,7 +51,7 @@ Listener = Callable[[threading.Event], Iterator[SyncBatch]]
 @dataclass(frozen=True)
 class JobStatus:
     source: str
-    kind: str                       # access, content, listen, embed
+    kind: str                       # access, content, sweep, listen, embed
     last_attempt: datetime | None
     last_success: datetime | None
     failures: int
@@ -65,6 +65,7 @@ class Scheduler:
                  embed_pending: Callable[[int], int] | None = None,
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
+                 sweep_every: timedelta = timedelta(days=1),
                  max_age_restricted: timedelta = timedelta(hours=1),
                  max_age_members: timedelta = timedelta(hours=24),
                  clock: Callable[[], datetime] = utc_now,
@@ -76,7 +77,7 @@ class Scheduler:
         self._listeners = dict(listeners or {})
         self._embed_pending = embed_pending
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
-                       "listen": timedelta(0)}
+                       "listen": timedelta(0), "sweep": sweep_every}
         self._limits = {"restricted": max_age_restricted, "members": max_age_members}
         self._clock = clock
         self._jitter = jitter
@@ -86,23 +87,28 @@ class Scheduler:
         self._threads: list[threading.Thread] = []
         # Access before content, so a first run can show what it fetches.
         self._jobs = [(source, kind) for kind in ("access", "content") for source in self._connectors]
+        self._jobs += [(source, "sweep") for source in self._connectors]
         self._jobs += [(source, "listen") for source in self._listeners]
         if embed_pending is not None:
             self._jobs.append(("local", "embed"))
         with self._db() as db:
             db.execute(SCHEMA)
-            db.executemany("INSERT OR IGNORE INTO sync_jobs (source, kind) VALUES (?, ?)", self._jobs)
+            # Everything is due at once except the sweep: a first import has no lost deletions to repair.
+            first_sweep = (clock() + sweep_every).timestamp()
+            db.executemany("INSERT OR IGNORE INTO sync_jobs (source, kind, next_due) VALUES (?, ?, ?)",
+                           [(*job, first_sweep if job[1] == "sweep" else 0) for job in self._jobs])
 
     # Running
 
-    def run_due(self, kinds: Sequence[str] = ("access", "content", "embed")) -> int:
+    def run_due(self, kinds: Sequence[str] = ("access", "content", "sweep", "embed")) -> int:
         """Run every job that is due, one after another. Returns how many ran."""
         return sum(self._run(source, kind) is not None for source, kind in self._jobs if kind in kinds)
 
-    def run_once(self, source: str | None = None) -> bool:
-        """Run all jobs now, whatever their schedule. True only if every one ran and succeeded."""
+    def run_once(self, source: str | None = None, sweep: bool = False) -> bool:
+        """Run jobs now, whatever their schedule. True only if every one ran and succeeded."""
+        skipped = {"listen"} if sweep else {"listen", "sweep"}
         jobs = [job for job in self._jobs
-                if job[1] != "listen" and (source is None or job[0] in (source, "local"))]
+                if job[1] not in skipped and (source is None or job[0] in (source, "local"))]
         return all([self._run(*job, force=True) is True for job in jobs])
 
     def start(self) -> None:
@@ -161,7 +167,9 @@ class Scheduler:
         if kind == "listen":
             return self._listeners[source](self._stop)
         connector = self._connectors[source]()
-        return connector.access() if kind == "access" else connector.sync(self._store.cursor(source))
+        if kind == "content":
+            return connector.sync(self._store.cursor(source))
+        return connector.access(sweep=kind == "sweep")
 
     def _embed(self, source: str, kind: str) -> None:
         assert self._embed_pending is not None
@@ -207,7 +215,7 @@ class Scheduler:
                 """UPDATE sync_jobs SET lease_owner = :owner, lease_until = :until, last_attempt = :now
                    WHERE source = :source AND kind = :kind AND lease_until <= :now
                      AND (:force OR next_due <= :now)
-                     AND (kind NOT IN ('content', 'listen') OR EXISTS (
+                     AND (kind IN ('access', 'embed') OR EXISTS (
                            SELECT 1 FROM sync_jobs a WHERE a.source = :source AND a.kind = 'access'
                            AND a.last_success IS NOT NULL))""",
                 {"owner": self._owner, "until": now + LEASE.total_seconds(), "now": now,
