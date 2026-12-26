@@ -12,7 +12,7 @@ The server returns evidence (passages with source, author, dates and links), nev
 | Access rules, search, MCP server | Tested with invented companies, including a fake source running through the real store and server |
 | Search quality | Not measured in this README. No claim is made here |
 | Cost | Not measured |
-| Large companies | Not tested |
+| Large companies, or months of running | Not tested on real data. A review with invented data found problems at about 200 people, and not all are fixed |
 
 Expect to find bugs in the connectors first. Try it on a test organisation or workspace before real data.
 
@@ -49,33 +49,43 @@ uv run indexer doctor
 
 `people list` should show an account such as `github:user:12345` under your name. `doctor` will warn that there is no active agent, which is expected until step 3.
 
-If an account is missing, link it: `uv run indexer people link you@company.com github:user:12345`. A similar name is never enough to link an account.
+If an account is missing, link it: `uv run indexer people link you@company.com github:user:12345`. [How to find a GitHub account id](docs/setup/github.md#matching-people). A similar name is never enough to link an account.
+
+`sync` and `status` say if old Slack messages are still being imported. `status`, `doctor` and `containers` say if a repository or channel is hidden from everyone because its reader list couldn't be read, for example because the GitHub token lacks write access.
 
 **3. Add your agent.**
 
 ```sh
-uv run indexer agent add "Claude Code" --person you@company.com
+uv run indexer agent add "Claude Code" --person you@company.com --private
 ```
 
-This prints the command and the JSON you need for step 4, with this agent's id filled in. By default the agent can't use private channels, private repositories, private teams or direct messages. Add `--private` to allow all that you can open, or `--container ID` for one.
+**`--private` lets the agent use the private repositories, channels and teams that you can open yourself**, and direct messages if you index them. Without it, a question about a private repository gets an empty answer. Leave it out if the agent should see only what is open to all members, or name single places with `--container ID` (`indexer containers` lists the ids).
+
+This prints the command and the JSON you need for step 4, with this agent's id filled in.
 
 **4. Connect the MCP client.** For Claude Code, put the printed command after `--`:
 
 ```sh
-claude mcp add company-context -- <the printed command>
+claude mcp add --scope user company-context -- <the printed command>
 ```
 
-For clients configured with JSON, paste the printed JSON into the client's settings. Starting took 20 to 30 seconds on a slow laptop, so raise your client's start-up timeout if it gives up. Then ask your agent something that only your sources can answer.
+`--scope user` makes it available in all your projects. Without it, Claude Code adds the server [only for the folder you are in](https://code.claude.com/docs/en/mcp).
 
-The server also keeps the index up to date while it runs. To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
+For clients configured with JSON, paste the printed JSON into the client's settings. Starting took 20 to 30 seconds on a slow laptop. If Claude Code gives up, start it with a longer limit in milliseconds, such as `MCP_TIMEOUT=60000 claude`. Then ask your agent something that only your sources can answer.
+
+The server also keeps the index up to date while it runs. **This needs tokens that `indexer connect` saved.** A token given only as an `INDEXER_*_TOKEN` variable is never saved, and a server started by your client usually doesn't get that variable. It then can't sync, and content disappears from answers as its access list gets too old. To fix that, unset the variable and run `indexer connect` again.
+
+To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
 
 ## What the agent can do
 
 | Tool | Use |
 |---|---|
 | `search_context` | Up to 3 queries, exact terms, filters by source, kind and date, or a search inside earlier results |
-| `read_source` | Read one source or its whole thread as numbered lines |
+| `read_source` | Read one source or its whole thread as numbered lines, by ref, key (`PAY-12`, `acme/payments#210`) or URL. Includes assignees, lead, due date, priority and labels |
 | `get_entity`, `get_history` | Current state, and what changed. Off by default: set `extra_tools = true` in `config.toml` |
+
+Each result gives its author, assignees, dates and link, and names a newer item if a recorded or written link says it replaces this one. A replacement the agent can't read isn't mentioned. Fields with nothing to say are left out. An empty answer reads the same whether the thing is hidden or doesn't exist.
 
 A search result lists `dense` and `reranker` under `degraded` when those optional parts aren't in use. By default they are both off, and that isn't a fault.
 
@@ -107,13 +117,13 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 
 | Command | Does |
 |---|---|
-| `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`) |
+| `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`). Refuses a folder that other users of the machine can open |
 | `indexer connect SOURCE` | Adds a source, after trying its token |
 | `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
-| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date. `sweep` is the search for missed deletions: hourly for Linear, daily for the rest |
-| `indexer containers` | Lists every channel, team and repository with its id, for the administrator |
+| `indexer status [--json]` | Last syncs, failures, unfinished imports, and what is hidden and why. `sweep` is the search for missed deletions: hourly for Linear, daily for the rest |
+| `indexer containers` | Lists every channel, team and repository with its id, and which are hidden from everyone and why. For the administrator |
 | `indexer people list\|add\|link\|unlink` | People and their accounts |
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
 | `indexer serve [--stdio]` | Runs the MCP server and the syncing |

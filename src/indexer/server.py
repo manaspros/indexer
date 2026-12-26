@@ -50,12 +50,17 @@ INSTRUCTIONS = (
 SEARCH = (
     "Search the company's connected sources for passages. Use it to find evidence when you have no ref. "
     "Keep queries short, and search again only when you can name what is missing. "
-    "Results are passages: `complete` is false when the source has more text, which read_source returns. "
-    "`coverage` lists the sources searched and when each was last synced. "
-    "`matches.exact` counts passages containing every `exact` term. `matches.ranked` is how many were "
+    "Older documents may be out of date, so compare dates; `superseded_by` names a known replacement. "
+    "Results are passages: `complete` is false when the source has more text, which read_source returns "
+    "from `line`. Fields with nothing to say are left out, such as `updated` for an item never changed. "
+    "`coverage` lists the sources searched and when each was last checked, which does not mean that "
+    "nothing is missing. "
+    "`matches.exact` counts passages containing every `exact` term (`exact_at_least`: not all were checked). "
+    "`matches.ranked` is how many were "
     "ranked, not how many are relevant.")
 READ = (
-    "Read one source as numbered lines, using a ref from search_context. "
+    "Read one source as numbered lines, named by a ref from search_context, a key such as an issue number, "
+    "or a URL. If several sources match, it returns `candidates` to choose from. "
     "Use it when a passage was cut (`complete` is false), to see the whole thread, or to quote exactly. "
     "Do not use it to look for sources.")
 ENTITY = (
@@ -68,7 +73,7 @@ HISTORY = (
     "which is not proof of why something changed.")
 
 Source = Literal["github", "linear", "slack"]
-Kind = Literal["message", "issue", "pull_request", "comment", "document", "commit"]
+Kind = Literal["message", "issue", "pull_request", "comment", "document", "project", "project_update"]
 Text = Annotated[str, Field(min_length=1, max_length=500)]
 Entity = Annotated[str, Field(min_length=1, max_length=500, description="Ref, key, URL or approved term")]
 
@@ -163,7 +168,7 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
 
     @server.tool(description=READ, annotations=read_only)
     def read_source(
-        ref: Annotated[str, Field(min_length=1, max_length=500)],
+        ref: Annotated[str, Field(min_length=1, max_length=500, description="Ref, key or URL")],
         offset: Annotated[int, Field(ge=1, description="First line to return")] = 1,
         lines: Annotated[int, Field(ge=1, le=400)] = 100,
         thread: Annotated[bool, Field(

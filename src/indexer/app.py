@@ -1,15 +1,19 @@
 """Puts the parts together, the same way for the command line, the tests and the benchmark."""
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .auth import AgentTokens
 from .config import Config
 from .connectors.slack import show_channels
-from .dense import ExactDense
+from .dense import EmbedReport, ExactDense
 from .knowledge import extract_refs
 from .lexical import ScopedBM25
 from .ontology import Glossary, load_terms
@@ -30,7 +34,11 @@ class App:
     store: SqliteStore
     searcher: Searcher
     glossary: Glossary | None
-    embed_pending: Callable[[int], int] | None      # None when semantic search is off
+    embed: Callable[[int], EmbedReport] | None      # None when semantic search is off
+
+    def embed_pending(self, limit: int) -> int:
+        """Embed up to `limit` chunks and return how many still wait. 0 when semantic search is off."""
+        return self.embed(limit).remaining if self.embed else 0
 
     def server(self, session: SessionSource) -> MCPServer:
         """An MCP server for whoever `session` says is calling. See server.token_session."""
@@ -67,4 +75,9 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
                         max_age_members=max_age_members or config.max_age_members)
     return App(config, store, SearchPipeline(store, lexical, dense if embedder else None,
                                              reranker=reranker),
-               glossary, dense.embed_pending if embedder else None)
+               glossary, partial(_embed, dense, config.db_path) if embedder else None)
+
+
+def _embed(dense: ExactDense, path: Path, limit: int) -> EmbedReport:
+    with closing(sqlite3.connect(path, isolation_level=None, timeout=30)) as db:
+        return dense.embed(db, limit)

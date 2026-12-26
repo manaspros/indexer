@@ -1,8 +1,11 @@
+import ast
 import json
 import logging
 import socket
 import threading
 import time
+from pathlib import Path
+from typing import get_args
 
 import anyio
 import httpx
@@ -11,9 +14,10 @@ import uvicorn
 from mcp import Client
 from server_fakes import FakeSearcher, FakeStore, item
 
+from indexer import connectors
 from indexer.auth import AgentTokens
 from indexer.config import Config, ConfigError
-from indexer.server import RateLimit, build_server, http_app, token_session
+from indexer.server import Kind, RateLimit, build_server, http_app, token_session
 
 STATIC = {"search_context", "read_source"}
 
@@ -98,6 +102,23 @@ def test_failures_reach_the_agent_with_a_way_forward(config, store, tokens):
     for bad in ({"queries": ["a"] * 4}, {"queries": ["x"], "limit": 1000}, {"queries": ["x"], "offset": -1},
                 {"queries": ["x" * 2000]}, {"queries": ["x"], "sources": ["hr-system"]}):
         assert call(server, "search_context", bad).is_error
+
+
+def test_kinds_are_exactly_what_the_connectors_produce():
+    def kinds(node):
+        if isinstance(node, ast.IfExp):
+            return kinds(node.body) | kinds(node.orelse)
+        return {node.value} if isinstance(node, ast.Constant) else set()
+    produced = set()
+    for path in Path(connectors.__path__[0]).glob("*.py"):
+        for call in ast.walk(ast.parse(path.read_text("utf-8"))):
+            if not isinstance(call, ast.Call):
+                continue
+            if getattr(call.func, "attr", getattr(call.func, "id", "")) not in ("Item", "_item"):
+                continue
+            named = [k.value for k in call.keywords if k.arg == "kind"]
+            produced |= set().union(*map(kinds, named or call.args[3:4]))
+    assert produced == set(get_args(Kind))
 
 
 def test_a_crash_tells_the_agent_and_the_log_nothing_private(config, store, tokens, caplog):
