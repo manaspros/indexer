@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Protocol
 
 from .models import (
+    AccessHealth,
     Caller,
     Change,
     Chunk,
@@ -120,6 +121,10 @@ class PeopleAdmin(Protocol):
     def link_person(self, person_id: str, principal_id: str) -> None: ...
     def unlink_person(self, person_id: str, principal_id: str) -> None: ...
     def people(self) -> list[Person]: ...
+
+    def access_health(self) -> dict[str, AccessHealth]:
+        """Per source, how much is hidden for want of a good reader list."""
+        ...
 
     def forget_source(self, source: str) -> None:
         """Delete everything stored about a source, then shrink the files so its text is gone from disk.
