@@ -180,3 +180,29 @@ class Hit:
     chunk_id: int
     item_id: str
     score: float
+
+
+@dataclass(frozen=True)
+class SearchRequest:
+    queries: tuple[str, ...]                    # 1 to 3
+    exact: tuple[str, ...] = ()                 # terms or phrases that must all appear
+    filters: Filters = Filters()
+    limit: int = 10
+    offset: int = 0
+    within: frozenset[str] | None = None        # item ids of an earlier result
+    reason: str | None = None                   # used for dense search only
+
+
+@dataclass(frozen=True)
+class SearchPage:
+    hits: list[Hit]                             # already cut to offset and limit
+    candidates: int                             # readable chunks ranked
+    exact_matches: int | None = None            # readable chunks with every exact term; None if none asked
+    degraded: tuple[str, ...] = ()              # optional parts that were unavailable, such as "reranker"
+
+
+@dataclass(frozen=True)
+class Person:
+    id: str
+    name: str
+    principals: frozenset[str]
