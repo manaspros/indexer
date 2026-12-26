@@ -7,14 +7,14 @@ import math
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from .dense import ExactDense
 from .knowledge import exact_items, text_keys
-from .models import Chunk, Filters, Hit, Scope, SearchPage, SearchRequest
+from .models import Chunk, Filters, Hit, Hits, Scope, SearchPage, SearchRequest
 from .ports import ChunkIndex, Embedder, Reranker, Store
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,14 @@ class SearchConfig:
                              "rrf_k at least 0")
 
 
+class _Candidates(NamedTuple):
+    lexical: list[list[Hit]]        # one ranking per query, and one for the exact terms
+    dense: list[list[Hit]]
+    matches: list[Hit] | None       # every chunk that matches all exact terms, if any were asked
+    named: list[Hit]                # the first acceptable chunk of each named item, in the order named
+    complete: bool                  # no keyword lookup stopped before checking every possible phrase match
+
+
 class SearchPipeline:
     """Implements ports.Searcher.
 
@@ -82,7 +90,7 @@ class SearchPipeline:
         if len(queries) > _MAX_QUERIES:
             raise ValueError(f"at most {_MAX_QUERIES} queries")
         degraded: list[str] = []
-        lexical, dense, matches, named = self._candidates(scope, request, queries, exact, degraded)
+        lexical, dense, matches, named, complete = self._candidates(scope, request, queries, exact, degraded)
 
         # Dropped before fusion, so a hit outside the scope cannot affect the order either.
         chunks = self._readable(scope, [hit for hits in (*lexical, *dense, named) for hit in hits])
@@ -103,13 +111,11 @@ class SearchPipeline:
             hits=self._page(ranked, {chunk.id for chunk in first}, threads, request.offset, request.limit),
             candidates=len(ranked),
             exact_matches=None if matches is None else sum(hit.item_id in allowed for hit in matches),
+            exact_complete=complete,
             degraded=tuple(degraded))
 
     def _candidates(self, scope: Scope, request: SearchRequest, queries: list[str], exact: list[str],
-                    degraded: list[str],
-                    ) -> tuple[list[list[Hit]], list[list[Hit]], list[Hit] | None, list[Hit]]:
-        """Rankings from keyword and dense search, every chunk that matches all exact terms if any were
-        asked, and the first acceptable chunk of each named item, in the order named."""
+                    degraded: list[str]) -> _Candidates:
         named_by = [self._named(scope, text) for text in (*queries, *exact)]
         # A term can match an item by name only if the whole term is the name, not a phrase around it.
         exact_named = [{id for id in ids if _is_name(term, id)}
@@ -121,16 +127,22 @@ class SearchPipeline:
         dense: list[list[Hit]] = []
         matches: list[Hit] | None = None
         only: Collection[int] | None = None
+        complete = True
         with closing(self.store.read()) as db:
+
+            def find(query: str, limit: int) -> Hits:
+                nonlocal complete
+                hits = self.lexical.search(db, scope, query, limit, filters)
+                complete = complete and hits.complete
+                return hits
+
             named = _item_chunks(db, list(dict.fromkeys(id for ids in named_by for id in ids)),
                                  filters, request.within)
             if exact:
-                quoted = " ".join(f'"{term}"' for term in exact)
-                matches = self.lexical.search(db, scope, quoted, _ALL, filters)
+                matches = find(" ".join(f'"{term}"' for term in exact), _ALL)
                 if request.within is not None:
                     matches = [hit for hit in matches if hit.item_id in request.within]
-                matches = [*matches, *self._matched_by_name(
-                    db, scope, filters, exact, exact_named, named, matches)]
+                matches = [*matches, *_matched_by_name(find, exact, exact_named, named, matches)]
                 only = {hit.chunk_id for hit in matches}
                 named = [hit for hit in named if hit.chunk_id in only]
                 lexical.append(matches[:limit])
@@ -141,10 +153,9 @@ class SearchPipeline:
 
             for query in queries:
                 if only is None:
-                    lexical.append(self.lexical.search(db, scope, query, limit, filters))
+                    lexical.append(find(query, limit))
                 elif only:
-                    hits = self.lexical.search(db, scope, query, _ALL, filters)
-                    lexical.append([hit for hit in hits if hit.chunk_id in only][:limit])
+                    lexical.append([hit for hit in find(query, _ALL) if hit.chunk_id in only][:limit])
             if vectors:
                 try:
                     dense = [self.dense.search_vector(db, scope, vector, limit, filters, only)
@@ -154,7 +165,7 @@ class SearchPipeline:
                 except Exception as exc:
                     dense = []
                     _failed(DENSE, exc, degraded)
-        return lexical, dense, matches, _first_per_item(named)
+        return _Candidates(lexical, dense, matches, _first_per_item(named), complete)
 
     def _named(self, scope: Scope, text: str) -> list[str]:
         """Readable items the text names, in the order named."""
@@ -165,19 +176,6 @@ class SearchPipeline:
             in_order = [id for word in text.split() for id in exact_items(self.store, scope, word)]
             found = list(dict.fromkeys([*(id for id in in_order if id in found), *found]))
         return found
-
-    def _matched_by_name(self, db: sqlite3.Connection, scope: Scope, filters: Filters, exact: list[str],
-                         exact_named: list[set[str]], named: list[Hit], matches: list[Hit]) -> list[Hit]:
-        """Chunks that meet every exact term, but at least one only because the term names their item."""
-        have = {hit.chunk_id for hit in matches}
-        extra = [hit for hit in named
-                 if hit.chunk_id not in have and any(hit.item_id in ids for ids in exact_named)]
-        for term, ids in zip(exact, exact_named, strict=True):
-            if any(hit.item_id not in ids for hit in extra):
-                hits = self.lexical.search(db, scope, f'"{term}"', _ALL, filters)
-                with_term = {hit.chunk_id for hit in hits}
-                extra = [hit for hit in extra if hit.item_id in ids or hit.chunk_id in with_term]
-        return extra
 
     def _query_vectors(self, scope: Scope, request: SearchRequest, queries: list[str],
                        degraded: list[str]) -> list[Sequence[float]]:
@@ -246,6 +244,19 @@ class SearchPipeline:
         hits = [Hit(chunk.id, chunk.item_id, 1 / n) for n, chunk in enumerate(shown + later, 1)]
         start = max(offset, 0)
         return hits[start:start + max(limit, 0)]
+
+
+def _matched_by_name(find: Callable[[str, int], Hits], exact: list[str], exact_named: list[set[str]],
+                     named: list[Hit], matches: list[Hit]) -> list[Hit]:
+    """Chunks that meet every exact term, but at least one only because the term names their item."""
+    have = {hit.chunk_id for hit in matches}
+    extra = [hit for hit in named
+             if hit.chunk_id not in have and any(hit.item_id in ids for ids in exact_named)]
+    for term, ids in zip(exact, exact_named, strict=True):
+        if any(hit.item_id not in ids for hit in extra):
+            with_term = {hit.chunk_id for hit in find(f'"{term}"', _ALL)}
+            extra = [hit for hit in extra if hit.item_id in ids or hit.chunk_id in with_term]
+    return extra
 
 
 def _is_name(term: str, item_id: str) -> bool:

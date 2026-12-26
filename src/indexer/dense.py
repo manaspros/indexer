@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .models import Chunk, Filters, Hit, Scope
+from .models import Chunk, Filters, Hit, Hits, Scope
 from .ports import Embedder
 
 log = logging.getLogger(__name__)
@@ -214,17 +214,17 @@ class ExactDense:
     # Reads. All take a Scope.
 
     def search(self, db: sqlite3.Connection, scope: Scope, query: str, limit: int,
-               filters: Filters = Filters()) -> list[Hit]:
+               filters: Filters = Filters()) -> Hits:
         if not scope.containers or limit <= 0:
-            return []
+            return Hits()
         self._check_model(db, self.embedder.name, self.embedder.dim)
         return self.search_vector(db, scope, self.embedder.query(query), limit, filters)
 
     def search_vector(self, db: sqlite3.Connection, scope: Scope, vector: Sequence[float], limit: int,
-                      filters: Filters = Filters(), only: Collection[int] | None = None) -> list[Hit]:
+                      filters: Filters = Filters(), only: Collection[int] | None = None) -> Hits:
         """Cosine similarity to a vector from self.embedder, best first. `only` narrows to those chunk ids."""
         if not scope.containers or limit <= 0:
-            return []
+            return Hits()
         self._check_model(db, self.embedder.name, self.embedder.dim)
         query = _unit_rows([vector], 1, self.embedder.dim)[0]
         ids, scores = self._scan(db, scope, query, filters, only)
@@ -233,7 +233,7 @@ class ExactDense:
             # Ties at the cut all stay, so that the order never depends on where a vector is stored.
             ids = ids[scores >= np.partition(scores, -keep)[-keep]]
         ranked = sorted(self._rescored(db, ids.tolist(), query), key=lambda hit: (-hit.score, hit.chunk_id))
-        return ranked[:limit]
+        return Hits(ranked[:limit])
 
     def incomplete(self, db: sqlite3.Connection, scope: Scope) -> bool:
         """Whether a readable chunk still waits for its vector. Says nothing about other containers."""

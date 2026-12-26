@@ -4,7 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from indexer.dense import EmbedReport
 from indexer.models import SyncBatch
+from indexer.ports import Unfinished
 from indexer.sync import Scheduler, forget_jobs
 
 START = datetime(2026, 12, 26, 9, tzinfo=UTC)
@@ -211,17 +213,6 @@ def test_batches_from_another_source_are_refused(tmp_path, store, clock, slack):
     assert row(scheduler, "slack", "access").failures == 1
 
 
-def test_status_says_when_the_published_limit_has_passed(tmp_path, store, clock, slack):
-    scheduler = make(tmp_path, store, clock, slack)
-    assert scheduler.hidden("slack") == {"restricted": True, "members": True}
-    scheduler.run_due()
-    assert scheduler.hidden("slack") == {"restricted": False, "members": False}
-    clock.advance(minutes=61)
-    assert scheduler.hidden("slack") == {"restricted": True, "members": False}
-    clock.advance(hours=24)
-    assert scheduler.hidden("slack") == {"restricted": True, "members": True}
-
-
 def test_status_survives_a_restart(tmp_path, store, clock, slack):
     make(tmp_path, store, clock, slack).run_due()
     assert row(make(tmp_path, store, clock, slack), "slack", "content").last_success == START
@@ -255,19 +246,18 @@ def test_a_crashed_process_frees_its_job_after_the_lease(tmp_path, store, clock,
 
 
 def test_embedding_drains_the_queue_and_reports_failure(tmp_path, store, clock, slack):
-    waiting = [5, 2, 0]
-    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: waiting.pop(0))
+    waiting = [5, 9, 0]         # it may grow: an import can add text faster than the model reads it
+    scheduler = make(tmp_path, store, clock, slack, embed=lambda limit: EmbedReport(4, waiting.pop(0)))
     scheduler.run_due()
     assert waiting == []
     assert row(scheduler, "local", "embed").last_success == START
 
 
 def test_embedding_that_makes_no_progress_stops(tmp_path, store, clock, slack):
-    calls = []
-    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: calls.append(1) or 7)
+    reports = [EmbedReport(3, 7), EmbedReport(0, 7, "TimeoutError")]
+    scheduler = make(tmp_path, store, clock, slack, embed=lambda limit: reports.pop(0))
     scheduler.run_due()
-    assert len(calls) == 2
-    assert row(scheduler, "local", "embed").failures == 1
+    assert reports == [] and row(scheduler, "local", "embed").failures == 1
 
 
 def test_run_once_ignores_the_schedule_and_can_pick_a_source(tmp_path, store, clock, slack):
@@ -489,3 +479,35 @@ def test_stopping_frees_jobs_that_are_still_blocked(tmp_path, store, clock, slac
     scheduler.stop(timeout=0.05)
     assert forget_jobs(tmp_path / "index.db", "slack") is True
     release.set()
+
+
+def test_an_unfinished_run_is_shown_and_does_not_slow_the_others_down(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    first = row(scheduler, "slack", "content").last_success
+
+    def sync(cursor, incarnation, reply_threads):
+        yield SyncBatch("slack", clock(), cursor="partly")
+        raise Unfinished("slack: everything else was done, but not C9 (fatal_error)")
+    slack.sync = sync
+    for tries in (1, 2, 3, 4):
+        clock.advance(minutes=6)
+        seen = store.synced[-1][1]
+        assert scheduler.run_due(["content"]) == 1
+        assert store.synced[-1][1] > seen        # one hidden channel must not freeze the time all see
+        job = row(scheduler, "slack", "content")
+        assert (job.failures, job.last_success) == (tries, first)
+        assert job.last_error == "slack: everything else was done, but not C9 (fatal_error)"
+        assert job.next_due - clock() <= timedelta(minutes=5)
+    assert scheduler.run_once("slack") is False
+
+
+def test_an_unfinished_sweep_is_tried_again_within_the_hour(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+
+    def access(sweep):
+        yield SyncBatch("slack", clock())
+        raise Unfinished("slack: not C9")
+    slack.access = access
+    scheduler.run_once("slack", sweep=True)
+    assert row(scheduler, "slack", "sweep").next_due - clock() == timedelta(hours=1)

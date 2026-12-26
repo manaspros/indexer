@@ -154,6 +154,11 @@ class Reranker(Protocol):
     def scores(self, query: str, texts: Sequence[str]) -> list[float]: ...
 
 
+class Unfinished(RuntimeError):
+    """Raised by a connector at the end of a run that did everything except the parts it names. The message is
+    shown to the operator: source ids, counts and error codes only, never names, text, URLs or tokens."""
+
+
 class Connector(Protocol):
     """One instance per source and process. sync, access and Slack's listen run at the same time in separate
     threads, at most one call of each kind (access with and without sweep count as two). Guard shared state

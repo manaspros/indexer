@@ -3,7 +3,13 @@
 The bot token reads only the channels the bot was invited to. Events (listen) are the fast path and only
 ever carry hints: for anything about access, the current state is read back from Slack. Polling (sync)
 and access() repair whatever an event missed. sync() never stops re-reading history: after the first pass
-it starts over, newest first, which is how lost edits and deletions of old messages are found.
+it starts over, newest first, which is how lost edits and deletions of old messages are found: within 15
+minutes for messages (and replies to messages) of the last two days, otherwise within 24 hours plus the time
+one pass takes. That time is set by the number of threads: at Slack's 50 requests a minute, 3,000 an hour.
+
+If Slack changes a channel's id (it does when a private channel is shared with another company), the event
+names both ids. If the event is lost, the API offers no way to ask for the former id, so sync() compares when
+and by whom the channels were created. Slack documents both fields, but not that they survive the change.
 
 Channel mentions are stored as "<#C123>", never with a name. Call show_channels() before showing text.
 
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import html
 import json
+import random
 import re
 import textwrap
 import threading
@@ -35,6 +42,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,6 +51,7 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect as websocket_connect
 
 from ..models import Acl, Container, Item, Principal, Scan, SyncBatch
+from ..ports import Unfinished
 from .http import Api, HttpError, RateLimited
 
 Json = dict[str, Any]
@@ -53,6 +62,7 @@ CONTENT_SUBTYPES = {None, "bot_message", "me_message", "file_share", "thread_bro
 
 POLL_WINDOW = timedelta(days=2)
 SWEEP_WINDOW = timedelta(days=30)
+RETRIES = 50                    # failed messages and threads tried again per channel and sync
 REREAD_EVERY = timedelta(hours=24)
 RELIST_AFTER = timedelta(minutes=5)
 
@@ -61,6 +71,9 @@ LIMITS = {"users.list": 20, "conversations.members": 100, "users.info": 100, "co
           "conversations.replies": 50, "conversations.info": 50, "users.conversations": 50}
 TEMPORARY = {"internal_error", "fatal_error", "service_unavailable", "request_timeout", "ratelimited",
              "fetch_members_failed", "team_added_to_org", "external_channel_migrating"}
+# These concern the whole connection, so they end a run. Any other error is about one channel or thread.
+STOPS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+         "org_login_required", "ratelimited", "accesslimited", "http_401"}
 
 
 # --- Text ---------------------------------------------------------------------------------------------
@@ -217,6 +230,12 @@ def channel_kind(channel: Json) -> str:
     return "private_channel" if is_private(channel) else "public_channel"
 
 
+def _made(channel: Json) -> list[Any] | None:
+    """When and by whom a channel was created. Used to recognise it if its id changes."""
+    created, creator = channel.get("created"), channel.get("creator")
+    return [created, creator] if created and creator else None
+
+
 def make_item(channel: str, message: Json, user_name: Callable[[str], str],
               base_url: str | None) -> Item | None:
     """None for joins, renames, deletion markers and other messages without content of their own."""
@@ -261,6 +280,22 @@ class SlackError(RuntimeError):
         super().__init__(f"Slack {method} failed: {code}")
         self.code = code
         self.temporary = code in TEMPORARY or code.startswith(("http_5", "network"))
+        self.stops = code in STOPS
+
+
+UNREADABLE = (AttributeError, KeyError, TypeError, ValueError)     # data in a shape we do not expect
+FAILURES = (SlackError, *UNREADABLE)
+
+
+def _reason(error: Exception) -> str:
+    return error.code if isinstance(error, SlackError) else f"unexpected data, {type(error).__name__}"
+
+
+def channels_importing(cursor: str | None) -> int | None:
+    """How many channels' old history is not completely read yet, from sync()'s cursor. None: not started."""
+    if cursor is None:
+        return None
+    return sum("finished" not in state for state in json.loads(cursor).values())
 
 
 class SlackApi:
@@ -351,20 +386,50 @@ class SlackConnector:
         self._channels: dict[str, Json] = {}        # last seen, for channels the bot is in
         self._announced: set[str] = set()           # containers sent by this process
         self._events_done: OrderedDict[str, None] = OrderedDict()
+        # Channels the current sweep has yet to check -> how far down it got. Used by the sweep only.
+        self._sweep: dict[str, str | None] = {}
 
     # Reading current state
 
-    def _start(self) -> Iterator[SyncBatch]:
+    def _start(self, problems: dict[str, str]) -> Iterator[SyncBatch]:
         if not self._users:
-            yield self._read_users()
+            yield self._read_users(problems)
 
-    def _read_users(self) -> SyncBatch:
+    def _read_users(self, problems: dict[str, str]) -> SyncBatch:
         observed = self._now()
         me = self.api.call("auth.test")
         self.team, self.bot_user, self.base_url = me["team_id"], me["user_id"], me.get("url")
-        users = {u["id"]: u for page in self.api.pages("users.list", limit=200) for u in page["members"]}
+        users, principals = {}, []
+        for user in [u for page in self.api.pages("users.list", limit=200) for u in page["members"]]:
+            try:
+                principals.append(principal(user, self.team))
+                users[user["id"]] = user
+            except UNREADABLE as e:     # not sent, so the account's access ends when its last reading is old
+                problems[f"user {user.get('id') if isinstance(user, dict) else '?'}"] = _reason(e)
         self._users = users
-        return SyncBatch("slack", observed, principals=[principal(u, self.team) for u in users.values()])
+        return SyncBatch("slack", observed, principals=principals)
+
+    def _skip(self, error: Exception, what: str, problems: dict[str, str]) -> None:
+        """Note a failure and carry on, unless it concerns the whole connection."""
+        if isinstance(error, SlackError):
+            if error.stops:
+                raise error
+            if error.temporary:
+                self.api.call("auth.test")      # raises if Slack is down for every channel
+        problems[what] = _reason(error)
+
+    def _skip_channel(self, error: Exception, channel: str, problems: dict[str, str]) -> None:
+        """Not a failure if the bot was removed while we read."""
+        gone = isinstance(error, SlackError) and error.code in ("channel_not_found", "not_in_channel")
+        if not gone or channel in self._list_channels():
+            self._skip(error, channel, problems)
+
+    @staticmethod
+    def _finish(problems: dict[str, str]) -> None:
+        if problems:
+            shown = [f"{what} ({why})" for what, why in list(problems.items())[:20]]
+            more = f" and {len(problems) - 20} more" if len(problems) > 20 else ""
+            raise Unfinished(f"slack: everything else was done, but not {', '.join(shown)}{more}")
 
     def _list_channels(self) -> dict[str, Json]:
         found = {c["id"]: c for page in self.api.pages("users.conversations", types=self._types, limit=200,
@@ -395,8 +460,10 @@ class SlackConnector:
     def user_name(self, user: str) -> str:
         return display_name(self._user(user))
 
-    def container(self, channel: Json, observed: datetime, *, without: str | None = None) -> Container:
-        """The channel with its current readers. If a private channel's members cannot be read, nobody."""
+    def container(self, channel: Json, observed: datetime, *, without: str | None = None,
+                  ) -> tuple[Container, Exception | None]:
+        """The channel with its current readers, and why the list could not be read, if so. Then nobody may
+        read a private channel."""
         cid = channel["id"]
         with self._lock:
             self._channels[cid] = channel
@@ -404,11 +471,12 @@ class SlackConnector:
         try:
             members = {m for page in self.api.pages("conversations.members", channel=cid, limit=200)
                        for m in page["members"]} - {without}
-            complete = True
-        except SlackError:
-            members, complete = set(), False
+            error = None
+        except FAILURES as e:
+            members, error = set(), e
         if is_private(channel):
-            acl = Acl("restricted", frozenset(map(user_id, members)), observed, complete)
+            acl = Acl("restricted", frozenset(map(user_id, members)), observed,
+                      complete=error is None)
         else:
             # Full members come from the mode. Guests and outsiders must be in the channel; if the list
             # failed they are left out, which only removes access.
@@ -421,7 +489,7 @@ class SlackConnector:
         else:
             name = f"#{channel.get('name') or cid}"
         url = f"{self.base_url}archives/{cid}" if self.base_url else None
-        return Container(channel_id(cid), "slack", channel_kind(channel), name, acl, url)
+        return Container(channel_id(cid), "slack", channel_kind(channel), name, acl, url), error
 
     def _batch(self, observed: datetime, **parts: Any) -> SyncBatch:
         batch = SyncBatch("slack", observed, **parts)
@@ -430,9 +498,13 @@ class SlackConnector:
             self._unsent.clear()
         return batch
 
-    def _read_page(self, channel: str, latest: str, oldest: str, threads_since: str = "0",
-                   ) -> tuple[SyncBatch, str]:
-        """Messages in [bottom, latest) with their threads, and `bottom`, which is `oldest` when done."""
+    def _read_page(self, channel: str, state: Json, latest: str, oldest: str, stored: Iterable[str] = (),
+                   threads_since: str = "0") -> tuple[SyncBatch, str]:
+        """Messages in [bottom, latest) with their threads, and `bottom`, which is `oldest` when done.
+
+        `stored` are the roots of threads whose replies the store has. If Slack shows such a root without
+        replies, or not at all, the stored replies were deleted.
+        `state["bad"]` keeps what failed: the ts of a message, or of a thread's root, and the reason."""
         observed = self._now()
         for page in self.api.pages("conversations.history", channel=channel, latest=latest, oldest=oldest,
                                    limit=200):
@@ -441,34 +513,68 @@ class SlackConnector:
         messages = page["messages"]
         more = bool(messages and page.get("has_more"))
         bottom = min((m["ts"] for m in messages), key=float) if more else oldest
-
-        items = self._items(channel, messages)
         if more:
             after = ts_time(bottom)
         else:
             after = None if float(oldest) == 0 else ts_time(oldest) + timedelta(microseconds=1)
-        scans = [Scan(channel_id(channel), frozenset(items), after, ts_time(latest))]
-        for root in messages:
-            if not root.get("reply_count") or root.get("thread_ts", root["ts"]) != root["ts"]:
-                continue
-            if float(root.get("latest_reply") or "inf") < float(threads_since):
-                continue
-            try:
-                replies = [m for page in self.api.pages("conversations.replies", channel=channel,
-                                                        ts=root["ts"], limit=200) for m in page["messages"]]
-            except SlackError as e:
-                if e.code != "thread_not_found":
-                    raise
-                continue
-            thread = self._items(channel, replies)
+
+        def in_page(ts: str) -> bool:
+            return float(ts) < float(latest) and (float(ts) >= float(bottom) if more
+                                                  else float(ts) > float(oldest))
+        bad: dict[str, str] = {}
+        items, scans = self._items(channel, messages, bad), []
+        with_replies = {m["ts"]: m.get("latest_reply") or "inf" for m in messages
+                        if m.get("reply_count") and m.get("thread_ts", m["ts"]) == m["ts"]}
+        shown = {m["ts"] for m in messages}
+        emptied = {ts for ts in stored if in_page(ts)} - with_replies.keys()
+        for ts in emptied & shown:
+            scans.append(Scan(channel_id(channel), frozenset({message_id(channel, ts)}),
+                              thread_id=message_id(channel, ts)))
+        for ts in [ts for ts, last in with_replies.items() if float(last) >= float(threads_since)] + sorted(
+                emptied - shown):
+            thread, scan = self._read_thread(channel, ts, bad)
+            if scan and not scan.ids:
+                items.pop(message_id(channel, ts), None)        # deleted since the page was read
             items |= thread
-            scans.append(Scan(channel_id(channel), frozenset(thread),
-                              thread_id=message_id(channel, root["ts"])))
+            scans += [scan] if scan else []
+        scans.append(Scan(channel_id(channel), frozenset(items), after, ts_time(latest)))
+        state["bad"] = {ts: why for ts, why in state.get("bad", {}).items() if not in_page(ts)} | bad
         return self._batch(observed, items=list(items.values()), scans=scans), bottom
 
-    def _items(self, channel: str, messages: Iterable[Json]) -> dict[str, Item]:
-        made = (make_item(channel, m, self.user_name, self.base_url) for m in messages)
-        return {item.id: item for item in made if item}
+    def _read_thread(self, channel: str, root: str, bad: dict[str, str],
+                     ) -> tuple[dict[str, Item], Scan | None]:
+        """A thread, or a single message. No Scan if it could not be read, so what is stored stays."""
+        try:
+            replies = [m for page in self.api.pages("conversations.replies", channel=channel, ts=root,
+                                                    limit=200) for m in page["messages"]]
+            if not replies:     # only an explicit thread_not_found proves that it is gone
+                raise SlackError("conversations.replies", "empty_answer")
+        except SlackError as e:
+            if e.code in ("channel_not_found", "not_in_channel"):
+                raise
+            if e.code != "thread_not_found":
+                self._skip(e, root, bad)
+                return {}, None
+            replies = []
+        unread: dict[str, str] = {}
+        thread = self._items(channel, replies, unread)
+        if unread:
+            bad[root] = next(iter(unread.values()))
+        return thread, Scan(channel_id(channel), frozenset(thread), thread_id=message_id(channel, root))
+
+    def _items(self, channel: str, messages: Iterable[Json], bad: dict[str, str]) -> dict[str, Item]:
+        """A message we cannot parse is left out, so an older version of it is removed too: what it says now
+        is unknown."""
+        items = {}
+        for message in messages:
+            try:
+                item = make_item(channel, message, self.user_name, self.base_url)
+            except UNREADABLE as e:
+                bad[message["ts"]] = _reason(e)
+                continue
+            if item:
+                items[item.id] = item
+        return items
 
     # ports.Connector
 
@@ -476,39 +582,70 @@ class SlackConnector:
              reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Cursor per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
         finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it,
-        `inc` the store's incarnation of the container that this progress belongs to."""
+        `inc` the store's incarnation of the container that this progress belongs to, `bad` what failed,
+        `made` when and by whom the channel was created, `was` its former id until that is stored.
+        An entry without `inc` is a channel whose container is not stored yet.
+
+        A channel, thread or message that fails keeps its place in the cursor and is tried again next time.
+        The others go on, and Unfinished is raised at the end."""
         started = self._now()
         state: dict[str, Json] = json.loads(cursor) if cursor else {}
-        yield from self._start()
+        problems: dict[str, str] = {}
+        yield from self._start(problems)
         observed = self._now()
         channels = self._list_channels()
+        gone = {str(s["made"]): c for c, s in state.items() if s.get("made") and c not in channels}
         for cid in [c for c, s in state.items()
-                    if c not in channels or s["inc"] != incarnation(channel_id(c))]:
-            del state[cid]
+                    if c not in channels or s.get("inc", -1) != incarnation(channel_id(c))]:
+            was = state.pop(cid).get("was")
+            if was and cid in channels:
+                state[cid] = {"was": was}
+        for cid, channel in channels.items():
+            if cid not in state:
+                made = _made(channel)
+                state[cid] = {"was": gone[str(made)]} if made and str(made) in gone else {}
         yield self._batch(observed, all_containers=frozenset(map(channel_id, channels)),
                           cursor=json.dumps(state))
         for cid, channel in channels.items():
             about = [channel_kind(channel), channel.get("name"), bool(channel.get("is_ext_shared"))]
-            if state.get(cid, {}).get("about") == about:
+            if state[cid].get("about") == about:
                 continue
-            yield self._batch(observed, containers=[self.container(channel, observed)])
+            container, error = self.container(channel, observed)
+            if was := state[cid].get("was"):
+                container = replace(container, formerly=channel_id(was))
+            yield self._batch(observed, containers=[container])
+            if error:
+                self._skip(error, f"the members of {cid}", problems)
             stored = incarnation(channel_id(cid))
             if stored is None:      # not accepted, for example because it was just removed again
-                state.pop(cid, None)
+                del state[cid]
                 continue
             top = time_ts(self._now())
-            if state.get(cid, {}).get("inc") != stored:
+            if state[cid].get("inc") != stored:
                 state[cid] = {"hi": top, "lo": top, "polled": float(top), "inc": stored}
-            state[cid]["about"] = about
+            state[cid] |= {"about": None if error else about, "made": _made(channel)}
 
         failed: set[str] = set()
+
+        held: dict[str, set[str]] = {}
+
+        def roots(cid: str) -> set[str]:
+            """The stored threads that hold a reply, by their root's ts. Asked once per run, because it reads
+            the whole channel. Threads stored during the run are checked by the next one."""
+            if cid not in held:
+                stored = reply_threads(channel_id(cid)) if reply_threads else ()
+                held[cid] = {thread.rpartition("/")[2] for thread in stored}
+            return held[cid]
+
         for cid, s in state.items():
-            if self._now().timestamp() - s["polled"] < self._poll_every.total_seconds():
-                continue
             try:
-                yield from self._poll(cid, state)
-            except SlackError as e:
-                self._channel_failed(e, cid, failed)
+                if s.get("bad"):
+                    yield self._retry(cid, s)
+                if self._now().timestamp() - s["polled"] >= self._poll_every.total_seconds():
+                    yield from self._poll(cid, state, roots(cid))
+            except FAILURES as e:
+                self._skip_channel(e, cid, problems)
+                failed.add(cid)
 
         first = True
         while first or self._now() - started < self._budget:
@@ -524,32 +661,42 @@ class SlackConnector:
                 continue
             # Newest first over all channels, so every channel's last 90 days come before older history.
             cid = max(unfinished, key=lambda c: float(state[c]["lo"]))
+            s = state[cid]
             try:
-                batch, state[cid]["lo"] = self._read_page(cid, state[cid]["lo"], "0")
-            except SlackError as e:
-                self._channel_failed(e, cid, failed)
+                batch, s["lo"] = self._read_page(cid, s, s["lo"], "0", roots(cid))
+            except FAILURES as e:
+                self._skip_channel(e, cid, problems)
+                failed.add(cid)
                 continue
-            if state[cid]["lo"] == "0":
-                state[cid]["finished"] = self._now().timestamp()
+            if s["lo"] == "0":
+                s["finished"] = self._now().timestamp()
             batch.cursor = json.dumps(state)
             yield batch
         yield self._batch(self._now(), cursor=json.dumps(state))
+        for cid, s in state.items():
+            if bad := s.get("bad"):
+                problems[f"{len(bad)} messages or threads in {cid}"] = next(iter(bad.values()))
+        self._finish(problems)
 
-    @staticmethod
-    def _channel_failed(error: SlackError, channel: str, failed: set[str]) -> None:
-        """The bot may be removed while we read: skip the channel, and the next listing decides."""
-        if error.code not in ("channel_not_found", "not_in_channel", "is_archived"):
-            raise error
-        failed.add(channel)
+    def _retry(self, channel: str, state: Json) -> SyncBatch:
+        observed, items, scans = self._now(), {}, []
+        for root in list(state["bad"])[:RETRIES]:
+            why: dict[str, str] = {}
+            thread, scan = self._read_thread(channel, root, why)
+            items |= thread
+            scans += [scan] if scan else []
+            del state["bad"][root]
+            state["bad"] |= why         # at the end, so that the others get their turn next time
+        return self._batch(observed, items=list(items.values()), scans=scans)
 
-    def _poll(self, channel: str, state: dict[str, Json]) -> Iterator[SyncBatch]:
+    def _poll(self, channel: str, state: dict[str, Json], stored: set[str]) -> Iterator[SyncBatch]:
         """New messages, plus edits, deletions and new replies among the last two days' messages."""
         s, now = state[channel], self._now()
         oldest = min(s["hi"], time_ts(now - POLL_WINDOW), key=float)
         since = time_ts(datetime.fromtimestamp(s["polled"], UTC) - timedelta(hours=1))
         bottom, newest = time_ts(now), s["hi"]
         while bottom != oldest:
-            batch, bottom = self._read_page(channel, bottom, oldest, since)
+            batch, bottom = self._read_page(channel, s, bottom, oldest, stored, since)
             newest = max([newest, *(i.id.rpartition("/")[2] for i in batch.items)], key=float)
             if bottom == oldest:
                 # Only now is the whole range read. Stopping earlier must repeat it.
@@ -559,8 +706,12 @@ class SlackConnector:
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         """Every channel with its readers now. The sweep adds deletions of the last 30 days; older ones are
-        found by sync(), which can resume."""
-        yield self._read_users()
+        found by sync(), which can resume.
+
+        A sweep that reaches the budget raises Unfinished, and the next one goes on from there. A new process
+        starts over."""
+        problems: dict[str, str] = {}
+        yield self._read_users(problems)
         listed = self._now()
         channels = self._list_channels()
         yield self._batch(listed, all_containers=frozenset(map(channel_id, channels)))
@@ -570,22 +721,41 @@ class SlackConnector:
                 self._list_channels()
             channel = self._channels.get(cid)
             if channel:
-                yield self._batch(listed, containers=[self.container(channel, listed)])
-        if not sweep:
-            return
-        failed: set[str] = set()
-        started = self._now()
+                container, error = self.container(channel, listed)
+                yield self._batch(listed, containers=[container])
+                if error:
+                    self._skip(error, f"the members of {cid}", problems)
+        if sweep:
+            yield from self._sweep_channels(problems)
+        self._finish(problems)
+
+    def _sweep_channels(self, problems: dict[str, str]) -> Iterator[SyncBatch]:
+        current = self.current_channels()
+        self._sweep = {c: at for c, at in self._sweep.items() if c in current}
+        if not self._sweep:
+            # In random order, so that a process that restarts often does not favour the same channels.
+            self._sweep = dict.fromkeys(random.sample(sorted(current), len(current)))
+        started, total = self._now(), len(self._sweep)
         oldest = time_ts(started - SWEEP_WINDOW)
-        for cid in self.current_channels():
-            bottom = time_ts(self._now())
-            while bottom != oldest and self._now() - started < self._budget:
+        for cid in list(self._sweep):
+            bottom = self._sweep[cid] or time_ts(self._now())
+            state: Json = {}
+            while float(bottom) > float(oldest):
+                if self._now() - started >= self._budget:
+                    problems["the sweep"] = f"{len(self._sweep)} of {total} channels left"
+                    return
                 try:
-                    batch, bottom = self._read_page(cid, bottom, oldest)
-                except SlackError as e:
-                    self._channel_failed(e, cid, failed)
+                    batch, bottom = self._read_page(cid, state, bottom, oldest)
+                except FAILURES as e:
+                    self._skip_channel(e, cid, problems)
                     break
+                self._sweep[cid] = bottom
                 batch.items = []
                 yield batch
+            # A channel that failed gets its next turn in the next sweep.
+            del self._sweep[cid]
+            if bad := state.get("bad"):
+                problems[f"{len(bad)} messages or threads in {cid}"] = next(iter(bad.values()))
 
     # Socket Mode
 
@@ -594,7 +764,7 @@ class SlackConnector:
         that was not applied comes again."""
         if not self._app_api:
             raise ValueError("Socket Mode needs the app-level token (xapp-...)")
-        yield from self._start()
+        yield from self._start({})
         failures = 0
         while not stop.is_set():
             try:
@@ -637,7 +807,7 @@ class SlackConnector:
         if kind in ("user_change", "team_join"):
             yield from self._user_changed(event)
         elif kind == "channel_id_changed":
-            yield self._removed(event["old_channel_id"])
+            yield self._moved(event["old_channel_id"], event["new_channel_id"])
             yield from self._refresh(event["new_channel_id"])
         elif kind == "message" and channel:
             yield from self._message_event(channel, event, payload)
@@ -694,6 +864,20 @@ class SlackConnector:
             self._announced.discard(channel)
         return self._batch(self._now(), deleted_containers=[channel_id(channel)])
 
+    def _moved(self, old: str, new: str) -> SyncBatch:
+        """The new id with its former one, readable by nobody yet: whatever happens to the next request, an
+        admin's exclusion of the old id already covers the new one."""
+        with self._lock:
+            known = self._channels.get(old, {})
+        batch = self._removed(old)
+        batch.containers = [self._hidden(new, known, batch.observed_at, formerly=channel_id(old))]
+        return batch
+
+    def _hidden(self, channel: str, known: Json, observed: datetime, **more: Any) -> Container:
+        name = f"#{known.get('name') or channel}"
+        return Container(channel_id(channel), "slack", channel_kind(known), name,
+                         Acl("restricted", frozenset(), observed, complete=False), **more)
+
     def _refresh(self, channel: str, *, without: str | None = None, private: bool = False,
                  ) -> Iterator[SyncBatch]:
         """Read one channel's state back. When that fails, nobody may read it until access() succeeds."""
@@ -707,9 +891,7 @@ class SlackConnector:
             known = self._channels.get(channel, {})
             with self._lock:
                 self._announced.discard(channel)
-            yield self._batch(observed, containers=[Container(
-                channel_id(channel), "slack", channel_kind(known), f"#{known.get('name') or channel}",
-                Acl("restricted", frozenset(), observed, complete=False))])
+            yield self._batch(observed, containers=[self._hidden(channel, known, observed)])
             return
         if (found.get("is_im") or found.get("is_mpim")) and "mpim" not in self._types:
             return
@@ -718,4 +900,4 @@ class SlackConnector:
             return
         if private:
             found = found | {"is_private": True}
-        yield self._batch(observed, containers=[self.container(found, observed, without=without)])
+        yield self._batch(observed, containers=[self.container(found, observed, without=without)[0]])

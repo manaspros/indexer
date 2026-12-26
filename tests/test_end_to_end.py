@@ -1,5 +1,6 @@
 """A fake source through the real scheduler, store, indexes, tools and MCP server."""
 import json
+import re
 import sqlite3
 import zipfile
 from contextlib import closing
@@ -15,7 +16,7 @@ from indexer import cli
 from indexer.app import build
 from indexer.auth import AgentTokens
 from indexer.config import Config
-from indexer.models import Acl, AdminRules, Change, Container, Grant, Item, Principal, SyncBatch
+from indexer.models import Acl, AdminRules, Change, Container, Grant, Item, Link, Principal, SyncBatch
 from indexer.server import token_session
 from indexer.sync import Scheduler
 
@@ -119,7 +120,7 @@ def test_hidden_message_changes_nothing_for_others(company, tmp_path):
     for answer in (before, after):
         answer.pop("result_id"), answer.pop("coverage")
         for result in answer["results"]:
-            result.pop("created"), result.pop("updated")
+            result.pop("created")
     assert before == after
     assert "Zebra" not in str(before) and "leads" not in str(before) and "C2" not in str(before)
 
@@ -136,7 +137,7 @@ def test_searching_for_a_hidden_channel_id_is_like_searching_for_a_made_up_one(c
     def answer(term):
         page = company.ask(company.ben, "search_context", {"queries": [], "exact": [term]}, ALL
                            ).structured_content
-        return [r["ref"] for r in page["results"]], page["next_offset"]
+        return [r["ref"] for r in page["results"]], page.get("next_offset"), page["message"]
     assert answer("C2") == answer("C9")
 
 
@@ -221,7 +222,7 @@ def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_whe
     company.app.close()
     app = build(company.config, embedder=WordEmbedder())
     scheduler = Scheduler(company.config.db_path, app.store, {"slack": lambda: company.slack},
-                          embed_pending=app.embed_pending)
+                          embed=app.embed)
     assert scheduler.run_once() is True     # text stored while it was off was waiting in the queue
     app.close()
 
@@ -264,3 +265,68 @@ def test_a_slack_export_is_imported_only_for_channels_the_app_is_in(tmp_path, mo
     assert "Imported 1 messages. Skipped 1 channels" in capsys.readouterr().out
     with closing(sqlite3.connect(config.db_path)) as db:
         assert db.execute("SELECT container_id FROM items").fetchall() == [("slack:channel:CPUB",)]
+
+
+def linear_company(home, hidden):
+    """Ben reads team Pay. Everything that involves the private team Sec is there only if `hidden`."""
+    now = datetime.now(UTC)
+    pay, sec, them = "linear:team:pay", "linear:team:sec", "linear:user:ben"
+
+    def issue(n, team, key, body="ledger", **kw):
+        id = f"linear:issue:{n}"
+        return Item(id, "linear", team, "issue", f"Ledger {n}", body, now, now, them,
+                    f"https://linear.app/x/issue/{key}", id, "Todo", {"key": key} | kw)
+
+    def reply(n, root, team):
+        return Item(f"linear:comment:{n}", "linear", team, "comment", "Comment", "ledger reply", now, now,
+                    them, None, f"linear:issue:{root}")
+    items = [issue(1, pay, "PAY-1", assignee=them, priority="High"), issue(2, pay, "PAY-2"),
+             issue(3, pay, "PAY-3"), issue(4, pay, "PAY-4"), reply(1, 1, pay), reply(2, 9, pay)]
+    if hidden:
+        items += [issue(9, sec, "SEC-9", "Replaces PAY-1"), issue(8, sec, "PAY-2"), reply(3, 3, sec)]
+
+    def tie(src, rel, dst):
+        return Link(f"linear:issue:{src}", rel, f"linear:issue:{dst}", "recorded", (f"linear:issue:{src}",))
+    links = [tie(2, "supersedes", 1), tie(3, "duplicates", 1), tie(4, "duplicates", 9),
+             tie(4, "supersedes", 9)]
+    if hidden:
+        links += [tie(9, "supersedes", 2), tie(9, "duplicates", 1)]
+    config = Config(home, server_id="server-a", extra_tools=True)
+    app = build(config)
+    app.store.apply(SyncBatch(
+        "linear", now, items=items, links=links,
+        principals=[Principal(them, "linear", "user", "Ben", "ben@example.com", True)],
+        containers=[Container(pay, "linear", "team", "Pay", Acl("restricted", frozenset({them}), now)),
+                    Container(sec, "linear", "team", "Sec", Acl("restricted", frozenset(), now))]))
+    tokens = AgentTokens(config.db_path, "server-a")
+    _, token = tokens.issue(app.store.person_for_email("ben@example.com"), "agent", ALL)
+    return app, app.server(token_session(tokens, lambda: token))
+
+
+def test_no_reply_field_tells_a_hidden_item_from_a_missing_one(tmp_path):
+    calls = [("search_context", {"queries": ["ledger"], "limit": 25}),
+             ("search_context", {"queries": ["SEC-9"]}),
+             *(("read_source", {"ref": ref}) for ref in (
+                 "linear:issue:1", "PAY-1", "PAY-2", "PAY-3", "PAY-4", "linear:comment:2", "SEC-9",
+                 "https://linear.app/x/issue/SEC-9", "linear:issue:9")),
+             ("read_source", {"ref": "PAY-3", "thread": True}), ("get_history", {"entity": "PAY-1"})]
+
+    async def ask(server):
+        async with Client(server) as client:
+            return [await client.call_tool(name, arguments) for name, arguments in calls]
+    worlds = []
+    for hidden in (True, False):
+        home = tmp_path / str(hidden)
+        home.mkdir()
+        app, server = linear_company(home, hidden)
+        replies = anyio.run(ask, server)
+        app.close()
+        worlds.append([re.sub(r'"(result_id|created|updated|at)": ?"[^"]*"', "", r.content[0].text)
+                       for r in replies])
+    assert worlds[0] == worlds[1]
+    assert not any("SEC" in text or "issue:9" in text for text in worlds[0])
+
+    first = json.loads(replies[2].content[0].text)["parts"][0]
+    assert first["superseded_by"] == ["linear:issue:2"] and first["assignees"] == ["Ben"]
+    assert first["key"] == "PAY-1" and first["in_thread"] is True
+    assert "duplicate_of" not in str(replies[6].structured_content)

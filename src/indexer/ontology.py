@@ -24,7 +24,7 @@ ENTITY_TYPES: dict[str, tuple[str, frozenset[str]]] = {
     "Project": ("A planned piece of work that groups work items.", frozenset({"project"})),
     "CodeChange": ("A pull request or commit.", frozenset({"pull_request", "commit"})),
     "Conversation": ("A chat message or comment, read with its thread.", frozenset({"message", "comment"})),
-    "Document": ("A written document.", frozenset({"document"})),
+    "Document": ("A written document or status update.", frozenset({"document", "project_update"})),
     "Person": ("An account of a person or group in a source tool.", frozenset()),
 }
 

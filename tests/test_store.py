@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import random
+import statistics
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -10,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from indexer.models import (
+    AccessHealth,
     Acl,
     AdminRules,
     Caller,
@@ -903,7 +907,12 @@ def test_rejected_item_is_accepted_from_older_data_only_in_the_container_it_move
 
 
 def files(store_path):
-    return b"".join(p.read_bytes() for p in store_path.parent.glob(store_path.name + "*"))
+    for _ in range(100):
+        try:
+            return b"".join(p.read_bytes() for p in store_path.parent.glob(store_path.name + "*"))
+        except (PermissionError, FileNotFoundError):    # SQLite holds a lock on Windows, or removed the log
+            time.sleep(0.05)
+    raise AssertionError("the database files stayed locked")
 
 
 def test_forgetting_a_source_leaves_nothing_of_it_in_the_files(tmp_path, clock):
@@ -958,6 +967,21 @@ def test_person_named_after_a_forgotten_account_keeps_their_other_accounts(store
     store.forget_source("g")
     assert store.resolve_scope(Caller(person, ALL)).containers == {"s:1"}
     assert store.resolve_scope(Caller(other, ALL)).containers == frozenset()
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_forgetting_clears_the_file_even_if_readers_have_it_mapped(tmp_path, clock, elsewhere):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store, SqliteStore(path, clock=clock) as other_process:
+        fill(store, items=[msg(f"s:{n}", body="CANARYTEXT " * 300) for n in range(500)])
+        store._empty_log()
+        size = path.stat().st_size
+        assert len(store.items(scope(store), [f"s:{n}" for n in range(500)])) == 500
+        if elsewhere:
+            assert len(other_process.items(scope(store), [f"s:{n}" for n in range(500)])) == 500
+        store.forget_source("s")
+        assert b"CANARYTEXT" not in files(path)
+        assert elsewhere or path.stat().st_size < size / 2
 
 
 def test_forgetting_reports_a_full_disk_after_deleting(store, monkeypatch):
@@ -1024,6 +1048,229 @@ def test_with_replies_counts_only_other_readable_items(store):
     ids = ["s:1", "s:1a", "s:2", "s:3", "s:4", "s:5", "s:none"]
     assert store.with_replies(scope(store), ids) == {"s:1"}
     assert store.with_replies(scope(store, "s:b"), ids) == set()
+
+
+# --- long work ------------------------------------------------------------------------------------
+
+
+def test_many_thread_scans_of_a_big_channel_are_quick(store):
+    fill(store)
+    for start in range(0, 20_000, 5000):
+        store.apply(batch(items=[
+            msg(f"s:{n}", thread_id=f"s:{n - n % 2}") for n in range(start, start + 5000)]))  # fmt: skip
+    threads = [Scan("s:c", frozenset({f"s:{n}"}), thread_id=f"s:{n}") for n in range(0, 200, 2)]
+    prefixes = [Scan("s:c", frozenset(), id_prefix=f"s:1999{n}", include_replies=True) for n in range(5)]
+    windows = [Scan("s:c", frozenset(), after=NOW + timedelta(minutes=n)) for n in range(1, 100)]
+    started = time.process_time()
+    store.apply(batch(scans=threads + prefixes + windows))
+    assert time.process_time() - started < 1
+    assert len(dump(store)["items"]) == 20_000 - 100 - 5
+
+
+def test_reply_threads_reads_only_an_index(store):
+    statements = []
+    with store._snapshot() as db:
+        db.set_trace_callback(statements.append)
+    store.reply_threads("s:c")
+    [query] = [sql for sql in statements if "FROM items" in sql]
+    with store._snapshot() as db:
+        db.set_trace_callback(None)
+        plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+    assert "COVERING INDEX" in plan
+
+
+def test_renaming_a_big_channel_does_not_hold_the_lock(store, monkeypatch):
+    fill(store, items=[msg(f"s:{n}") for n in range(1200)])
+    waits = []
+    monkeypatch.setattr("indexer.store.pause", lambda: waits.append(prefixes(store).count("new")))
+    store.apply(batch(containers=[box("s:c", "s:a", name="new")]))
+    assert waits == [500, 1000, 1200], "others can write between small steps"
+    assert set(prefixes(store)) == {"new"}
+
+
+def test_interrupted_rename_is_finished_by_the_next_batch(tmp_path, clock, monkeypatch):
+    class Crash(Exception):
+        pass
+
+    def crash():
+        raise Crash
+
+    with SqliteStore(tmp_path / "x.db", [CopyIndex()], clock=clock) as store:
+        fill(store, items=[msg(f"s:{n}") for n in range(1200)])
+        with monkeypatch.context() as patch, pytest.raises(Crash):
+            patch.setattr("indexer.store.pause", crash)
+            store.apply(batch(containers=[box("s:c", "s:a", name="new")]))
+        assert set(prefixes(store)) == {"s:c", "new"}
+    with SqliteStore(tmp_path / "x.db", [CopyIndex()], clock=clock) as store:
+        store.apply(batch(source="g"))
+        assert set(prefixes(store)) == {"new"}
+
+
+def test_access_health_counts_unusable_containers_per_source(store, clock):
+    clock.now = NOW + timedelta(hours=2)
+    store.apply(batch(clock.now, containers=[
+        box("s:1", at=clock.now), box("s:old", at=NOW), box("s:open", at=NOW, mode="members"),
+        box("s:bad", at=NOW, complete=False)]))  # fmt: skip
+    store.apply(batch(clock.now, source="g", containers=[box("g:1", at=clock.now)]))
+    assert store.access_health() == {"s": AccessHealth(4, 1, 1), "g": AccessHealth(1, 0, 0)}
+
+
+# --- reviewer's attacks ---------------------------------------------------------------------------
+
+
+ASHA = {"email": "asha@co", "email_verified": True}
+
+
+def test_unlinked_accounts_stay_apart_after_disconnect_and_reconnect(store):
+    def slack(at):
+        store.apply(batch(at, principals=[user("s:1", **ASHA)], containers=[box("s:priv", "s:1", at=at)]))
+
+    store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+    slack(NOW)
+    assert sees(store, "l:1") == {"s:priv", "l:t"}
+    store.unlink_person(store.person_of("l:1"), "s:1")
+    store.forget_source("s")
+    slack(NOW)
+    assert sees(store, "l:1") == {"l:t"}
+
+
+def test_email_blocked_by_a_deactivated_account_stays_blocked_after_forgetting(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(principals=[user("s:1", active=False, **ASHA)]))
+        store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+        store.forget_source("s")
+        store.forget_source("l")
+        assert b"asha@co" not in files(path)
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(source="l", principals=[user("l:1", **ASHA)], containers=[box("l:t", "l:1")]))
+        store.apply(batch(source="g", principals=[user("g:1", **ASHA)]))
+        assert sees(store, "g:1") == frozenset()
+
+
+def excluding(path, clock, *ids):
+    return SqliteStore(path, [CopyIndex()], AdminRules(excluded_containers=frozenset(ids)), clock=clock)
+
+
+def derived(id, *parents, formerly=None):
+    return replace(box(id, "s:a"), parents=frozenset(parents), formerly=formerly)
+
+
+def test_container_is_excluded_when_all_its_parents_are(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store:
+        store.apply(batch(principals=[user("s:a")], containers=[
+            box("s:legal", "s:a"), box("s:hr", "s:a"), box("s:open", "s:a"), derived("s:one", "s:legal"),
+            derived("s:both", "s:legal", "s:hr"), derived("s:mixed", "s:legal", "s:open"),
+            derived("s:deep", "s:one", "s:both"), derived("s:deepmixed", "s:one", "s:mixed"),
+            derived("s:unknown", "s:never-stored"), derived("s:self", "s:self", "s:legal"),
+            derived("s:loop1", "s:loop2"), derived("s:loop2", "s:loop1"),
+            derived("s:exit1", "s:exit2"), derived("s:exit2", "s:exit1", "s:legal")]))  # fmt: skip
+        everything = sees(store, "s:a")
+    with excluding(path, clock, "s:legal", "s:hr") as store:  # at once, without another sync
+        gone = {"s:legal", "s:hr", "s:one", "s:both", "s:deep", "s:self", "s:exit1", "s:exit2"}
+        assert sees(store, "s:a") == everything - gone
+        store.apply(batch(deleted_containers=["s:one", "s:legal"]))
+        assert "s:deep" not in sees(store, "s:a"), "also after what lies between was deleted"
+        view = scope(store)
+        store.apply(batch(containers=[derived("s:mixed", "s:legal")], items=[msg("s:m", "s:mixed")]))
+        assert "s:mixed" not in sees(store, "s:a"), "the open parent left"
+        assert store.recheck(view, ["s:m"]) == set()
+        store.apply(batch(containers=[derived("s:both", "s:open")]))
+        assert "s:both" in sees(store, "s:a")
+
+
+def test_exclusion_follows_a_container_whose_id_changes(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with excluding(path, clock, "s:1") as store:
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:1", "s:a"), box("s:x", "s:a")]))
+        store.apply(batch(deleted_containers=["s:1"], containers=[derived("s:2", formerly="s:1")]))
+        store.apply(batch(deleted_containers=["s:2"], containers=[derived("s:3", formerly="s:2")]))
+        store.apply(batch(containers=[box("s:3", "s:a"), derived("s:child", "s:3")]))
+        assert sees(store, "s:a") == {"s:x"}, "later syncs no longer mention the old id"
+        store.apply(batch(deleted_containers=["s:3"]))
+        store.apply(batch(containers=[box("s:3", "s:a")]))
+        assert sees(store, "s:a") == {"s:x"}
+        store.forget_source("s")
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:3", "s:a"), box("s:x", "s:a")]))
+        assert sees(store, "s:a") == {"s:x"}
+
+
+def test_old_batch_still_teaches_the_former_id(tmp_path, clock):
+    with excluding(tmp_path / "x.db", clock, "s:1") as store:
+        store.apply(batch(principals=[user("s:a")], containers=[box("s:2", "s:a")]))
+        old = NOW - timedelta(minutes=1)
+        store.apply(batch(old, containers=[derived("s:2", formerly="s:1")]))
+        assert sees(store, "s:a") == frozenset()
+
+
+@pytest.mark.parametrize("read", ["items", "thread", "chunks", "links", "links_among"])
+def test_big_hidden_item_answers_as_fast_as_a_missing_one(store, read):
+    big = "word " * 400_000
+    fill(store, items=[msg("s:big", "s:hidden", big, properties={"key": "BIG"}), msg("s:1", body="@big")])
+    with store.read() as db:
+        chunk_ids = [id for (id,) in db.execute("SELECT id FROM chunks WHERE item_id = 's:big'")]
+    view = scope(store)
+    calls = {
+        "items": lambda id: store.items(view, [id]),
+        "thread": lambda id: store.thread(view, id),
+        "links": lambda id: store.links(view, id),
+        "links_among": lambda id: store.links_among(view, [id], {"mentions"}),
+        "chunks": lambda id: store.chunks(view, chunk_ids[:1] if id == "s:big" else [10**9]),
+    }
+
+    def measure(id):
+        started = time.perf_counter()
+        assert not calls[read](id)
+        return time.perf_counter() - started
+
+    pairs = [(measure("s:big"), measure("s:none")) for _ in range(150)]
+    big_time, none_time = (statistics.median(times) for times in zip(*pairs, strict=True))
+    assert big_time < none_time * 1.5 + 0.0001
+
+
+def eventually(check):
+    deadline = time.monotonic() + 10
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return check()
+
+
+def test_deleted_text_leaves_the_log_file_soon(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr("indexer.store.LOG_LIFETIME", 0.2)
+    path = tmp_path / "x.db"
+    with SqliteStore(path, [CopyIndex()], clock=clock) as store:
+        fill(store, items=[msg("s:1", body="CANARYTEXT"), msg("s:2", body="CANARYTEXT")])
+        reader = store.read()
+        store.apply(batch(deleted_items=["s:1"], items=[msg("s:2", body="edited")]))
+        time.sleep(0.5)
+        assert b"CANARYTEXT" in files(path), "a running search still needs the old text"
+        store.apply(batch(items=[msg("s:3")]))  # and does not make the sync fail or wait
+        reader.close()
+        assert eventually(lambda: b"CANARYTEXT" not in files(path))
+
+
+def test_log_is_emptied_at_most_once_per_interval_and_not_after_close(tmp_path, clock, monkeypatch):
+    path = tmp_path / "x.db"
+    store = SqliteStore(path, clock=clock)
+    before = threading.active_count()
+    for n in range(20):
+        store.apply(batch(principals=[user(f"s:{n}")]))
+    assert threading.active_count() <= before + 1
+    store.close()
+    assert eventually(lambda: threading.active_count() < before + 1)
+
+
+def test_text_left_in_the_log_by_a_crash_is_cleared_after_the_next_start(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr("indexer.store.LOG_LIFETIME", 0.2)
+    path = tmp_path / "x.db"
+    holder = SqliteStore(path, clock=clock)._open_reader()  # keeps the log file when the store is dropped
+    log = tmp_path / "x.db-wal"
+    try:
+        with SqliteStore(path, clock=clock):
+            assert eventually(lambda: log.stat().st_size == 0)
+    finally:
+        holder.close()
 
 
 # --- randomised ------------------------------------------------------------------------------------
