@@ -81,11 +81,14 @@ def ranking(call: Call, question: str, documents: int) -> list[str]:
     offset: int | None = 0
     while offset is not None and offset <= 1000 and len(refs) < documents:
         page = call("search_context", {"queries": as_queries(question), "limit": 25, "offset": offset})
-        refs |= dict.fromkeys(r["ref"] for r in page["results"])
-        offset = page["next_offset"]
+        refs |= dict.fromkeys(r["ref"] for r in page.get("results", ()))
+        offset = page.get("next_offset")  # empty fields may be left out
     return list(refs)[:documents]
 
 
 def read_text(call: Call, ref: str) -> str:
     source = call("read_source", {"ref": ref, "lines": 400})
-    return "\n\n".join(f"{p['title']} (updated {p['updated']})\n{p['text']}" for p in source["parts"])
+    return "\n\n".join(
+        f"{p.get('title', '')} (updated {p.get('updated', 'unknown')})\n{p.get('text', '')}"
+        for p in source["parts"]
+    )

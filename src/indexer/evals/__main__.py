@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 
 from .access import SHARES, build_overlay, cases_for
-from .arms import ARMS
+from .arms import ARMS, variant
 from .claude import ClaudeCode
+from .compare import compare
 from .datasets import DatasetError, data_root, load
 from .judge import Judge, check_judge
 from .report import markdown, summarise
@@ -36,6 +37,14 @@ def _parser() -> argparse.ArgumentParser:
             "--index", type=Path, required=True, help="folder for indexes, outside the repository"
         )
         command.add_argument("--arms", nargs="+", choices=list(ARMS), default=["oneshot", "agent"])
+        command.add_argument(
+            "--variant",
+            type=variant,
+            action="append",
+            default=[],
+            metavar="NAME=ARM,SETTING=VALUE",
+            help="another arm with other search settings, such as agent+wide=agent,candidates=400",
+        )
     for command in (run, report):
         command.add_argument("--out", type=Path, required=True, help="run folder, outside the repository")
     run.add_argument("--questions", type=int, default=10)
@@ -60,6 +69,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--max-cost", type=float, help="stop starting cases once this session has spent this many dollars"
     )
+    versions = commands.add_parser("compare", help="two runs of the same questions on two product versions")
+    versions.add_argument("before", type=Path, help="run folder")
+    versions.add_argument("after", type=Path, help="run folder")
     check = commands.add_parser(
         "check-judge", parents=[shared], help="does the judge reject answers that are wrong on purpose?"
     )
@@ -74,6 +86,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx2").setLevel(logging.WARNING)
+    if args.command == "compare":
+        try:
+            print(compare(args.before, args.after))
+            return 0
+        except DatasetError as error:
+            print(error, file=sys.stderr)
+            return 2
     if args.dataset == "erb":
         options = {"background": None if args.full_corpus else args.background, "seed": args.seed}
     else:
@@ -87,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(check_judge(judge, choose_questions(dataset, "dev", args.questions)), indent=1))
             return 0
         overlay = build_overlay(dataset.docs, dataset.questions, args.seed)
-        arms = [ARMS[name] for name in args.arms]
+        arms = [ARMS[name] for name in args.arms] + args.variant
         from .product import Index
 
         index = Index(args.index, dataset, overlay)
@@ -107,7 +126,8 @@ def main(argv: list[str] | None = None) -> int:
             model,
             settings,
             split=args.split,
-            options=options | {"claude_code": model.version()},
+            options=options,
+            session={"claude_code": model.version()},
         )
         counts = runner.run(arms, cases)
     except (DatasetError, RunError) as error:

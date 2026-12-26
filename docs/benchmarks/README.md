@@ -31,6 +31,25 @@ Repeat the `run` command to resume. Finished cases are kept and failed ones are 
 
 Add `--extra local-models` to `uv sync` for the reranker and dense arms.
 
+### Other search settings
+
+`--variant agent+wide=agent,candidates=400` adds an arm that is the `agent` arm with other fields of `SearchConfig`. It can be repeated, and is compared with `agent` in the report.
+
+### Comparing two versions of the product
+
+Run the same command in a checkout of each version, with its own `--index` and `--out` folder. The benchmark code must be the same in both, so copy it into the older checkout:
+
+```
+git worktree add ../bench-before bench-before-review
+cd ../bench-before
+git checkout BRANCH_WITH_THE_BENCHMARK -- src/indexer/evals pyproject.toml uv.lock
+uv sync --extra evals
+```
+
+Then, in either checkout: `uv run python -m indexer.evals compare D:/bench/before D:/bench/after`
+
+It pairs the runs case by case. It refuses if anything but the product differs: questions, corpus, access, models, prompts or benchmark code. An index belongs to one version, and the runner refuses to use it with another.
+
 ### Measured on a laptop
 
 On 27 December 2026, with the processor 77 to 84% busy, Haiku 5.5 answering and Sonnet 5.6 judging:

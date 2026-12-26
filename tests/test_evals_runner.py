@@ -11,10 +11,11 @@ from evals_fakes import docs, question
 from mcp.server.mcpserver import Context, MCPServer
 
 from indexer.evals.access import Case, build_overlay, cases_for
-from indexer.evals.arms import ARMS, Arm
+from indexer.evals.arms import ARMS, Arm, variant
 from indexer.evals.claude import CallFailure, LimitReached, Reply, SetupFailure, ToolCall
-from indexer.evals.datasets import Dataset, item_id
-from indexer.evals.mcp_client import as_queries, caller, ranking, wait_until_ready
+from indexer.evals.compare import compare
+from indexer.evals.datasets import Dataset, DatasetError, item_id
+from indexer.evals.mcp_client import as_queries, caller, ranking, read_text, wait_until_ready
 from indexer.evals.report import markdown, summarise
 from indexer.evals.runner import Leaks, RunError, Runner, Settings, choose_questions
 
@@ -355,3 +356,35 @@ def test_a_handful_of_questions_decides_nothing(server, tmp_path):
     run = summarise(tmp_path, DATASET, "t")
     run["differences"]["agent - oneshot"] |= {"low": 1.0, "high": 1.0, "diff": 1.0}
     assert "too few questions" in markdown(run) and "| better |" not in markdown(run)
+
+
+def test_an_arm_can_set_search_settings():
+    arm = variant("agent+wide=agent,candidates=400,fusion=weighted,dense_weight=0.3")
+    assert (arm.name, arm.mode) == ("agent+wide", "agent")
+    assert arm.search == {"candidates": 400, "fusion": "weighted", "dense_weight": 0.3}
+    assert Arm(**json.loads(json.dumps(arm.to_json()))) == arm
+    for bad in ("agent=agent,candidates=4", "x=nothing,candidates=4", "x=agent", "../x=agent,candidates=4"):
+        with pytest.raises(ValueError):
+            variant(bad)
+
+
+def test_two_versions_are_compared_on_the_same_cases(server, tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    runner(server, old, FakeModel())[0].run([ARMS["agent"], ARMS["bm25"]], CASES)
+    runner(server, new, FakeModel())[0].run([ARMS["agent"]], CASES[:4])
+    assert "same product code" in compare(old, new)
+    manifest = json.loads((new / "manifest.json").read_text())
+    (new / "manifest.json").write_text(json.dumps(manifest | {"code": "other"}))
+    text = compare(old, new)
+    assert "same product code" not in text and "## agent" in text and "## bm25" not in text
+    assert "| score | 100.0 | 100.0 | 0.0 (" in text and "left out: 4" in text
+    assert "before, 0 after" in text and "It is so" not in text
+    (new / "manifest.json").write_text(json.dumps(manifest | {"judge": "another"}))
+    with pytest.raises(DatasetError, match="judge"):
+        compare(old, new)
+
+
+def test_replies_may_leave_out_empty_fields():
+    assert ranking(lambda name, arguments: {}, "q", 5) == []
+    assert ranking(lambda name, arguments: {"results": [{"ref": "a"}]}, "q", 5) == ["a"]
+    assert read_text(lambda name, arguments: {"parts": [{"text": "body"}]}, "a").endswith("body")

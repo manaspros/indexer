@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 LOCAL_RERANKER = "fastembed:Xenova/ms-marco-MiniLM-L-6-v2"
@@ -21,6 +24,9 @@ class Arm:
     extra_tools: bool = False  # get_entity and get_history
     # Approved company terms: not used, served by the tools, or given as plain text.
     terms: Literal["none", "tools", "text"] = "none"
+
+    # Fields of rank.SearchConfig that differ from their defaults.
+    search: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     @property
     def tools(self) -> tuple[str, ...]:
@@ -44,3 +50,20 @@ _ALL = (
     Arm("agent+terms-as-text", "agent", terms="text"),
 )
 ARMS = {arm.name: arm for arm in _ALL}
+
+
+def variant(text: str) -> Arm:
+    """An arm with other search settings, written as "agent+wide=agent,candidates=400"."""
+    name, _, rest = text.partition("=")
+    base, *settings = rest.split(",")
+    if base not in ARMS or name in ARMS or not re.fullmatch(r"[A-Za-z0-9.+_-]+", name) or not settings:
+        raise ValueError(f"{text!r} is not NEW_NAME=KNOWN_ARM,setting=value[,setting=value]")
+    return replace(ARMS[base], name=name, search=dict(_setting(s) for s in settings))
+
+
+def _setting(text: str) -> tuple[str, Any]:
+    key, _, value = text.partition("=")
+    try:
+        return key, json.loads(value)
+    except ValueError:
+        return key, value

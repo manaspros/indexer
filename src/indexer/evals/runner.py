@@ -178,12 +178,14 @@ class Runner:
         *,
         split: str = "dev",
         options: Mapping[str, Any] | None = None,
+        session: Mapping[str, Any] | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._dataset, self._overlay, self._out = dataset, overlay, out
         self._serve, self._settings, self._sleep = serve, settings, sleep
         self._model = _Metered(model, self._spend)
         self._split, self._options = split, dict(options or {})
+        self._session = dict(session or {})  # recorded, but may change when a run is resumed
         self._judge = Judge(self._model, settings.judge, dataset.prompts, settings.facts_together)
         self._questions = {q.id: q for q in dataset.questions}
         self._docs = {item_id(d.source, d.id): d for d in dataset.docs}
@@ -243,7 +245,7 @@ class Runner:
                     ]
                 ).encode()
             ).hexdigest(),
-            "code": _code_version(),
+            **_versions(),
             "notes": list(self._dataset.notes),
         }
         path = self._out / "manifest.json"
@@ -265,7 +267,8 @@ class Runner:
             {
                 "started": datetime.now(UTC).isoformat(timespec="seconds"),
                 "workers": self._settings.workers,
-                "commit": _git("rev-parse", "HEAD") or "unknown",
+                "commit": _commit(),
+                **self._session,
                 **describe(),
             }
         )
@@ -480,15 +483,24 @@ def _save(path: Path, data: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
-def _git(*args: str) -> str:
-    folder = Path(__file__).parents[1]
-    return subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True).stdout.strip()
+def _hash(files: Iterable[Path]) -> str:
+    texts = [f"{path.name}\0{path.read_text('utf-8')}" for path in sorted(files)]
+    return sha256("\0".join(texts).encode()).hexdigest()[:12]
 
 
-def _code_version() -> str:
-    """The product's own code, marked when changed since the commit. Other commits don't end a run."""
-    version = _git("rev-parse", "HEAD:./")[:12] or "unknown"
-    changed = _git("diff", "HEAD", "--", ".")
-    for name in _git("ls-files", "--others", "--exclude-standard", ".").splitlines():
-        changed += name + (Path(__file__).parents[1] / name).read_text("utf-8", errors="replace")
-    return f"{version}+{sha256(changed.encode()).hexdigest()[:8]}" if changed else version
+def _versions() -> dict[str, str]:
+    """Separate fingerprints of the product and of what measures it, uncommitted changes included."""
+    here = Path(__file__).parent
+    product = (p for p in here.parent.rglob("*.py") if here not in p.parents)
+    measuring = (p for p in here.glob("*.py") if p.name not in ("__main__.py", "report.py", "compare.py"))
+    return {
+        "code": _hash(p for p in product if p.name not in ("cli.py", "profiles.py")),
+        "evals_code": _hash(measuring),
+    }
+
+
+def _commit() -> str:
+    """Such as "bench-before-review" or "a586f09-dirty"."""
+    command = ["git", "describe", "--tags", "--always", "--dirty"]
+    done = subprocess.run(command, cwd=Path(__file__).parent, capture_output=True, text=True)
+    return done.stdout.strip() or "unknown"

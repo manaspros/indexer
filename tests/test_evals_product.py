@@ -7,11 +7,11 @@ import pytest
 from evals_fakes import docs, question
 
 from indexer.evals.access import build_overlay, cases_for
-from indexer.evals.arms import ARMS, Arm
+from indexer.evals.arms import ARMS, Arm, variant
 from indexer.evals.claude import CallFailure
 from indexer.evals.datasets import Dataset, DatasetError, Doc, item_id
 from indexer.evals.mcp_client import caller, ranking, read_text
-from indexer.evals.product import Index
+from indexer.evals.product import Index, _open
 from indexer.evals.report import summarise
 from indexer.evals.runner import Runner, Settings
 
@@ -108,3 +108,15 @@ def test_an_index_folder_inside_a_repository_is_refused(tmp_path):
     (tmp_path / ".git").mkdir()
     with pytest.raises(DatasetError, match="repository"):
         Index(tmp_path / "index", DATASET, OVERLAY).build(ARMS["bm25"])
+
+
+def test_an_arms_search_settings_reach_the_search(index):
+    home = index.home(ARMS["bm25"])
+    index.build(ARMS["bm25"])
+    app = _open(home, variant("deep=bm25,candidates=321"))
+    try:
+        assert app.searcher.config.candidates == 321
+    finally:
+        app.close()
+    with pytest.raises(TypeError, match="no_such_setting"):
+        _open(home, variant("odd=bm25,no_such_setting=1")).close()

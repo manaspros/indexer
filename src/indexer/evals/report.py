@@ -303,10 +303,11 @@ def markdown(run: Row) -> str:
             + ", ".join(f"{n} {c}" for n, c in missing.items())
             + ". Failures are not counted as wrong."
         )
+    commit = run["sessions"][-1].get("commit", "unknown")
     parts.append(
         f"Dataset {run['dataset']}, {run['split']} questions, {run['documents']:,} documents in "
         f"{run['containers']:,} containers. Answers by `{run['model']}`, judged by `{run['judge']}`. "
-        f"Code `{run['code']}`. Brackets are 95% intervals over questions."
+        f"Code `{run['code']}`, commit `{commit}`. Brackets are 95% intervals over questions."
     )
 
     if answering:

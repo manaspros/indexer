@@ -71,7 +71,9 @@ def _fastembed(name: str) -> str:
 def _open(home: Path, arm: Arm, port: int = 8765) -> App:
     config = replace(Config.create(home), port=port, extra_tools=arm.extra_tools, calls_per_minute=100_000)
     glossary = load_terms(home / "bench-terms.json") if arm.terms == "tools" else None
-    return build(config, embedder(arm.embedder), reranker(arm.reranker), glossary, NEVER_STALE, NEVER_STALE)
+    app = build(config, embedder(arm.embedder), reranker(arm.reranker), glossary, NEVER_STALE, NEVER_STALE)
+    app.searcher.config = replace(app.searcher.config, **arm.search)
+    return app
 
 
 def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:

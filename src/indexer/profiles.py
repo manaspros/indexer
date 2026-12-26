@@ -520,6 +520,7 @@ def measured(profile: Profile, runs: Sequence[dict[str, Any]]) -> list[Quality]:
                 and config["mode"] == "agent"
                 and config["terms"] == "none"
                 and not config["extra_tools"]
+                and not config.get("search")
                 and (not profile.planner or run["model"].endswith(profile.planner.replace(".", "-")))
             )
             if same and score and score["questions"] >= MIN_QUESTIONS and not arm["missing"]:
