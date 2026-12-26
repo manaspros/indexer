@@ -13,6 +13,7 @@ from indexer.connectors.slack import (
     plain_text,
     show_channels,
 )
+from indexer.knowledge import extract_refs
 
 DAY = timedelta(days=1)
 
@@ -27,7 +28,7 @@ def slack():
 
 def synced(slack, **options):
     connector, mirror = slack.connector(**options), Mirror()
-    mirror.run(connector.sync(None))
+    mirror.run(connector.sync(None, mirror.incarnation))
     return connector, mirror
 
 
@@ -204,7 +205,7 @@ def test_backfill_is_newest_first_across_channels(slack):
     for cid in ("CPUB", "CPRIV"):
         for days in (1, 30, 80, 100, 300, 500):
             slack.post(cid, f"{cid} {days}", ago=days * DAY)
-    batches = list(slack.connector().sync(None))
+    batches = list(slack.connector().sync(None, lambda container: 1))
     ages = [[(NOW - i.created_at).days for i in b.items] for b in batches if b.items]
     first_old = next(n for n, page in enumerate(ages) if min(page) >= 90)
     assert not [page for page in ages[first_old:] if min(page) < 90]
@@ -214,7 +215,7 @@ def test_backfill_is_newest_first_across_channels(slack):
 def test_containers_come_before_their_items(slack):
     slack.post("CPUB", "a")
     seen = set()
-    for batch in slack.connector().sync(None):
+    for batch in slack.connector().sync(None, lambda container: 1):
         seen |= {c.id for c in batch.containers}
         assert {i.container_id for i in batch.items} <= seen
 
@@ -224,12 +225,12 @@ def test_interrupted_backfill_resumes_without_starting_over(slack):
     for n in range(40):
         slack.post("CPUB", f"m{n:02}", ago=timedelta(hours=n + 1))
     mirror = Mirror()
-    for batch in slack.connector().sync(None):
+    for batch in slack.connector().sync(None, mirror.incarnation):
         mirror.apply(batch)
         if len(mirror.items) >= 20:
             break
     slack.calls.clear()
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert len(mirror.items) == 40
     assert slack.calls["conversations.history"] <= 5
 
@@ -240,7 +241,7 @@ def test_a_budget_ends_a_long_backfill_and_the_next_call_continues(slack):
         slack.post("CPUB", f"m{n}", ago=timedelta(hours=n + 1))
     mirror, calls = Mirror(), 0
     while len(mirror.items) < 150:
-        mirror.run(slack.connector(budget=timedelta(minutes=1)).sync(mirror.cursor))
+        mirror.run(slack.connector(budget=timedelta(minutes=1)).sync(mirror.cursor, mirror.incarnation))
         calls += 1
         assert calls < 20
     assert calls > 1
@@ -256,7 +257,7 @@ def test_poll_finds_new_edited_deleted_and_late_replies(slack):
     del slack.messages["CPUB"][gone]
     slack.post("CPUB", "new", ago=timedelta(minutes=1))
     slack.post("CPUB", "late reply", thread=root, ago=timedelta(minutes=1))
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert mirror.bodies() == ["after", "late reply", "new", "root"]
 
 
@@ -266,11 +267,11 @@ def test_interrupted_poll_leaves_no_gap(slack):
     slack.page = 3
     for n in range(12):
         slack.post("CPUB", f"n{n:02}", ago=timedelta(hours=n + 1))
-    for batch in slack.connector().sync(mirror.cursor):
+    for batch in slack.connector().sync(mirror.cursor, mirror.incarnation):
         mirror.apply(batch)
         if batch.items:
             break
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert len(mirror.items) == 12
 
 
@@ -282,10 +283,10 @@ def test_rereading_finds_old_deletions_and_edited_replies(slack):
     del slack.messages["CPUB"][gone]
     slack.messages["CPUB"][reply]["text"] = "final"
     slack.now += timedelta(hours=1)
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert "gone" in mirror.bodies()        # not due yet
     slack.now += DAY
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert mirror.bodies() == ["final", "root"]
 
 
@@ -294,31 +295,66 @@ def test_channel_that_left_and_returned_is_read_again(slack):
     connector, mirror = synced(slack)
     slack.members["CPRIV"].remove("UBOT")
     slack.now += timedelta(minutes=20)
-    mirror.run(connector.sync(mirror.cursor))
+    mirror.run(connector.sync(mirror.cursor, mirror.incarnation))
     assert mirror.bodies() == [] and "CPRIV" not in json.loads(mirror.cursor)
     slack.members["CPRIV"].append("UBOT")
     slack.now += timedelta(minutes=20)
-    mirror.run(connector.sync(mirror.cursor))
+    mirror.run(connector.sync(mirror.cursor, mirror.incarnation))
     assert mirror.bodies() == ["deal"]
 
 
-def test_return_between_two_syncs_is_read_again_when_access_removed_it(slack):
+def test_return_between_two_syncs_in_other_processes_is_read_again(slack):
     slack.post("CPRIV", "deal", ago=10 * DAY)
-    connector, mirror = synced(slack)
+    _, mirror = synced(slack)
     slack.members["CPRIV"].remove("UBOT")
     slack.now += timedelta(minutes=1)
-    mirror.run(connector.access(sweep=False))
+    mirror.run(slack.connector().access(sweep=False))
     slack.members["CPRIV"].append("UBOT")
     slack.now += timedelta(minutes=1)
-    mirror.run(connector.sync(mirror.cursor))
+    mirror.run(slack.connector().access(sweep=False))
+    assert mirror.bodies() == []
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert mirror.bodies() == ["deal"]
+
+
+def test_access_is_not_held_up_by_a_sync_that_waits_for_a_rate_limit(slack):
+    slack.post("CPUB", "hello")
+    slack.limit_once = {"conversations.history"}
+    waiting, go_on = threading.Event(), threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        assert go_on.wait(20)
+        slack.sleep(seconds)
+
+    connector, mirror, done = slack.connector(sleep=sleep), Mirror(), []
+    thread = threading.Thread(
+        target=lambda: done.extend(mirror.run(connector.sync(None, mirror.incarnation))), daemon=True)
+    thread.start()
+    assert waiting.wait(20)
+    slack.members["CPRIV"].remove("UASHA")
+    slack.now += timedelta(seconds=1)
+    mirror.run(connector.access(sweep=False))       # finishes while sync still waits
+    assert not go_on.is_set() and mirror.readers("CPRIV") == set()
+    go_on.set()
+    thread.join(20)
+    assert mirror.bodies() == ["hello"] and done[-1].cursor and mirror.readers("CPRIV") == set()
+
+
+def test_links_in_messages_become_references(slack):
+    slack.post("CPUB", "see <https://github.com/acme/billing/pull/123|the fix>, "
+                       "<https://linear.app/acme/issue/ENG-7/slow> and "
+                       "<https://other.slack.com/archives/C9/p1712345678000100?thread_ts=1.2&amp;cid=C9>")
+    refs = {(r.basis, r.key.lower()) for i in synced(slack)[1].items.values() for r in extract_refs(i)}
+    assert {k for basis, k in refs if basis == "stated"} >= {
+        "acme/billing#123", "eng-7", "https://other.slack.com/archives/c9/p1712345678000100"}
 
 
 def test_sync_itself_notices_a_conversion_and_a_rename(slack):
     _, mirror = synced(slack)
     slack.channels["CPUB"] |= {"is_private": True, "name": "payments-core"}
     slack.now += timedelta(minutes=1)
-    mirror.run(slack.connector().sync(mirror.cursor))
+    mirror.run(slack.connector().sync(mirror.cursor, mirror.incarnation))
     assert mirror.readers("CPUB") == {"UASHA", "UGUS"}
     assert mirror.containers["slack:channel:CPUB"].name == "#payments-core"
 
@@ -412,7 +448,7 @@ def test_channel_id_change_moves_the_channel_and_rereads_it(slack):
     mirror.run(connector.on_event(event(
         {"type": "channel_id_changed", "old_channel_id": "CPRIV", "new_channel_id": "CNEW"})))
     assert "slack:channel:CPRIV" not in mirror.containers and mirror.readers("CNEW") == {"UASHA"}
-    mirror.run(connector.sync(mirror.cursor))
+    mirror.run(connector.sync(mirror.cursor, mirror.incarnation))
     assert [i.container_id for i in mirror.items.values()] == ["slack:channel:CNEW"]
 
 
@@ -498,7 +534,7 @@ def test_a_dropped_connection_is_reopened_but_a_bad_token_is_reported(slack):
 def test_errors_and_manifest_reveal_and_request_no_more_than_needed(slack):
     slack.fail["auth.test"] = "invalid_auth"
     with pytest.raises(SlackError) as error:
-        list(slack.connector().sync(None))
+        list(slack.connector().sync(None, lambda container: 1))
     assert "xoxb" not in str(error.value)
     manifest = json.loads(files("indexer.connectors").joinpath("slack_manifest.json").read_text())
     assert set(manifest["oauth_config"]["scopes"]) == {"bot"}

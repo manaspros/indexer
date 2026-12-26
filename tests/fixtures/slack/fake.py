@@ -136,10 +136,10 @@ class FakeSlack:
         self.waited += seconds
         self.now += timedelta(seconds=seconds)
 
-    def connector(self, **options):
+    def connector(self, sleep=None, **options):
         return SlackConnector("xoxb", httpx.Client(transport=httpx.MockTransport(self.handle)),
                               app_token="xapp", now=lambda: self.now, clock=lambda: self.now.timestamp(),
-                              sleep=self.sleep, connect=lambda url: self.sockets.pop(0), **options)
+                              sleep=sleep or self.sleep, connect=lambda url: self.sockets.pop(0), **options)
 
 
 class FakeSocket:
@@ -173,6 +173,7 @@ class Mirror:
 
     def __init__(self):
         self.containers, self.items, self.people, self.seen, self.cursor = {}, {}, {}, {}, None
+        self.lives = Counter()
 
     def apply(self, batch):
         at = batch.observed_at
@@ -187,6 +188,7 @@ class Mirror:
             self.people[p.id] = p
         for c in batch.containers:
             if at >= self.seen.get(c.id, at):
+                self.lives[c.id] += c.id not in self.containers
                 self.containers[c.id], self.seen[c.id] = c, at
         for item in batch.items:
             if item.container_id in self.containers and at >= self.seen.get(item.id, at):
@@ -205,11 +207,16 @@ class Mirror:
         if batch.cursor is not None:
             self.cursor = batch.cursor
 
+    def incarnation(self, cid):
+        return self.lives[cid] if cid in self.containers else None
+
     def run(self, batches):
-        batches = list(batches)
-        for b in batches:
-            self.apply(b)
-        return batches
+        """Apply each batch before asking for the next, as sync.py does."""
+        done = []
+        for batch in batches:
+            self.apply(batch)
+            done.append(batch)
+        return done
 
     def readers(self, cid):
         container = self.containers.get(f"slack:channel:{cid}")

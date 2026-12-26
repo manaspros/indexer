@@ -344,10 +344,11 @@ class SlackConnector:
         self._budget, self._poll_every, self._now, self._connect = budget, poll_every, now, connect
         self.team = self.bot_user = ""
         self.base_url: str | None = None
+        # sync, access and listen share this state from their own threads. Never wait or call Slack inside.
+        self._lock = threading.Lock()
         self._users: dict[str, Json] = {}
         self._unsent: dict[str, Principal] = {}     # people met outside the user list
         self._channels: dict[str, Json] = {}        # last seen, for channels the bot is in
-        self._lost: set[str] = set()                # removed since the last sync: read again if they return
         self._announced: set[str] = set()           # containers sent by this process
         self._events_done: OrderedDict[str, None] = OrderedDict()
 
@@ -368,22 +369,28 @@ class SlackConnector:
     def _list_channels(self) -> dict[str, Json]:
         found = {c["id"]: c for page in self.api.pages("users.conversations", types=self._types, limit=200,
                                                        exclude_archived="false") for c in page["channels"]}
-        self._lost |= self._channels.keys() - found.keys()
-        self._channels = found
-        return found
+        with self._lock:
+            self._channels = found
+            self._announced &= found.keys()
+        return dict(found)
 
     def current_channels(self) -> frozenset[str]:
         """Slack ids of the channels the bot was in when last listed."""
-        return frozenset(self._channels)
+        with self._lock:
+            return frozenset(self._channels)
 
     def _user(self, user: str) -> Json:
-        if user not in self._users:
+        known = self._users.get(user)
+        if known is None:
             try:
-                self._users[user] = self.api.call("users.info", user=user)["user"]
-                self._unsent[user] = principal(self._users[user], self.team)
+                known = self.api.call("users.info", user=user)["user"]
             except SlackError:
-                self._users[user] = {"id": user}
-        return self._users[user]
+                known = {"id": user}
+            with self._lock:
+                self._users[user] = known
+                if "team_id" in known:
+                    self._unsent[user] = principal(known, self.team)
+        return known
 
     def user_name(self, user: str) -> str:
         return display_name(self._user(user))
@@ -391,8 +398,9 @@ class SlackConnector:
     def container(self, channel: Json, observed: datetime, *, without: str | None = None) -> Container:
         """The channel with its current readers. If a private channel's members cannot be read, nobody."""
         cid = channel["id"]
-        self._channels[cid] = channel
-        self._announced.add(cid)
+        with self._lock:
+            self._channels[cid] = channel
+            self._announced.add(cid)
         try:
             members = {m for page in self.api.pages("conversations.members", channel=cid, limit=200)
                        for m in page["members"]} - {without}
@@ -417,8 +425,9 @@ class SlackConnector:
 
     def _batch(self, observed: datetime, **parts: Any) -> SyncBatch:
         batch = SyncBatch("slack", observed, **parts)
-        while self._unsent:
-            batch.principals.append(self._unsent.popitem()[1])
+        with self._lock:
+            batch.principals += self._unsent.values()
+            self._unsent.clear()
         return batch
 
     def _read_page(self, channel: str, latest: str, oldest: str, threads_since: str = "0",
@@ -463,26 +472,33 @@ class SlackConnector:
 
     # ports.Connector
 
-    def sync(self, cursor: str | None) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
         """Cursor per channel: `hi` newest message polled, `lo` how far down this pass has read ("0" when
-        finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it."""
+        finished), `polled` and `finished` epoch seconds, `about` the facts that decide who may read it,
+        `inc` the store's incarnation of the container that this progress belongs to."""
         started = self._now()
         state: dict[str, Json] = json.loads(cursor) if cursor else {}
         yield from self._start()
         observed = self._now()
-        lost, self._lost = self._lost, set()
         channels = self._list_channels()
-        for cid in [c for c in state if c in lost or c not in channels]:
+        for cid in [c for c, s in state.items()
+                    if c not in channels or s["inc"] != incarnation(channel_id(c))]:
             del state[cid]
         yield self._batch(observed, all_containers=frozenset(map(channel_id, channels)),
                           cursor=json.dumps(state))
         for cid, channel in channels.items():
             about = [channel_kind(channel), channel.get("name"), bool(channel.get("is_ext_shared"))]
-            if state.get(cid, {}).get("about") != about:
-                top = time_ts(self._now())
-                state.setdefault(cid, {"hi": top, "lo": top, "polled": float(top)})["about"] = about
-                yield self._batch(observed, containers=[self.container(channel, observed)],
-                                  cursor=json.dumps(state))
+            if state.get(cid, {}).get("about") == about:
+                continue
+            yield self._batch(observed, containers=[self.container(channel, observed)])
+            stored = incarnation(channel_id(cid))
+            if stored is None:      # not accepted, for example because it was just removed again
+                state.pop(cid, None)
+                continue
+            top = time_ts(self._now())
+            if state.get(cid, {}).get("inc") != stored:
+                state[cid] = {"hi": top, "lo": top, "polled": float(top), "inc": stored}
+            state[cid]["about"] = about
 
         failed: set[str] = set()
         for cid, s in state.items():
@@ -551,14 +567,15 @@ class SlackConnector:
             if self._now() - listed > RELIST_AFTER:
                 listed = self._now()
                 self._list_channels()
-            if cid in self._channels:
-                yield self._batch(listed, containers=[self.container(self._channels[cid], listed)])
+            channel = self._channels.get(cid)
+            if channel:
+                yield self._batch(listed, containers=[self.container(channel, listed)])
         if not sweep:
             return
         failed: set[str] = set()
         started = self._now()
         oldest = time_ts(started - SWEEP_WINDOW)
-        for cid in list(self._channels):
+        for cid in self.current_channels():
             bottom = time_ts(self._now())
             while bottom != oldest and self._now() - started < self._budget:
                 try:
@@ -640,7 +657,8 @@ class SlackConnector:
         user = event.get("user") or {}
         known = self._users.get(user.get("id"), {})
         if user.get("id") and user.get("updated", 0) >= known.get("updated", 0):
-            self._users[user["id"]] = user
+            with self._lock:
+                self._users[user["id"]] = user
             observed = ts_time(event["event_ts"]) if event.get("event_ts") else self._now()
             yield self._batch(observed, principals=[principal(user, self.team)])
 
@@ -670,9 +688,9 @@ class SlackConnector:
         return self._batch(max(observed, self._now()), deleted_items=gone)
 
     def _removed(self, channel: str) -> SyncBatch:
-        self._channels.pop(channel, None)
-        self._announced.discard(channel)
-        self._lost.add(channel)
+        with self._lock:
+            self._channels.pop(channel, None)
+            self._announced.discard(channel)
         return self._batch(self._now(), deleted_containers=[channel_id(channel)])
 
     def _refresh(self, channel: str, *, without: str | None = None, private: bool = False,
@@ -686,7 +704,8 @@ class SlackConnector:
                 yield self._removed(channel)
                 return
             known = self._channels.get(channel, {})
-            self._announced.discard(channel)
+            with self._lock:
+                self._announced.discard(channel)
             yield self._batch(observed, containers=[Container(
                 channel_id(channel), "slack", channel_kind(known), f"#{known.get('name') or channel}",
                 Acl("restricted", frozenset(), observed, complete=False))])

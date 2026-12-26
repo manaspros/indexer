@@ -74,7 +74,7 @@ def test_first_sync_after_an_import_removes_what_slack_no_longer_has(export):
     connector, mirror = slack.connector(), Mirror()
     mirror.run(SlackExport(export, live=connector).batches())
     assert mirror.bodies() == ["secret deal"]
-    mirror.run(connector.sync(None))
+    mirror.run(connector.sync(None, mirror.incarnation))
     assert mirror.bodies() == []
 
 
