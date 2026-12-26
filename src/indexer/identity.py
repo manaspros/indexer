@@ -1,0 +1,168 @@
+"""Decide which source accounts belong to one person.
+
+Accounts are joined only by a verified email or by an administrator, never by name. When an email may
+have changed hands, nobody is joined by it and an administrator has to decide:
+  - two accounts of one source have held it, at any time;
+  - a deactivated account holds it. Joins made before the deactivation stay; new ones are refused.
+
+A person id is "person:" plus the id of one of their accounts, and always means "whoever owns that
+account now". So a token issued before two accounts were joined, or separated, keeps the right meaning.
+"""
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable
+
+_PREFIX = "person:"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS email_holders(
+    email TEXT, source TEXT, principal_id TEXT, PRIMARY KEY(email, principal_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS email_joins(principal_id TEXT PRIMARY KEY, email TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS email_joins_email ON email_joins(email);
+CREATE TABLE IF NOT EXISTS admin_links(a TEXT, b TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS admin_links_b ON admin_links(b);
+CREATE TABLE IF NOT EXISTS person_principals(
+    seq INTEGER PRIMARY KEY, principal_id TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS person_principals_person ON person_principals(person_id);
+"""
+
+
+def create(db: sqlite3.Connection) -> None:
+    for statement in _SCHEMA.split(";"):
+        db.execute(statement)
+
+
+def person_of(db: sqlite3.Connection, principal_id: str) -> str | None:
+    row = db.execute(
+        "SELECT person_id FROM person_principals WHERE principal_id = ?", (principal_id,)).fetchone()
+    return row[0] if row else None
+
+
+def principals_of(db: sqlite3.Connection, person_id: str) -> set[str]:
+    """Every account of the person, active or not. Empty for an unknown person."""
+    if not person_id.startswith(_PREFIX):
+        return set()
+    current = person_of(db, person_id.removeprefix(_PREFIX))
+    return _column(db, "SELECT principal_id FROM person_principals WHERE person_id = ?", current)
+
+
+def person_by_email(db: sqlite3.Connection, email: str) -> str | None:
+    """The one person whose active account holds this verified email, or None if that is not certain."""
+    normal = _normal(email)
+    rows = db.execute(
+        "SELECT pp.person_id, p.email FROM email_holders h JOIN principals p ON p.id = h.principal_id"
+        " JOIN person_principals pp ON pp.principal_id = p.id"
+        " WHERE h.email = ? AND p.active AND p.email_verified", (normal,))
+    people = {person_id for person_id, current in rows if _normal(current) == normal}
+    return people.pop() if len(people) == 1 else None
+
+
+def link(db: sqlite3.Connection, a: str, b: str) -> bool:
+    """An administrator states that two accounts are one person. True if this was new."""
+    for principal_id in (a, b):
+        if person_of(db, principal_id) is None:
+            raise ValueError(f"not a known user account: {principal_id}")
+    added = db.execute("INSERT OR IGNORE INTO admin_links VALUES (?, ?)", sorted((a, b))).rowcount > 0
+    _regroup(db, {a, b})
+    return added
+
+
+def unlink(db: sqlite3.Connection, a: str, b: str) -> bool:
+    """Undo link(). Accounts that also share a verified email stay joined."""
+    removed = db.execute("DELETE FROM admin_links WHERE a = ? AND b = ?", sorted((a, b))).rowcount > 0
+    _regroup(db, {a, b})
+    return removed
+
+
+def refresh(db: sqlite3.Connection, principal_ids: Iterable[str]) -> bool:
+    """Recompute people after these rows of `principals` changed. True if anyone's accounts changed."""
+    touched = set(principal_ids)
+    emails: set[str] = set()
+    for principal_id in touched:
+        row = db.execute("SELECT source, kind, email, email_verified, active FROM principals WHERE id = ?",
+                         (principal_id,)).fetchone()
+        emails |= _column(db, "SELECT email FROM email_joins WHERE principal_id = ?", principal_id)
+        if row is None:
+            continue
+        source, kind, email, verified, active = row
+        email = _normal(email)
+        if email and kind == "user" and (verified or not active):
+            db.execute("INSERT OR IGNORE INTO email_holders VALUES (?, ?, ?)", (email, source, principal_id))
+        # Also emails held before: a deactivation can block joins on them.
+        emails |= _column(db, "SELECT email FROM email_holders WHERE principal_id = ?", principal_id)
+
+    for email in emails:
+        before = _column(db, "SELECT principal_id FROM email_joins WHERE email = ?", email)
+        after = _joined_by(db, email, before)
+        db.executemany("DELETE FROM email_joins WHERE principal_id = ?", [(p,) for p in before - after])
+        db.executemany("INSERT OR REPLACE INTO email_joins VALUES (?, ?)",
+                       [(p, email) for p in after - before])
+        touched |= before ^ after
+    return _regroup(db, touched)
+
+
+def _joined_by(db: sqlite3.Connection, email: str, already_joined: set[str]) -> set[str]:
+    holders = db.execute(
+        "SELECT p.id, p.source, p.kind, p.email, p.email_verified, p.active"
+        " FROM email_holders h JOIN principals p ON p.id = h.principal_id WHERE h.email = ?",
+        (email,)).fetchall()
+    sources = [source for _, source, *_ in holders]
+    if len(set(sources)) < len(sources):
+        return set()
+    verified = {id for id, _, kind, current, ok, _ in holders
+                if kind == "user" and ok and _normal(current) == email}
+    # Some sources drop the email of a deactivated account, so a missing one still counts as held.
+    if any(not active and _normal(current) in (email, None) for *_, current, _, active in holders):
+        return verified & already_joined
+    return verified
+
+
+def _regroup(db: sqlite3.Connection, principal_ids: set[str]) -> bool:
+    todo = set(principal_ids)
+    for principal_id in principal_ids:
+        todo |= _column(db, "SELECT principal_id FROM person_principals WHERE person_id = ?",
+                        person_of(db, principal_id))
+    changed = False
+    while todo:
+        group = _connected(db, todo.pop())
+        todo -= group
+        users = {p for p in group
+                 if db.execute("SELECT 1 FROM principals WHERE id = ? AND kind = 'user'", (p,)).fetchone()}
+        for other in group - users:
+            changed |= db.execute("DELETE FROM person_principals WHERE principal_id = ?",
+                                  (other,)).rowcount > 0
+        for user in sorted(users):
+            db.execute("INSERT OR IGNORE INTO person_principals(principal_id, person_id) VALUES (?, '')",
+                       (user,))
+        first_seen = {p: db.execute("SELECT seq FROM person_principals WHERE principal_id = ?",
+                                    (p,)).fetchone()[0] for p in users}
+        if users:
+            person_id = _PREFIX + min(users, key=first_seen.__getitem__)
+            for user in users:
+                changed |= db.execute(
+                    "UPDATE person_principals SET person_id = ?1 WHERE principal_id = ?2 AND person_id != ?1",
+                    (person_id, user)).rowcount > 0
+    return changed
+
+
+def _connected(db: sqlite3.Connection, start: str) -> set[str]:
+    seen, queue = {start}, [start]
+    while queue:
+        near = _column(
+            db,
+            "SELECT b FROM admin_links WHERE a = ?1 UNION SELECT a FROM admin_links WHERE b = ?1"
+            " UNION SELECT other.principal_id FROM email_joins mine"
+            " JOIN email_joins other ON other.email = mine.email WHERE mine.principal_id = ?1",
+            queue.pop())
+        queue.extend(near - seen)
+        seen |= near
+    return seen
+
+
+def _normal(email: str | None) -> str | None:
+    return (email or "").strip().casefold() or None
+
+
+def _column(db: sqlite3.Connection, sql: str, value: str | None) -> set[str]:
+    return {row[0] for row in db.execute(sql, (value,))}
