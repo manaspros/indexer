@@ -12,6 +12,7 @@ account now". So a token issued before two accounts were joined, or separated, k
 from __future__ import annotations
 
 import sqlite3
+import string
 import uuid
 from collections.abc import Iterable
 
@@ -19,6 +20,7 @@ from .models import Person
 
 LOCAL_SOURCE = "indexer"
 _PREFIX = "person:"
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS email_holders(
@@ -31,6 +33,9 @@ CREATE INDEX IF NOT EXISTS admin_links_b ON admin_links(b);
 CREATE TABLE IF NOT EXISTS admin_separated(principal_id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS person_principals(
     seq INTEGER PRIMARY KEY, principal_id TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL);
+-- People named after an account whose source was forgotten, and one of the accounts they have left.
+CREATE TABLE IF NOT EXISTS person_aliases(
+    person_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS person_principals_person ON person_principals(person_id);
 """
 
@@ -49,9 +54,7 @@ def person_of(db: sqlite3.Connection, principal_id: str) -> str | None:
 
 def principals_of(db: sqlite3.Connection, person_id: str) -> set[str]:
     """Every account of the person, active or not. Empty for an unknown person."""
-    if not person_id.startswith(_PREFIX):
-        return set()
-    current = person_of(db, person_id.removeprefix(_PREFIX))
+    current = person_of(db, _named_after(db, person_id))
     return _column(db, "SELECT principal_id FROM person_principals WHERE person_id = ?", current)
 
 
@@ -77,6 +80,11 @@ def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
         raise ValueError("an email is needed")
     if existing := person_for_email(db, email):
         return existing
+    for principal_id, known in db.execute(
+        "SELECT id, email FROM principals WHERE source = ?", (LOCAL_SOURCE,)
+    ).fetchall():
+        if _normal(known) == _normal(email):
+            return person_of(db, principal_id) or ""
     principal_id = f"{LOCAL_SOURCE}:user:{uuid.uuid4().hex}"
     db.execute(
         "INSERT INTO principals"
@@ -89,13 +97,16 @@ def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
 
 
 def link(db: sqlite3.Connection, person_id: str, principal_id: str) -> bool:
-    """An administrator states that this account is this person's. True if that changed anything."""
+    """An administrator states that this account is this person's. True if that changed anything.
+
+    Accounts joined to either one come along. An account taken away earlier with unlink() is joined by this
+    link alone, never again by its email.
+    """
     anchor = _anchor(db, person_id)
     if person_of(db, principal_id) is None:
         raise ValueError(f"not a known user account: {principal_id}")
     if anchor != principal_id:
         db.execute("INSERT OR IGNORE INTO admin_links VALUES (?, ?)", sorted((anchor, principal_id)))
-    db.execute("DELETE FROM admin_separated WHERE principal_id = ?", (principal_id,))
     return refresh(db, [anchor, principal_id])
 
 
@@ -126,10 +137,43 @@ def people(db: sqlite3.Connection) -> list[Person]:
 
 
 def _anchor(db: sqlite3.Connection, person_id: str) -> str:
-    principal_id = person_id.removeprefix(_PREFIX)
-    if not person_id.startswith(_PREFIX) or person_of(db, principal_id) is None:
+    principal_id = _named_after(db, person_id)
+    if person_of(db, principal_id) is None:
         raise ValueError(f"unknown person: {person_id}")
     return principal_id
+
+
+def _named_after(db: sqlite3.Connection, person_id: str) -> str:
+    """The account a person id stands for. It may no longer exist."""
+    principal_id = person_id.removeprefix(_PREFIX) if person_id.startswith(_PREFIX) else ""
+    if person_of(db, principal_id) is None:
+        row = db.execute(
+            "SELECT principal_id FROM person_aliases WHERE person_id = ?", (person_id,)
+        ).fetchone()
+        return row[0] if row else principal_id
+    return principal_id
+
+
+def forget(db: sqlite3.Connection, source: str, principal_ids: set[str]) -> None:
+    """Drop these accounts, all of one source. Their people keep the accounts they have elsewhere."""
+    left: set[str] = set()
+    for principal_id in principal_ids:
+        names = {_PREFIX + principal_id} | _column(
+            db, "SELECT person_id FROM person_aliases WHERE principal_id = ?", principal_id
+        )
+        others = sorted(principals_of(db, _PREFIX + principal_id) - principal_ids)
+        left.update(others)
+        db.execute("DELETE FROM person_aliases WHERE principal_id = ?", (principal_id,))
+        if others:
+            db.executemany(
+                "INSERT OR REPLACE INTO person_aliases VALUES (?, ?)", [(name, others[0]) for name in names]
+            )
+    for principal_id in principal_ids:
+        db.execute("DELETE FROM admin_links WHERE a = ?1 OR b = ?1", (principal_id,))
+        for table in ("email_joins", "admin_separated", "person_principals"):
+            db.execute(f"DELETE FROM {table} WHERE principal_id = ?", (principal_id,))
+    db.execute("DELETE FROM email_holders WHERE source = ?", (source,))
+    _regroup(db, left)
 
 
 def refresh(db: sqlite3.Connection, principal_ids: Iterable[str]) -> bool:
@@ -237,7 +281,8 @@ def _connected(db: sqlite3.Connection, start: str) -> set[str]:
 
 
 def _normal(email: str | None) -> str | None:
-    return (email or "").strip().casefold() or None
+    """Only ASCII letters are folded: Unicode folding makes different addresses, such as ß and ss, equal."""
+    return (email or "").strip().translate(_ASCII_LOWER) or None
 
 
 def _column(db: sqlite3.Connection, sql: str, value: str | None) -> set[str]:

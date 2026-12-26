@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import sqlite3
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
 from pathlib import Path
@@ -37,6 +39,11 @@ from .models import (
 from .ports import ChunkIndex, RefExtractor
 
 log = logging.getLogger(__name__)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_SCAN_MEMORY = 24 * 3600.0
+
+# after, before, thread_id, include_replies, id_prefix of a Scan
+_Window = tuple[float, float, str | None, bool, str]
 
 # Times are UTC epoch seconds. `observed_at` is when the source was read; older data never overrides newer.
 _SCHEMA = """
@@ -83,7 +90,18 @@ CREATE TABLE IF NOT EXISTS chunks(
 CREATE INDEX IF NOT EXISTS chunks_item ON chunks(item_id);
 CREATE INDEX IF NOT EXISTS chunks_container ON chunks(container_id);
 -- What was deleted and when, so that older data cannot bring it back. Ids only.
-CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, observed_at REAL NOT NULL) WITHOUT ROWID;
+-- moved_to: the item was not deleted but seen in this container, which we did not know.
+CREATE TABLE IF NOT EXISTS tombstones(
+    id TEXT PRIMARY KEY, observed_at REAL NOT NULL, moved_to TEXT) WITHOUT ROWID;
+
+-- Recent complete listings, and the ids they had that were not stored yet. An item read before such a
+-- listing but applied after it was deleted in between, unless the listing had it.
+CREATE TABLE IF NOT EXISTS scans(
+    id INTEGER PRIMARY KEY, container_id TEXT NOT NULL, observed_at REAL NOT NULL, after REAL NOT NULL,
+    before REAL NOT NULL, thread_id TEXT, include_replies INTEGER NOT NULL, id_prefix TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS scans_container ON scans(container_id, observed_at);
+CREATE TABLE IF NOT EXISTS scan_awaited(
+    scan_id INTEGER, item_id TEXT, PRIMARY KEY(scan_id, item_id)) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS links(
     id INTEGER PRIMARY KEY, src TEXT, rel TEXT, dst TEXT, basis TEXT, evidence TEXT, origin TEXT,
@@ -101,7 +119,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS changes_once ON changes(
     item_id, at, field, ifnull(old, x''), ifnull(new, x''), ifnull(actor_id, x''));
 CREATE INDEX IF NOT EXISTS changes_actor ON changes(actor_id);
 
-CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, cursor TEXT, synced_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, cursor TEXT, synced_at REAL);
 CREATE TABLE IF NOT EXISTS acl_version(version INTEGER NOT NULL);
 INSERT INTO acl_version SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM acl_version)
 """
@@ -200,6 +218,41 @@ class SqliteStore:
                 ", ".join(rejected[:20]),
             )
 
+    def record_sync(self, source: str, at: datetime) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO sync_state(source, synced_at) VALUES (?, ?)"
+                " ON CONFLICT(source) DO UPDATE SET synced_at = excluded.synced_at",
+                (source, _epoch(at)),
+            )
+
+    def forget_source(self, source: str) -> None:
+        """Stop syncing the source first: a batch that arrives later is stored again."""
+        if source == identity.LOCAL_SOURCE:
+            raise ValueError("people added by the administrator are not a source")
+        with self._transaction() as db:
+            _forget(db, source, self._indexes)
+            _bump_acl_version(db)
+        self._shrink()
+
+    def _shrink(self) -> None:
+        """Rewrite the file without its free pages, and empty the write-ahead log."""
+        with self._lock:
+            # VACUUM writes a full copy, then writes it again through the log.
+            needed = 2 * self._path.stat().st_size
+            if disk_free(self._path) < needed:
+                raise OSError(
+                    f"The data was deleted, but shrinking the file needs {needed:,} bytes"
+                    " of free disk space. Free some and forget the source again."
+                )
+            self._db.execute("VACUUM")
+            [(blocked, _, _)] = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if blocked:
+            raise OSError(
+                "The data was deleted, but a running search kept the log file in use."
+                " Forget the source again."
+            )
+
     def add_person(self, name: str, email: str) -> str:
         with self._transaction() as db:
             _bump_acl_version(db)
@@ -241,11 +294,13 @@ class SqliteStore:
 
     def _resolve(self, db: sqlite3.Connection, caller: Caller) -> Scope:
         [(version,)] = db.execute("SELECT version FROM acl_version")
-        accounts = db.execute(
-            f"SELECT id, source, is_member FROM principals WHERE kind = 'user' AND active AND id {_IN}",
-            (_json(identity.principals_of(db, caller.person_id)),),
-        ).fetchall()
         oldest = self._oldest_allowed()
+        # An old account record cannot show that someone is still a member of the workspace.
+        accounts = db.execute(
+            "SELECT id, source, is_member AND observed_at >= ? FROM principals"
+            f" WHERE kind = 'user' AND active AND id {_IN}",
+            (oldest["members"], _json(identity.principals_of(db, caller.person_id))),
+        ).fetchall()
         readable = db.execute(
             _READABLE,
             {
@@ -353,7 +408,8 @@ class SqliteStore:
             rows = db.execute(f"SELECT id, source FROM containers WHERE id {_IN}", (_json(scope.containers),))
             sources = {source for id, source in rows.fetchall() if id in containers}
             rows = db.execute(
-                f"SELECT source, synced_at FROM sync_state WHERE source {_IN}", (_json(sources),)
+                f"SELECT source, synced_at FROM sync_state WHERE synced_at IS NOT NULL AND source {_IN}",
+                (_json(sources),),
             )
             return {source: _time(at) for source, at in rows}
 
@@ -394,10 +450,11 @@ class SqliteStore:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield self._db
+                self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
 
 
 class _Containers:
@@ -434,7 +491,7 @@ class _Apply:
         now: datetime,
     ) -> None:
         self.db = db
-        self.batch = batch
+        self.batch = _clean_batch(batch)
         self.indexes = indexes
         self.extract_refs = extract_refs
         self.now = _epoch(now)
@@ -475,31 +532,78 @@ class _Apply:
             ]
         )
         self._bury(containers)
+        self._forget_scans(f"container_id {_IN}", gone)
+        self._remember_scans()
         self.db.execute(f"DELETE FROM acl_principals WHERE container_id {_IN}", (gone,))
         if self.db.execute(f"DELETE FROM containers WHERE id {_IN}", (gone,)).rowcount:
             self.access_changed = True
 
     def _missing_from(self, scan: Scan) -> set[str]:
-        if scan.thread_id is not None:
-            covered, values = "(thread_id = ? OR id = ?)", (scan.thread_id, scan.thread_id)
-        elif scan.include_replies:
-            covered, values = "1", ()
-        else:
-            covered, values = "(thread_id IS NULL OR thread_id = id)", ()
-        return _column(
-            self.db,
-            "SELECT id FROM items WHERE container_id = ? AND observed_at <= ?"
-            f" AND created_at >= ? AND created_at < ? AND id NOT {_IN} AND {covered}",
-            scan.container_id,
-            self.observed_at,
-            _epoch(scan.after) if scan.after else float("-inf"),
-            _epoch(scan.before) if scan.before else float("inf"),
-            _json(scan.ids),
-            *values,
+        rows = self.db.execute(
+            "SELECT id, thread_id, created_at FROM items WHERE container_id = ? AND observed_at <= ?",
+            (scan.container_id, self.observed_at),
         )
+        window = _window(scan)
+        return {
+            id
+            for id, thread_id, created_at in rows
+            if id not in scan.ids and _covers(window, id, thread_id, created_at)
+        }
+
+    def _remember_scans(self) -> None:
+        """Runs before the batch's own items are stored. Keeps listings for a day: batches lag far less."""
+        self._forget_scans("observed_at < ?", self.now - _SCAN_MEMORY)
+        for scan in self.batch.scans:
+            window = _window(scan)
+            values = (scan.container_id, self.observed_at, *window)
+            same = " AND ".join(
+                f"{column} IS ?"
+                for column in ("container_id", "after", "before", "thread_id", "include_replies", "id_prefix")
+            )
+            self._forget_scans(f"{same} AND observed_at <= ?", scan.container_id, *window, self.observed_at)
+            added = self.db.execute(
+                "INSERT INTO scans(container_id, observed_at, after, before, thread_id, include_replies,"
+                " id_prefix) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                values,
+            )
+            stored = _column(self.db, f"SELECT id FROM items WHERE id {_IN}", _json(scan.ids))
+            self.db.executemany(
+                "INSERT INTO scan_awaited VALUES (?, ?)", [(added.lastrowid, id) for id in scan.ids - stored]
+            )
+
+    def _forget_scans(self, condition: str, *values: Any) -> None:
+        old = _json(_column(self.db, f"SELECT id FROM scans WHERE {condition}", *values))
+        self.db.execute(f"DELETE FROM scan_awaited WHERE scan_id {_IN}", (old,))
+        self.db.execute(f"DELETE FROM scans WHERE id {_IN}", (old,))
+
+    def _deleted_before_applied(self, items: Iterable[Item]) -> set[str]:
+        by_container = defaultdict(list)
+        for item in items:
+            by_container[item.container_id].append(item)
+        gone: set[str] = set()
+        for scan_id, container_id, *window in self.db.execute(
+            "SELECT id, container_id, after, before, thread_id, include_replies, id_prefix FROM scans"
+            f" WHERE container_id {_IN} AND observed_at > ?",
+            (_json(by_container), self.observed_at),
+        ).fetchall():
+            covered = {
+                item.id
+                for item in by_container[container_id]
+                if _covers(tuple(window), item.id, item.thread_id, _epoch(item.created_at))
+            }
+            gone |= covered - _column(
+                self.db,
+                f"SELECT item_id FROM scan_awaited WHERE scan_id = ? AND item_id {_IN}",
+                scan_id,
+                _json(covered),
+            )
+        return gone
 
     def _delete_items(self, ids: Iterable[str]) -> None:
-        """Always obeyed, even if an item was read after its deletion event: reads can lag behind."""
+        """Always obeyed, even if an item was read after its deletion event: reads can lag behind.
+
+        Links that other items give evidence for stay. Nobody sees them unless the item comes back.
+        """
         ids = set(ids)
         if not ids:
             return
@@ -508,10 +612,7 @@ class _Apply:
         self._drop_links(
             _column(
                 self.db,
-                f"SELECT id FROM links WHERE src {_IN} OR dst {_IN}"
-                f" UNION SELECT link_id FROM link_evidence WHERE item_id {_IN}",
-                listed,
-                listed,
+                f"SELECT link_id FROM link_evidence WHERE item_id {_IN}",
                 listed,
             )
         )
@@ -525,11 +626,11 @@ class _Apply:
         self._bury(ids)
         self.stale_threads |= ids
 
-    def _bury(self, ids: Iterable[str]) -> None:
+    def _bury(self, ids: Iterable[str], moved_to: str | None = None) -> None:
         self.db.executemany(
-            "INSERT INTO tombstones VALUES (?, ?) ON CONFLICT(id) DO UPDATE"
-            " SET observed_at = max(observed_at, excluded.observed_at)",
-            [(id, self.observed_at) for id in ids],
+            "INSERT INTO tombstones VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE"
+            " SET observed_at = max(observed_at, excluded.observed_at), moved_to = excluded.moved_to",
+            [(id, self.observed_at, moved_to) for id in ids],
         )
 
     def _unbury(self, ids: Iterable[str]) -> None:
@@ -707,7 +808,16 @@ class _Apply:
     def _store_items(self) -> list[str]:
         incoming = {item.id: item for item in self.batch.items}
         seen = self._observed("items", "id", incoming) | self._observed("tombstones", "id", incoming)
-        outdated = {id for id in incoming if self.observed_at < seen.get(id, self.observed_at)}
+        moved_to = dict(
+            self.db.execute(f"SELECT id, moved_to FROM tombstones WHERE id {_IN}", (_json(incoming),))
+        )
+        outdated = {
+            id
+            for id, item in incoming.items()
+            if self.observed_at < seen.get(id, self.observed_at) and moved_to.get(id) != item.container_id
+        }
+        unseen = [item for id, item in incoming.items() if id not in seen]
+        outdated |= self._deleted_before_applied(unseen)
         fresh = {id: item for id, item in incoming.items() if id not in outdated}
         known = _column(
             self.db,
@@ -717,7 +827,7 @@ class _Apply:
         rejected = [id for id, item in fresh.items() if item.container_id not in known]
         self._delete_items(rejected)  # it is no longer where we last saw it
         for id in rejected:
-            del fresh[id]
+            self._bury([id], moved_to=fresh.pop(id).container_id)
 
         old = _load_items(self.db, fresh)
         reindex, retext = set(), set()
@@ -814,7 +924,7 @@ class _Apply:
         new = {
             _link_row(link)
             for link in self.batch.links
-            if link.evidence and not skipped.intersection((link.src, link.dst, *link.evidence))
+            if link.evidence and not skipped.intersection(link.evidence)
         }
         stored = {
             tuple(row): id
@@ -847,15 +957,80 @@ class _Apply:
 
     def _finish(self) -> None:
         self.db.execute(
-            "INSERT INTO sync_state VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET"
-            " cursor = ifnull(excluded.cursor, cursor), synced_at = max(synced_at, excluded.synced_at)",
-            (self.batch.source, self.batch.cursor, self.observed_at),
+            "INSERT INTO sync_state(source, cursor) VALUES (?, ?)"
+            " ON CONFLICT(source) DO UPDATE SET cursor = ifnull(excluded.cursor, cursor)",
+            (self.batch.source, self.batch.cursor),
         )
         if self.access_changed:
             _bump_acl_version(self.db)
 
 
 # --- helpers ----------------------------------------------------------------------------------------
+
+
+def disk_free(path: Path) -> int:
+    return shutil.disk_usage(path.parent).free
+
+
+def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> None:
+    """Delete by source, by container, and by the source prefix that every id carries."""
+    prefix = source + ":"
+
+    def named(column: str) -> str:
+        return f"substr({column}, 1, {len(prefix)}) = ?"
+
+    containers = _column(db, f"SELECT id FROM containers WHERE source = ? OR {named('id')}", source, prefix)
+    items = _column(
+        db,
+        f"SELECT id FROM items WHERE source = ? OR {named('id')} OR container_id {_IN}",
+        source,
+        prefix,
+        _json(containers),
+    )
+    if chunks := _chunks_of(db, items):
+        for index in indexes:
+            index.remove(db, chunks)
+    links = _column(
+        db,
+        f"SELECT id FROM links WHERE {named('src')} OR {named('dst')} OR src {_IN} OR dst {_IN}"
+        f" UNION SELECT link_id FROM link_evidence WHERE {named('item_id')} OR item_id {_IN}",
+        prefix,
+        prefix,
+        _json(items),
+        _json(items),
+        prefix,
+        _json(items),
+    )
+    principals = _column(db, f"SELECT id FROM principals WHERE source = ? OR {named('id')}", source, prefix)
+    identity.forget(db, source, principals)
+    scans = _column(db, f"SELECT id FROM scans WHERE container_id {_IN}", _json(containers))
+    for table, column, ids in (
+        ("scans", "id", scans),
+        ("scan_awaited", "scan_id", scans),
+        ("chunks", "item_id", items),
+        ("refs", "item_id", items),
+        ("item_principals", "item_id", items),
+        ("item_principals", "principal_id", principals),
+        ("changes", "item_id", items),
+        ("items", "id", items),
+        ("links", "id", links),
+        ("link_evidence", "link_id", links),
+        ("acl_principals", "container_id", containers),
+        ("acl_principals", "principal_id", principals),
+        ("containers", "id", containers),
+        ("incarnations", "container_id", containers),
+        ("tombstones", "id", items | containers),
+        ("group_members", "group_id", principals),
+        ("group_members", "member_id", principals),
+        ("member_lists", "group_id", principals),
+        ("principal_closure", "group_id", principals),
+        ("principal_closure", "member_id", principals),
+        ("principals", "id", principals),
+    ):
+        db.execute(f"DELETE FROM {table} WHERE {column} {_IN}", (_json(ids),))
+        if table not in ("links", "link_evidence", "chunks", "scans", "scan_awaited"):
+            db.execute(f"DELETE FROM {table} WHERE {named(column)}", (prefix,))
+    db.execute("DELETE FROM sync_state WHERE source = ?", (source,))
 
 
 def _start_snapshot(db: sqlite3.Connection) -> None:
@@ -990,7 +1165,7 @@ def _indexed(item: Item) -> tuple[Any, ...]:
 
 def _referring(item: Item) -> tuple[Any, ...]:
     """What references are extracted from."""
-    return (item.title, item.body, item.properties.get("linked_urls"))
+    return (item.title, item.body, item.url, item.properties.get("key"), item.properties.get("linked_urls"))
 
 
 def _people_on(item: Item) -> set[str]:
@@ -1026,8 +1201,62 @@ def _json(values: Iterable[Any]) -> str:
 
 
 def _epoch(time: datetime) -> float:
-    return (time if time.tzinfo else time.replace(tzinfo=UTC)).timestamp()
+    return ((time if time.tzinfo else time.replace(tzinfo=UTC)) - _EPOCH).total_seconds()
 
 
 def _time(epoch: float) -> datetime:
-    return datetime.fromtimestamp(epoch, UTC)
+    return _EPOCH + timedelta(seconds=epoch)  # fromtimestamp() fails before 1970 on Windows
+
+
+def _window(scan: Scan) -> _Window:
+    return (
+        _epoch(scan.after) if scan.after else float("-inf"),
+        _epoch(scan.before) if scan.before else float("inf"),
+        scan.thread_id,
+        scan.include_replies,
+        scan.id_prefix or "",
+    )
+
+
+def _covers(window: _Window, id: str, thread_id: str | None, created_at: float) -> bool:
+    """Whether a listing of this window would have had the item, if it still existed."""
+    after, before, only_thread, include_replies, id_prefix = window
+    if not (after <= created_at < before and id.startswith(id_prefix)):
+        return False
+    if only_thread is not None:
+        return only_thread in (id, thread_id)
+    return bool(include_replies) or thread_id in (None, id)
+
+
+def _clean_batch(batch: SyncBatch) -> SyncBatch:
+    """Replace broken characters (lone surrogates), which SQLite cannot store, in every text field."""
+    return replace(
+        batch,
+        containers=[replace(c, name=_clean(c.name)) for c in batch.containers],
+        principals=[replace(p, name=_clean(p.name)) for p in batch.principals],
+        items=[_clean_item(item) for item in batch.items],
+        changes=[replace(c, old=c.old and _clean(c.old), new=c.new and _clean(c.new)) for c in batch.changes],
+    )
+
+
+def _clean_item(item: Item) -> Item:
+    properties = json.dumps(item.properties, ensure_ascii=False)
+    texts = (item.title, item.body, item.url or "", item.status or "", properties)
+    if all(_clean(text) is text for text in texts):
+        return item
+    return replace(
+        item,
+        title=_clean(item.title),
+        body=_clean(item.body),
+        url=item.url and _clean(item.url),
+        status=item.status and _clean(item.status),
+        properties=json.loads(_clean(properties)),
+    )
+
+
+def _clean(text: str) -> str:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
