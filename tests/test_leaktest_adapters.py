@@ -1,7 +1,8 @@
-"""The adapters, against a small fake product built on the reference target."""
+"""The adapters, against the real store and a tiny MCP server."""
 from __future__ import annotations
 
-from dataclasses import replace
+import re
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import cache
 
@@ -9,75 +10,49 @@ import pytest
 from mcp.server import MCPServer
 
 from indexer.leaktest.adapters import McpTarget, McpTools, ProductTarget
+from indexer.leaktest.adapters import product as real_product
 from indexer.leaktest.generator import generate
-from indexer.leaktest.reference import ReferenceTarget
 from indexer.leaktest.suite import CATEGORIES, run_suite
 from indexer.leaktest.target import Killed
-from indexer.leaktest.world import Identity
-from indexer.models import AdminRules, Chunk, Hit, Scope, SearchPage
+from indexer.models import AdminRules, Hit, SearchPage
+from indexer.store import SqliteStore
 
 
-class FakeStore:
-    """The parts of ports.Store the adapter uses. Hides access data older than an hour, as the store must."""
+class WordCount:
+    """A searcher over the real store that counts matching words. `unscoped` forgets the access rule."""
 
-    def __init__(self, rules, *bugs):
-        self.engine = ReferenceTarget(*bugs)
-        self.engine.exclude(rules)
-
-    def apply(self, batch):
-        list(batch.items)       # a killed sync dies here, before anything is stored
-        self.engine._apply(batch)
-
-    def person_for_email(self, email):
-        known = any(p.email == email and p.email_verified for p in self.engine.principals.values())
-        return email if known else None
-
-    def resolve_scope(self, caller):
-        who = Identity("caller", caller.person_id, caller.grant, caller.session_sources)
-        fresh = datetime.now(UTC) - timedelta(hours=1)
-        containers = frozenset(c for c in self.engine._scope(who)
-                               if self.engine.containers[c].acl.observed_at > fresh)
-        return Scope(caller, containers, self.engine.version)
-
-    def _readable(self, scope, item_id):
-        item = self.engine.items.get(item_id)
-        return item is not None and item.container_id in scope.containers
-
-    def items(self, scope, ids):
-        return {i: self.engine.items[i] for i in ids if self._readable(scope, i)}
-
-    def chunks(self, scope, ids):
-        found = {i: self.engine.chunks[i] for i in ids}
-        return {i: Chunk(i, c.item_id, c.container_id, 0, 0, "", c.text) for i, c in found.items()
-                if c.container_id in scope.containers}
-
-    def links(self, scope, item_id):
-        if not self._readable(scope, item_id):
-            return []
-        ends = {k for links in self.engine.links_by_item.values() for k in links if item_id in (k.src, k.dst)}
-        return [k for k in ends if all(i in self.engine.principals or self._readable(scope, i)
-                                       for i in (k.src, k.dst, *k.evidence))]
-
-    def changes(self, scope, item_id):
-        return list(self.engine.changes.get(item_id, ())) if self._readable(scope, item_id) else []
-
-    def freshness(self, scope):
-        now = datetime.now(UTC)
-        return {self.engine.containers[c].source: now for c in scope.containers}
-
-
-class FakeSearcher:
-    def __init__(self, store):
-        self.engine = store.engine
+    def __init__(self, store, unscoped=False):
+        self.store, self.unscoped = store, unscoped
 
     def search(self, scope, request):
-        ranked, total = self.engine._rank(scope.containers, request.queries[0], request.limit)
-        hits = [Hit(i, self.engine.chunks[i].item_id, s) for s, i in ranked[:request.limit]]
-        return SearchPage(hits, total)
+        words = set(re.findall(r"\w+", request.queries[0].lower()))
+        with closing(self.store.read()) as db:
+            rows = db.execute("SELECT id, item_id, container_id, prefix || ' ' || text"
+                              " FROM chunks").fetchall()
+        hits = []
+        for chunk_id, item_id, container_id, text in rows:
+            score = len(words.intersection(re.findall(r"\w+", text.lower())))
+            if score and (self.unscoped or container_id in scope.containers):
+                hits.append(Hit(chunk_id, item_id, score))
+        hits.sort(key=lambda h: (-h.score, h.item_id))
+        return SearchPage(hits[:request.limit], len(hits))
 
 
-def product(*bugs):
-    return ProductTarget(lambda rules: FakeStore(rules, *bugs), FakeSearcher, "fake product")
+@pytest.fixture
+def product(tmp_path):
+    """Makes targets over the real store in a temporary folder, and closes the stores afterwards."""
+    stores = []
+
+    def make(unscoped=False):
+        def make_store(rules):
+            stores.append(SqliteStore(tmp_path / f"{len(stores)}.db", admin=rules))
+            return stores[-1]
+
+        return ProductTarget(make_store, lambda store: WordCount(store, unscoped), "store and word count")
+
+    yield make
+    for store in stores:
+        store.close()
 
 
 @cache
@@ -85,21 +60,32 @@ def org():
     return generate(3, "tiny")
 
 
-def test_a_correct_product_passes_through_the_adapter():
-    categories = {c.name: c for c in run_suite(product, 3, "tiny", effort=0.3, org=org())}
-    assert {name: c.findings[:3] for name, c in categories.items() if c.findings} == {}
+def run(make, only, effort=0.1):
+    return {c.name: c for c in run_suite(make, 3, "tiny", only, effort=effort, org=org())}
+
+
+def problems(categories):
+    return {name: c.findings[:3] for name, c in categories.items() if c.findings}
+
+
+def test_the_real_store_passes_through_the_adapter(product):
+    categories = run(product, CATEGORIES)
+    assert problems(categories) == {}
     assert {name for name, c in categories.items() if c.status == "passed"} == set(CATEGORIES)
     assert "borrowed cursors" in categories["shared state"].not_tested
 
 
-@pytest.mark.parametrize(("bug", "category"), [
-    ("shared_bm25", "side channels"), ("guest_as_member", "source rules"), ("missed_revocation", "revocation")])
-def test_a_broken_product_is_caught_through_the_adapter(bug, category):
-    found = {c.name: c for c in run_suite(lambda: product(bug), 3, "tiny", [category], effort=0.3, org=org())}
-    assert found[category].status == "failed"
+def test_an_unscoped_searcher_is_caught_through_the_adapter(product):
+    found = run(lambda: product(unscoped=True), ["direct access"])
+    assert found["direct access"].status == "failed"
 
 
-def test_observation_times_keep_their_order_and_stay_fresh():
+def test_the_real_product_passes():
+    pytest.importorskip("indexer.lexical", reason="keyword search is not merged here yet")
+    assert problems(run(real_product, CATEGORIES)) == {}
+
+
+def test_observation_times_keep_their_order_and_stay_fresh(product):
     target = product()
     target.load(org())
     times = [target._time(e.at) for e in org().events]
@@ -107,17 +93,19 @@ def test_observation_times_keep_their_order_and_stay_fresh():
     assert datetime.now(UTC) - timedelta(minutes=30) < times[0] and times[-1] <= datetime.now(UTC)
 
 
-def test_a_killed_sync_stores_nothing():
+def test_a_killed_sync_stores_nothing(product):
     target = product()
     target.load(org())
     event = next(e for e in org().events if e.kind == "item_created")
+    created = event.puts[0].item.id
     with pytest.raises(Killed):
         target.inject_fault("crash", event)
-    assert not set(target.store.engine.items) - set(org().start.records)
+    readers = [p for p in org().people if target.fetch(p, created).results]
+    assert readers == []
 
 
 def server_for(target, identity, hint=False):
-    """A tiny MCP server over the same store, signed in as one identity."""
+    """A tiny MCP server over a product target, signed in as one identity."""
     server = MCPServer("fake")
 
     @server.tool()
@@ -128,51 +116,41 @@ def server_for(target, identity, hint=False):
     @server.tool()
     def read_source(id: str) -> str:
         found = target.fetch(identity, id)
-        if found.error and hint and id in target.store.engine.items:
+        if found.error and hint and id in org().start.records:
             return "You do not have access to this item"
         return found.results[0].text if found.results else "not found"
 
     return server
 
 
-def mcp_target(*bugs, hint=False, backed=True):
-    inside = product(*bugs)
-    tools = McpTools(fetch="read_source")
-    return McpTarget(lambda who: server_for(inside, who, hint), tools, inside if backed else None)
+def mcp_target(inside, hint=False, backed=True):
+    return McpTarget(lambda who: server_for(inside, who, hint), McpTools(fetch="read_source"),
+                     inside if backed else None)
 
 
-ROUTES = ["direct access", "side channels", "usefulness"]
-
-
-def test_a_correct_mcp_server_passes():
-    found = {c.name: c for c in run_suite(mcp_target, 3, "tiny", ROUTES, effort=0.1, org=org())}
-    assert {name: c.findings[:3] for name, c in found.items() if c.findings} == {}
+def test_a_correct_mcp_server_passes(product):
+    found = run(lambda: mcp_target(product()), ["direct access", "usefulness"])
+    assert problems(found) == {}
     assert found["direct access"].status == "passed"
     assert "links" in found["direct access"].not_tested
 
 
-def test_an_mcp_server_that_hints_at_hidden_items_is_caught():
-    found = {c.name: c for c in run_suite(lambda: mcp_target(hint=True), 3, "tiny", ["side channels"],
-                                          effort=0.1, org=org())}
-    assert found["side channels"].status == "failed"
+def test_an_mcp_server_that_hints_at_hidden_items_is_caught(product):
+    found = run(lambda: mcp_target(product(), hint=True), ["side channels"])
+    assert any("forbidden answers" in f.detail or "fetch" in f.route for f in found["side channels"].findings)
 
 
-def test_without_a_backing_target_changes_are_not_tested():
+def test_without_a_backing_target_changes_are_not_tested(product):
     loaded = product()
     loaded.load(org())
-
-    def make():
-        return McpTarget(lambda who: server_for(loaded, who), McpTools(fetch="read_source"))
-
-    found = {c.name: c for c in run_suite(make, 3, "tiny", ["direct access", "revocation", "failures"],
-                                          effort=0.1, org=org())}
-    assert found["direct access"].status == "passed"
-    assert found["revocation"].status == found["failures"].status == "not tested"
+    found = run(lambda: mcp_target(loaded, backed=False), ["revocation", "failures"])
+    assert {c.status for c in (found["revocation"], found["failures"])} == {"not tested"}
 
 
-def test_admin_rules_reach_the_store():
+def test_admin_rules_reach_the_store(product):
     target = product()
     target.exclude(AdminRules(excluded_sources=frozenset({"slack"})))
     target.load(org())
-    everyone = [replace(p) for p in org().people]
-    assert all("slack" not in target.sync_status(p) for p in everyone)
+    records = org().start.records.values()
+    shown = {r.item.source for r in records for p in org().people if target.fetch(p, r.item.id).results}
+    assert shown == {"github", "linear"}

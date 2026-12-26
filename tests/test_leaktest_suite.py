@@ -35,6 +35,7 @@ CAUGHT_BY = {
     "torn_sync": "failures",
     "never_stale": "failures",
     "ignored_admin": "agent grants",
+    "busy_freshness": "side channels",
     "chatty_status": "agent grants",
     "returns_nothing": "usefulness",
 }

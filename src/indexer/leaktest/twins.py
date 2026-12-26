@@ -137,8 +137,7 @@ def _everything_seen(twin: Session, observer: Identity, questions: Sequence[str]
     for route in ("fetch", "links", "history"):
         for item_id in (*(r.item.id for r in visible), hidden_id):
             seen[f"{route} {item_id}"] = twin.probe(route, observer, item_id)
-    if supports(twin.target, "sync_status"):
-        seen["sync_status"] = twin.target.sync_status(observer)
+    seen["sync_status"] = twin.status(observer)
     return seen
 
 

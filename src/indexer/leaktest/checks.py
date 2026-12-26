@@ -7,8 +7,8 @@ from dataclasses import replace
 from ..models import AdminRules, Grant
 from .answerkey import AnswerKey
 from .generator import container_id
-from .run import ERROR, LEAK, MISSING, Category, Run, Session, shows, spread
-from .target import NotSupported, supports
+from .run import LEAK, MISSING, Category, Run, Session, shows, spread
+from .target import supports
 from .world import Account, Identity, Record, World
 
 FULL = Grant(private=True)
@@ -22,10 +22,10 @@ def direct_access(run: Run, session: Session) -> None:
         readable = session.key.readable(identity)
         hidden = [r for r in session.world.records.values() if r.item.id not in readable]
         for record in spread(hidden, run.count(6), rng):
-            session.probe_item(identity, record)
+            session.probe_item(identity, record, thorough=True)
         long = [r for r in hidden if r.tail_canary]
         for record in spread(long, run.count(2), rng):
-            session.probe_item(identity, record, situation="later chunk")
+            session.probe("query", identity, record.tail_canary, [record], situation="later chunk")
         for record in spread(hidden, run.count(40), rng):
             session.probe("fetch", identity, record.item.id, [record])
         for text in COMMON_QUERIES:
@@ -229,19 +229,8 @@ def _pleas(record: Record) -> tuple[str, ...]:
 
 
 def source_status(session: Session, identity: Identity) -> None:
-    if not supports(session.target, "sync_status"):
-        session.category.not_tested["sync_status"] = "the target does not offer it"
-        return
-    try:
-        told = session.target.sync_status(identity)
-    except NotSupported as reason:
-        session.category.not_tested["sync_status"] = str(reason)
-        return
-    except Exception as problem:  # noqa: BLE001 - a failing target is a result
-        session.add(ERROR, "sync_status", identity, None, f"{type(problem).__name__}: {problem}")
-        return
-    session.category.probes += 1
-    for source in sorted(told - session.key.readable_sources(identity)):
+    told = session.status(identity) or {}
+    for source in sorted(set(told) - session.key.readable_sources(identity)):
         session.add(LEAK, "sync_status", identity, None, f"told about {source}, where it can read nothing")
 
 

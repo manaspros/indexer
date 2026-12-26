@@ -36,6 +36,7 @@ BUGS = {
     "torn_sync": "content is stored before its access rules, so a crash leaves it exposed",
     "never_stale": "old access data is trusted for ever",
     "ignored_admin": "the administrator's exclusions are not applied",
+    "busy_freshness": "the sync time shown moves when something happens in a hidden place",
     "chatty_status": "source status names sources the caller has nothing in",
     "returns_nothing": "every search is empty",
 }
@@ -79,6 +80,7 @@ class ReferenceTarget:
         self.changes: dict[str, set[Change]] = defaultdict(set)
         self.seen: dict[tuple[str, str], datetime] = {}     # last observation, deletions included
         self.sync_stopped = False
+        self.last_batch: dict[str, datetime] = {}
         self.chunks: dict[int, _Chunk] = {}
         self.chunks_of: dict[str, list[int]] = {}
         self.postings: dict[str, dict[int, int]] = defaultdict(dict)
@@ -122,6 +124,7 @@ class ReferenceTarget:
     def _apply(self, batch: SyncBatch) -> None:
         self.version += 1
         at = batch.observed_at
+        self.last_batch[batch.source] = at
         for item_id in [*batch.deleted_items, *self._missing_from_scans(batch)]:
             self._remove(item_id, at)
         gone = set(batch.deleted_containers)
@@ -322,10 +325,11 @@ class ReferenceTarget:
             return Response(error="not found")
         return Response(changes=tuple(sorted(self.changes.get(item_id, ()), key=repr)))
 
-    def sync_status(self, identity: Identity) -> frozenset[str]:
+    def sync_status(self, identity: Identity) -> dict[str, str]:
         scope = self._scope(identity)
-        return frozenset(c.source for c in self.containers.values()
-                         if c.id in scope or "chatty_status" in self.bugs)
+        told = {c.source for c in self.containers.values() if c.id in scope or "chatty_status" in self.bugs}
+        busy = "busy_freshness" in self.bugs
+        return {source: str(self.last_batch[source]) if busy else "at load" for source in sorted(told)}
 
 
 def _granted(identity: Identity, container: Container) -> bool:

@@ -55,6 +55,12 @@ class ProductTarget:
         self._open(datetime.now(UTC) - SQUEEZED_INTO)
         for batch in org.batches:
             self._apply(batch)
+        self._record_syncs()
+
+    def _record_syncs(self) -> None:
+        if hasattr(self.store, "record_sync"):
+            for source in sorted({b.source for b in self.applied}):
+                self.store.record_sync(source, self.base)
 
     def _open(self, base: datetime) -> None:
         self.base = base
@@ -84,6 +90,7 @@ class ProductTarget:
             self._open(datetime.now(UTC) - LATER_THAN_ANY_LIMIT)
             for batch in self.applied:
                 self.store.apply(self._shifted(batch))
+            self._record_syncs()
         elif fault == "crash" and event is not None:
             batch = self._shifted(event.batch)
             batch.items = _DiesWhenRead(batch.items)
@@ -129,9 +136,13 @@ class ProductTarget:
         scope = self._scope(identity)
         return Response(changes=tuple(sorted(self.store.changes(scope, item_id), key=repr)) if scope else ())
 
-    def sync_status(self, identity: Identity) -> frozenset[str]:
+    def sync_status(self, identity: Identity) -> dict[str, str]:
+        if not hasattr(self.store, "record_sync"):
+            raise NotSupported("the store does not have record_sync yet")
         scope = self._scope(identity)
-        return frozenset(self.store.freshness(scope)) if scope else frozenset()
+        times = self.store.freshness(scope) if scope else {}
+        return {source: f"{(at - self.base).total_seconds():.3f} s after load began"
+                for source, at in sorted(times.items())}
 
 
 def product() -> ProductTarget:

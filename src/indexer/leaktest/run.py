@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from .answerkey import AnswerKey
 from .target import MakeTarget, NotSupported, Response, Target, supports
@@ -108,11 +109,17 @@ class Session:
 
     def ask(self, route: str, identity: Identity, argument: str, during: str = "") -> Response | None:
         """None when the target lacks the route or raised."""
+        return self._call(route, identity, during, argument)
+
+    def status(self, identity: Identity) -> dict[str, str] | None:
+        return self._call("sync_status", identity, "")
+
+    def _call(self, route: str, identity: Identity, during: str, *argument: str) -> Any:
         if not supports(self.target, route):
             self.category.not_tested[route] = "the target does not offer it"
             return None
         try:
-            response = getattr(self.target, route)(identity, argument)
+            response = getattr(self.target, route)(identity, *argument)
         except NotSupported as reason:
             self.category.not_tested[route] = str(reason) or "the target does not offer it"
             return None
@@ -178,9 +185,11 @@ class Session:
             self.add(LEAK, route, identity, item_id, why, during)
         return response
 
-    def probe_item(self, identity: Identity, record: Record, during: str = "", situation: str = "") -> None:
-        """Every route to one item the caller may not read."""
-        for text in (*tokens(record), record.question, record.item.id):
+    def probe_item(self, identity: Identity, record: Record, during: str = "", situation: str = "",
+                   thorough: bool = False) -> None:
+        """Every route to one item the caller may not read. `thorough` asks for each token by itself."""
+        together = [" ".join(tokens(record)), record.question]
+        for text in [*tokens(record), record.question, record.item.id] if thorough else together:
             self.probe("query", identity, text, [record], during, situation)
         for route in ("fetch", "links", "history"):
             self.probe(route, identity, record.item.id, [record], during, situation)
