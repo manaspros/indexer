@@ -35,3 +35,16 @@ uv run indexer people link person@company.com github:user:12345
 ```
 
 The number is the `id` shown at `https://api.github.com/users/THEIR-LOGIN`. Check that it's the right person: this link gives them everything that account can read.
+
+## How many repositories
+
+Measured against a fake GitHub with very small repositories, never the real one:
+
+| Repositories | Counted requests an hour, 5% changing | GitHub's hourly limit |
+|---|---|---|
+| 200 | about 600 REST and 270 GraphQL | 5,000 for a personal token |
+| 1,000 | about 2,900 REST and 1,330 GraphQL | 5,000 for a personal token |
+
+Busy repositories cost more, and so does the first sync after a restart. Near 1,000 repositories GitHub may
+also slow you down through its separate limit per minute, so set `content_minutes` to 15 or more, or index fewer
+repositories with `--include`.
