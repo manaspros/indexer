@@ -65,6 +65,10 @@ class Store(Protocol):
         start. Never the time of a batch, an event or the end of the run: those reveal hidden activity."""
         ...
 
+    def reply_threads(self, container_id: str) -> set[str]:
+        """For syncing only. The thread ids in a container with at least one stored item besides the root."""
+        ...
+
     def incarnation(self, container_id: str) -> int | None:
         """For syncing only. Rises each time a deleted container is stored again. None if not stored now."""
         ...
@@ -156,13 +160,16 @@ class Connector(Protocol):
     with a lock, copy it before iterating, and never hold the lock while waiting or making a request."""
     source: str
 
-    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
+             reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
         """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
         Containers and their ACLs come before, or with, the first item in them.
 
         The caller applies each batch before asking for the next. The cursor records, per container, the
         incarnation its content was fetched under, read after the container's batch was applied. If the
         store now reports another one, the content was deleted meanwhile: backfill that container again.
+
+        reply_threads is Store.reply_threads, for sources that do not say when a thread loses its last reply.
         """
         ...
 
