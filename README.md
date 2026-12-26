@@ -47,6 +47,8 @@ uv run indexer people list      # are your accounts linked?
 uv run indexer doctor
 ```
 
+`people list` should show an account such as `github:user:12345` under your name. `doctor` will warn that there is no active agent, which is expected until step 3.
+
 If an account is missing, link it: `uv run indexer people link you@company.com github:user:12345`. A similar name is never enough to link an account.
 
 **3. Add your agent.**
@@ -63,7 +65,7 @@ This prints the command and the JSON you need for step 4, with this agent's id f
 claude mcp add company-context -- <the printed command>
 ```
 
-For clients configured with JSON, paste the printed JSON into the client's settings. Then ask your agent something that only your sources can answer.
+For clients configured with JSON, paste the printed JSON into the client's settings. Starting took 20 to 30 seconds on a slow laptop, so raise your client's start-up timeout if it gives up. Then ask your agent something that only your sources can answer.
 
 The server also keeps the index up to date while it runs. To share one server between people, see [docs/setup/team.md](docs/setup/team.md).
 
@@ -74,6 +76,8 @@ The server also keeps the index up to date while it runs. To share one server be
 | `search_context` | Up to 3 queries, exact terms, filters by source, kind and date, or a search inside earlier results |
 | `read_source` | Read one source or its whole thread as numbered lines |
 | `get_entity`, `get_history` | Current state, and what changed. Off by default: set `extra_tools = true` in `config.toml` |
+
+A search result lists `dense` and `reranker` under `degraded` when those optional parts aren't in use. By default they are both off, and that isn't a fault.
 
 All of them only read. There is no tool that writes to a source.
 
@@ -105,10 +109,10 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 |---|---|
 | `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`) |
 | `indexer connect SOURCE` | Adds a source, after trying its token |
-| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token |
+| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
-| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date |
+| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date. `sweep` is the daily search for missed deletions |
 | `indexer containers` | Lists every channel, team and repository with its id, for the administrator |
 | `indexer people list\|add\|link\|unlink` | People and their accounts |
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
