@@ -13,6 +13,7 @@ The files stay outside this repository. Pass their folder with `--data` or `INDE
 | `erb` | EnterpriseRAG-Bench: Slack, Linear, GitHub and six other sources | MIT | 200 / 300 |
 | `saga --subset S` | EnterpriseSaga, the 150 development questions and 5,248 documents | None stated: local use only | 150 / 0 |
 | `saga --subset M` | The same company, 14,818 documents | None stated: local use only | 150 / 430 |
+| `saga --subset full` | All 809,170 documents. Their text stays in a temporary file of 1.3 GB | None stated: local use only | 150 / 430 |
 
 By default `erb` indexes 13,343 documents: every gold document, BM25's top 20 for each question, and 4,000 random others. `--full-corpus` indexes all 511,958. Scores on the smaller corpus are higher than they would be on the full one, so don't compare them with the leaderboard.
 
@@ -57,7 +58,7 @@ On 27 December 2026, with the processor 77 to 84% busy, Haiku 5.5 answering and 
 | Step | Time | Peak memory | Disk or cost |
 |---|---|---|---|
 | Index `erb`, 13,343 documents | 11 to 17 minutes | 455 MB | 348 MB |
-| 27 cases: `bm25`, `oneshot` and `agent`, 9 each, 2 workers | 10 minutes | 442 MB for the runner; the server and the Claude sessions come on top and were not measured | $0.0075 for an answer, $0.03 to $0.13 to judge it |
+| 27 cases: `bm25`, `oneshot` and `agent`, 9 each, 2 workers | 10 minutes | 442 MB for the runner; the server and the Claude sessions come on top and were not measured | $0.0075 for an answer. Judging has since become cheaper: $0.021 per answer, was $0.063 |
 | `check-judge`, 15 calls | 2.4 minutes | not measured | not recorded |
 
 The judge accepted all 5 reference answers and rejected all 10 answers that were wrong on purpose. That is too few to say how often it errs.
@@ -82,6 +83,7 @@ The datasets have no permissions, so [access.py](../../src/indexer/evals/access.
 | `oneshot` | A model answers from the first ten sources of one search |
 | `agent` | A model uses `search_context` and `read_source` |
 | `agent+rerank`, `agent+dense` | A local reranker or local dense search behind the same tool |
+| `...-qwen` | The same with Qwen3 0.6B models through OpenVINO: install `openvino-genai` and set `INDEXER_BENCH_MODELS` to the folder holding `qwen3-rr` and `qwen3-emb` |
 | `agent+entity` | `get_entity` and `get_history` |
 | `agent+ontology` | The same, plus the company terms served by the tools |
 | `agent+terms-as-text` | The same terms as plain text in the prompt, without the extra tools |
@@ -91,7 +93,7 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 ## Scoring
 
 - **Score** is correct times complete, with each dataset's published prompts and one fixed judge.
-- **One difference from the published protocol:** all facts of an answer are judged in one call. `--fact-calls` uses one call per fact.
+- **One difference from the published protocol:** correctness and all facts of an answer are judged in one call. `--fact-calls` uses a call for each.
 - **Citations** are checked by a prompt of ours: does the cited source state the whole claim? Intervals and differences are bootstrapped over questions, not cases.
 - **A call that fails is never a wrong answer.** It is written to `failures.jsonl`, reported as missing, and tried again on the next run.
 - **Seconds** are shown with how busy the machine was. Compare them only between arms with similar load.
@@ -102,6 +104,6 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 - The `sources` filter of `search_context` accepts only GitHub, Linear and Slack. ERB's other sources can be searched but not filtered.
 - People who read little also see fewer distracting documents, so their scores can be higher.
 - The judge has not been checked against people. `check-judge` shows only whether it rejects answers that are wrong on purpose.
-- The judge sees the first 24,000 characters of a cited source. Support that comes later counts as missing.
+- For citations, the judge sees the start of a long source and the passages that share most words with the claim. On 22 saved answers with 88 claims, 82 verdicts matched a check against whole sources. That check gave 18 of the 22 answers the same share when it was repeated.
 - `agent+terms-as-text` gets the first 200 terms the asker can read, while the tools can look up all of them.
 - Some forbidden documents have no words of their own to look for. For those, only refs are checked, and the report says how many.

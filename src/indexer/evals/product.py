@@ -6,6 +6,7 @@ Nothing here replaces a part of the product: indexer.app wires it exactly as it 
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -17,7 +18,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 from ..app import App, build
 from ..auth import AgentTokens
@@ -31,6 +31,7 @@ from .arms import Arm
 from .datasets import (
     Dataset,
     DatasetError,
+    Doc,
     corpus_fingerprint,
     fingerprint,
     in_repository,
@@ -38,6 +39,7 @@ from .datasets import (
 )
 from .mcp_client import wait_until_ready
 
+MODELS_VARIABLE = "INDEXER_BENCH_MODELS"
 # Real limits hide access that was not rechecked for hours. A benchmark's access never changes, and a run
 # may take days.
 NEVER_STALE = timedelta(days=3650)
@@ -48,24 +50,31 @@ MAX_TERMS_AS_TEXT = 200
 def embedder(name: str | None) -> Embedder | None:
     if name is None:
         return None
-    from ..models_local import FastEmbedEmbedder
+    from ..models_local import FastEmbedEmbedder, OpenVINOEmbedder
 
-    return FastEmbedEmbedder(_fastembed(name))
+    kind, model = _model(name)
+    return FastEmbedEmbedder(model) if kind == "fastembed" else OpenVINOEmbedder(model)
 
 
 def reranker(name: str | None) -> Reranker | None:
     if name is None:
         return None
-    from ..models_local import FastEmbedReranker
+    from ..models_local import FastEmbedReranker, OpenVINOReranker
 
-    return FastEmbedReranker(_fastembed(name))
+    kind, model = _model(name)
+    return FastEmbedReranker(model) if kind == "fastembed" else OpenVINOReranker(model)
 
 
-def _fastembed(name: str) -> str:
+def _model(name: str) -> tuple[str, str]:
+    """ "fastembed:<model>", or "openvino:<folder>" inside the folder that INDEXER_BENCH_MODELS names."""
     kind, _, model = name.partition(":")
-    if kind != "fastembed":
+    if kind == "fastembed":
+        return kind, model
+    if kind != "openvino":
         raise ValueError(f"unknown model {name!r}")
-    return model
+    if MODELS_VARIABLE not in os.environ:
+        raise DatasetError(f"Set {MODELS_VARIABLE} to the folder that holds {model}.")
+    return kind, str(Path(os.environ[MODELS_VARIABLE]) / model)
 
 
 def _open(home: Path, arm: Arm, port: int = 8765) -> App:
@@ -78,20 +87,31 @@ def _open(home: Path, arm: Arm, port: int = 8765) -> App:
 
 def bench_terms(dataset: Dataset, overlay: Overlay) -> list[Term]:
     """Acronyms the corpus spells out. Each container gives its own terms, readable by its readers."""
-    places: dict[str, list[Any]] = {}
+    places: dict[str, list[Doc]] = {}
     for doc in dataset.docs:
         container = overlay.container_of[doc.id]
-        places.setdefault(container, []).append(to_item(doc, container))
+        places.setdefault(container, []).append(doc)
     now = datetime.now(UTC)
     return [
         replace(term, approved_by="benchmark", approved_at=now)
-        for _, items in sorted(places.items())
-        for term in suggest_terms(items)
+        for container, docs in sorted(places.items())
+        for term in suggest_terms([to_item(d, container) for d in docs])
     ]
 
 
 # A change to any of these changes what an index holds, so an index built before it is not reused.
-_INDEX_MODULES = ("chunking", "claims", "dense", "lexical", "models", "models_local", "ontology", "store")
+_INDEX_MODULES = (
+    "chunking",
+    "claims",
+    "dense",
+    "identity",
+    "knowledge",
+    "lexical",
+    "models",
+    "models_local",
+    "ontology",
+    "store",
+)
 
 
 def _index_code() -> str:
@@ -126,7 +146,7 @@ class Index:
             saved = json.loads(done.read_text("utf-8"))
             complete = saved.pop("complete")
             if differs := sorted(k for k in contents if saved.get(k) != contents[k]):
-                what = "index of other code" if differs == ["code"] else "different corpus"
+                what = "corpus indexed by other code" if differs == ["code"] else "different corpus"
                 raise DatasetError(f"{home} holds a {what} ({', '.join(differs)}). Use another folder.")
             if complete:
                 return False

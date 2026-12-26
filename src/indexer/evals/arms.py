@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 LOCAL_RERANKER = "fastembed:Xenova/ms-marco-MiniLM-L-6-v2"
 LOCAL_EMBEDDER = "fastembed:snowflake/snowflake-arctic-embed-xs"
+QWEN_RERANKER = "openvino:qwen3-rr"
+QWEN_EMBEDDER = "openvino:qwen3-emb"
 
 
 @dataclass(frozen=True)
@@ -41,10 +43,16 @@ _ALL = (
     Arm("bm25", "retrieve"),
     Arm("bm25+rerank", "retrieve", reranker=LOCAL_RERANKER),
     Arm("bm25+dense", "retrieve", embedder=LOCAL_EMBEDDER),
+    Arm("bm25+rerank-qwen", "retrieve", reranker=QWEN_RERANKER),
+    Arm("bm25+dense-qwen", "retrieve", embedder=QWEN_EMBEDDER),
+    Arm("bm25+dense-qwen+rerank-qwen", "retrieve", reranker=QWEN_RERANKER, embedder=QWEN_EMBEDDER),
     Arm("oneshot", "oneshot"),
     Arm("agent", "agent"),
     Arm("agent+rerank", "agent", reranker=LOCAL_RERANKER),
     Arm("agent+dense", "agent", embedder=LOCAL_EMBEDDER),
+    Arm("agent+rerank-qwen", "agent", reranker=QWEN_RERANKER),
+    Arm("agent+dense-qwen", "agent", embedder=QWEN_EMBEDDER),
+    Arm("agent+dense-qwen+rerank-qwen", "agent", reranker=QWEN_RERANKER, embedder=QWEN_EMBEDDER),
     Arm("agent+entity", "agent", extra_tools=True),
     Arm("agent+ontology", "agent", extra_tools=True, terms="tools"),
     Arm("agent+terms-as-text", "agent", terms="text"),

@@ -38,7 +38,9 @@ class SetupFailure(CallFailure):
 
 
 class LimitReached(CallFailure):
-    """The account's usage limit is reached. More calls would fail too."""
+    """The account's usage limit is reached. More calls would fail until `resets_at` (Unix time)."""
+
+    resets_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,7 +105,7 @@ def _parse(
 ) -> Reply:
     offered: list[str] | None = None
     started: dict[str, dict[str, Any]] = {}
-    limited = False
+    limited, resets_at = False, None
     for line in lines:
         try:
             event = json.loads(line)
@@ -113,7 +115,8 @@ def _parse(
         if kind == "system" and event.get("subtype") == "init":
             offered = event.get("tools", [])
         elif kind == "rate_limit_event":
-            limited = event.get("rate_limit_info", {}).get("status") == "rejected"
+            info = event.get("rate_limit_info", {})
+            limited, resets_at = info.get("status") == "rejected", info.get("resetsAt")
         elif kind == "result":
             result |= event
         elif kind in ("assistant", "user"):
@@ -142,12 +145,12 @@ def _parse(
         if any(c.error and _UNREACHABLE.search(c.output) for c in calls):
             raise CallFailure("the search server stopped answering during the session")
     if not result:
-        raise (LimitReached if limited else CallFailure)("the session ended without a result")
+        raise _stopped("the session ended without a result", limited, resets_at)
     output = result.get("structured_output")
     if result.get("is_error") or not isinstance(output, dict):
         message = f"{result.get('subtype')}: {str(result.get('result'))[:300]}"
         reached = limited or "limit reached" in message.lower() or "hit your limit" in message.lower()
-        raise (LimitReached if reached else CallFailure)(message)
+        raise _stopped(message, reached, resets_at)
     used = result.get("usage") or {}
     return Reply(
         output,
@@ -161,6 +164,14 @@ def _parse(
         result.get("total_cost_usd") or 0.0,
         result.get("num_turns") or 1,
     )
+
+
+def _stopped(message: str, limited: bool, resets_at: float | None) -> CallFailure:
+    if not limited:
+        return CallFailure(message)
+    failure = LimitReached(message)
+    failure.resets_at = resets_at
+    return failure
 
 
 def mcp_config(server: Server) -> dict[str, Any]:
@@ -192,6 +203,8 @@ def environment(base: Mapping[str, str]) -> dict[str, str]:
         if k in keep or not k.upper().startswith(("CLAUDE", "ORCA_", "INDEXER_", "MCP_"))
     }
     return env | {
+        # A prompt is used again within seconds or never, and an hour in the cache costs more to write.
+        "FORCE_PROMPT_CACHING_5M": "1",
         "MCP_CONNECTION_NONBLOCKING": "0",
         "MCP_CONNECT_TIMEOUT_MS": str(CONNECT_MS),
         "MCP_TIMEOUT": str(CONNECT_MS),

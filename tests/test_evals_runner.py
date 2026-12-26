@@ -10,6 +10,7 @@ import uvicorn
 from evals_fakes import docs, question
 from mcp.server.mcpserver import Context, MCPServer
 
+from indexer.evals.__main__ import run_to_the_end
 from indexer.evals.access import Case, build_overlay, cases_for
 from indexer.evals.arms import ARMS, Arm, variant
 from indexer.evals.claude import CallFailure, LimitReached, Reply, SetupFailure, ToolCall
@@ -87,9 +88,9 @@ class FakeModel:
         fields = schema["properties"]
         if "aligned" in fields:
             self.judged += 1
-            return Reply({"aligned": "yes", "reason": "same"}, cost_usd=0.01)
-        if "verdicts" in fields:
-            return Reply({"verdicts": [True] * len(json.loads(prompt)["required_subfacts"])}, cost_usd=0.01)
+            facts = json.loads(prompt).get("required_subfacts", [])
+            covered = {"covered": [True] * len(facts)} if facts else {}
+            return Reply({"aligned": "yes", "reason": "same", **covered}, cost_usd=0.02)
         if "supported" in fields:
             return Reply({"supported": [True] * len(json.loads(prompt)["claims"]), "admits_gap": False})
         with self.lock:
@@ -216,7 +217,7 @@ def test_a_failed_verdict_keeps_the_paid_answer(server, tmp_path):
 
 def test_stops_at_the_usage_limit_or_the_budget(server, tmp_path):
     made, _ = runner(server, tmp_path / "a", FakeModel({2: LimitReached("later")}), workers=1)
-    assert made.run([ARMS["agent"], ARMS["oneshot"]], CASES[:4]) == {"done": 1, "failed": 1, "skipped": 6}
+    assert made.run([ARMS["agent"], ARMS["oneshot"]], CASES[:4]) == {"done": 1, "failed": 0, "skipped": 7}
     made, _ = runner(server, tmp_path / "b", FakeModel(), workers=1, max_cost_usd=0.2)
     assert made.run([ARMS["agent"]], CASES[:4]) == {"done": 2, "failed": 0, "skipped": 2}
 
@@ -388,3 +389,34 @@ def test_replies_may_leave_out_empty_fields():
     assert ranking(lambda name, arguments: {}, "q", 5) == []
     assert ranking(lambda name, arguments: {"results": [{"ref": "a"}]}, "q", 5) == ["a"]
     assert read_text(lambda name, arguments: {"parts": [{"text": "body"}]}, "a").endswith("body")
+
+
+def test_a_run_waits_for_the_usage_limit_and_then_finishes(server, tmp_path):
+    limit = LimitReached("hit your limit")
+    limit.resets_at = 1000.0
+    made, _ = runner(server, tmp_path, FakeModel({2: limit}), workers=1)
+    slept = []
+    counts = run_to_the_end(made, [ARMS["agent"]], CASES[:3], True, slept.append, lambda: 400.0)
+    assert counts == {"done": 3, "failed": 0, "skipped": 0} and slept == [660.0]
+    run = summarise(tmp_path, DATASET, "t")
+    assert run["failed_attempts"] == 0 and run["arms"]["agent"]["quality"]["score"]["mean"] == 1
+
+
+def test_sealed_questions_open_once_per_code_and_arm(server, tmp_path):
+    ledger = tmp_path / "ledger.jsonl"
+
+    def sealed(folder, reopen=False, ledger=ledger):
+        made, _ = runner(server, tmp_path / folder, FakeModel())
+        made._split, made._ledger, made._reopen = "sealed", ledger, reopen
+        return made.run([ARMS["bm25"]], CASES[:2])
+
+    with pytest.raises(RunError, match="ledger"):
+        sealed("none", ledger=None)
+    assert sealed("a")["done"] == 2 and sealed("a")["done"] == 2  # the second resumes the first
+    with pytest.raises(RunError, match="already saw the sealed"):
+        sealed("b")
+    sealed("b", reopen=True)
+    entries = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [e["reopened"] for e in entries] == [False, True]
+    assert {e["arm"] for e in entries} == {"bm25"} and all(e["code"] and e["commit"] for e in entries)
+    assert "q0" not in ledger.read_text()

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import ast
 import json
+import mmap
 import os
 import random
 import re
+import tempfile
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from hashlib import sha1, sha256
@@ -32,14 +34,30 @@ class DatasetError(Exception):
     """The files are missing or are not the ones this benchmark was set up with."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class Stored:
+    """Text kept in a file."""
+
+    view: mmap.mmap
+    start: int
+    size: int
+
+    def read(self) -> str:
+        return self.view[self.start : self.start + self.size].decode()
+
+
+@dataclass(frozen=True, slots=True)
 class Doc:
     id: str
     source: str
     channel: str | None  # the container the dataset names, if any
     title: str
-    body: str
+    text: str | Stored
     created: datetime
+
+    @property
+    def body(self) -> str:
+        return self.text if isinstance(self.text, str) else self.text.read()
 
 
 @dataclass(frozen=True)
@@ -308,9 +326,12 @@ def saga_question(question: dict[str, Any], answer: dict[str, Any]) -> Question:
 
 
 def load_saga(root: Path, subset: str = "S") -> Dataset:
-    """Subset S holds the 150 development questions, M all 580 open ones. The blind split is never read."""
-    if subset not in ("S", "M"):
-        raise DatasetError("The Saga subset must be S or M")
+    """S has the documents for the 150 development questions, M for all 580 open ones, full has all 809,170.
+
+    The blind split is never read.
+    """
+    if subset not in ("S", "M", "full"):
+        raise DatasetError("The Saga subset must be S, M or full")
     folder = root / "saga"
 
     def lines(name: str) -> list[dict[str, Any]]:
@@ -319,30 +340,49 @@ def load_saga(root: Path, subset: str = "S") -> Dataset:
     answers = {a["question_id"]: a for a in lines("open-reference-answers.jsonl")}
     dev = frozenset(json.loads((folder / "subset_S_questions.json").read_text("utf-8")))
     check_split("EnterpriseSaga", dev, SAGA_SPLIT)
-    inside = set(json.loads((folder / f"subset_{subset}_questions.json").read_text("utf-8")))
+    chosen = "M" if subset == "full" else subset
+    inside = set(json.loads((folder / f"subset_{chosen}_questions.json").read_text("utf-8")))
     questions = [
         saga_question(q, answers[q["question_id"]])
         for q in lines("open-questions.jsonl")
         if q["question_id"] in inside
     ]
-    rows = (
-        _duckdb()
-        .execute(
-            "select path, source, text from read_parquet(?) order by 1",
-            [str(folder / f"subset_{subset}.parquet")],
-        )
-        .fetchall()
-    )
+    file = "corpus_norm.parquet" if subset == "full" else f"subset_{subset}.parquet"
+    order = "" if subset == "full" else " order by 1"
+    rows = _duckdb().execute(f"select path, source, text from read_parquet(?){order}", [str(folder / file)])
+    if subset == "full":
+        docs = _stored(saga_doc(*row) for row in _rows(rows))
+    else:
+        docs = [saga_doc(*row) for row in rows.fetchall()]
     published = json.loads((folder / "open/open-evaluation-protocol.json").read_text("utf-8"))["prompts"]
     return Dataset(
         f"enterprisesaga-{subset}",
         questions,
-        [saga_doc(*row) for row in rows],
+        docs,
         dev,
         frozenset(q.id for q in questions) - dev,
         {"correctness": published["correctness"], "fact": published["answer_subfact_coverage"]},
         ("EnterpriseSaga states no licence. This file holds measurements only, not its text.",),
     )
+
+
+def _rows(found: Any) -> Iterator[tuple[Any, ...]]:
+    while some := found.fetchmany(2_000):
+        yield from some
+
+
+def _stored(docs: Iterable[Doc]) -> list[Doc]:
+    """The same documents with their text in a temporary file, for a corpus larger than free memory."""
+    file = tempfile.TemporaryFile(prefix="indexer-eval-")  # noqa: SIM115 - lives as long as the documents
+    places, end = [], 0
+    for doc in docs:
+        data = doc.body.encode()
+        file.write(data)
+        places.append((replace(doc, text=""), end, len(data)))  # lets go of the text
+        end += len(data)
+    file.flush()
+    view = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+    return [replace(doc, text=Stored(view, start, size)) for doc, start, size in places]
 
 
 def load(name: str, root: Path, options: Mapping[str, Any]) -> Dataset:
