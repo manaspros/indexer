@@ -907,7 +907,12 @@ def test_rejected_item_is_accepted_from_older_data_only_in_the_container_it_move
 
 
 def files(store_path):
-    return b"".join(p.read_bytes() for p in store_path.parent.glob(store_path.name + "*"))
+    for _ in range(100):
+        try:
+            return b"".join(p.read_bytes() for p in store_path.parent.glob(store_path.name + "*"))
+        except (PermissionError, FileNotFoundError):    # SQLite holds a lock on Windows, or removed the log
+            time.sleep(0.05)
+    raise AssertionError("the database files stayed locked")
 
 
 def test_forgetting_a_source_leaves_nothing_of_it_in_the_files(tmp_path, clock):

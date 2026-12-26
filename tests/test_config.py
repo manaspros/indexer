@@ -1,5 +1,6 @@
 import os
 import stat
+import subprocess
 
 import pytest
 
@@ -94,3 +95,20 @@ def test_secret_file_is_private_and_loose_files_are_refused_on_windows(tmp_path)
 ])
 def test_windows_permission_text_is_judged(sddl, loose):
     assert cfg.sddl_is_loose(sddl) is loose
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_folder_others_can_read_is_refused(tmp_path, existing):
+    home = tmp_path / "shared"
+    home.mkdir()
+    if existing:
+        Config.create(home)
+    if os.name == "nt":
+        subprocess.run(["icacls", str(home), "/grant", "*S-1-1-0:(OI)(CI)R"], capture_output=True, check=True)
+        with pytest.raises(ConfigError, match="other users"):
+            Config.create(home)
+        assert (home / "config.toml").exists() is existing
+    else:
+        home.chmod(0o755)
+        Config.create(home)
+        assert not cfg.readable_by_others(home)

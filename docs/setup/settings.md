@@ -25,6 +25,27 @@ Raising the two `max_age` limits means a person who lost access can keep it here
 
 `excluded_sources` and `excluded_containers` hide content that is already stored. They don't delete it: use `indexer disconnect` for that.
 
-**Approved terms.** Put company terms your team has reviewed in `terms.json` in the same folder. `get_entity` then accepts them as names.
+**Approved terms.** Put company terms your team has reviewed in `terms.json` in the same folder. `read_source`, `get_entity` and `get_history` then accept a term as a name for the items it links to that the caller can read. Restart the server after changing the file.
 
-**Secrets** are files in `secrets/`, readable only by you, or environment variables: `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN`, `INDEXER_SLACK_TOKEN`, `INDEXER_SLACK_APP_TOKEN` and `INDEXER_AGENT_TOKEN` (for `serve --stdio` without `--agent`). The environment wins. The server refuses a secret file that other users can read.
+```json
+{
+  "terms": [
+    {
+      "name": "Checkout",
+      "definition": "The service that takes payments.",
+      "audience": "everyone",
+      "aliases": ["cart service"],
+      "linked_items": ["linear:issue:4f1c"],
+      "approved_by": "github:user:12345",
+      "approved_at": "2026-12-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+- `audience` is who may see the term: `"everyone"`, or a list of container ids such as `["slack:channel:C0123"]`, for people who can read all of them. `indexer containers` lists them.
+- `linked_items` are refs, as search results give them.
+- `approved_by` and `approved_at` go together. A term without them does nothing.
+- An unknown field is an error, and the server doesn't start.
+
+**Secrets** are files in `secrets/`, readable only by you, or environment variables: `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN`, `INDEXER_SLACK_TOKEN`, `INDEXER_SLACK_APP_TOKEN` and `INDEXER_AGENT_TOKEN` (for `serve --stdio` without `--agent`). The environment wins, but is never saved: a server that an MCP client starts usually can't see it, so save the token with `indexer connect` instead. The server refuses a secret file that other users can read.

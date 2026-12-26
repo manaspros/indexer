@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -20,13 +21,16 @@ from typing import Any
 from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
-from .models import Grant
+from .models import AccessHealth, Grant
+from .ports import Unfinished
 from .profiles import describe, estimate, profile_names
-from .sync import Scheduler, describe_error, forget_jobs
+from .sync import Scheduler, database_problem, describe_error, forget_jobs
 
 # Results of our own benchmark runs. They come with the source code, not with an installed package.
 RUNS = Path(__file__).parents[2] / "docs" / "benchmarks" / "results"
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
+NO_CONTAINERS = AccessHealth(0, 0, 0)
+OUT_OF_DATE = "their reader lists were not confirmed within the limit"
 
 
 def make_connector(config: Config, source: str, secret: Secret) -> Any:
@@ -56,10 +60,9 @@ def make_scheduler(app: App) -> Scheduler:
     factories = {source: factory(source) for source in config.enabled_sources()}
     listening = {"slack"} & set(factories) if config.secret("slack_app") else set()
     return Scheduler(
-        config.db_path, app.store, factories, listen=listening, embed_pending=app.embed_pending,
+        config.db_path, app.store, factories, listen=listening, embed=app.embed,
         content_every=timedelta(minutes=config.content_minutes),
-        access_every=timedelta(minutes=config.access_minutes),
-        max_age_restricted=config.max_age_restricted, max_age_members=config.max_age_members)
+        access_every=timedelta(minutes=config.access_minutes))
 
 
 # Commands. Each returns an exit code.
@@ -175,17 +178,48 @@ def cmd_sync(args: argparse.Namespace) -> int:
         done = scheduler.run_once(args.source, sweep=args.full)
         for job in scheduler.status():
             if job.last_error:
-                print(f"{job.source} {job.kind} failed: {job.last_error}")
-    print("Up to date." if done else "Some work failed or is already running in another process. "
-          "See `indexer status`.")
+                print(f"{job.source} {job.kind} did not finish: {job.last_error}")
+        unfinished = _unfinished(app, args.source)
+    for line in unfinished:
+        print(line)
+    if not done:
+        print("Some work failed or is already running in another process. See `indexer status`.")
+    elif unfinished:
+        print("Everything else is up to date. Run this again to go on, or leave `indexer serve` running.")
+    else:
+        print("Up to date.")
     return 0 if done else 1
 
 
-def _status(config: Config, scheduler: Scheduler) -> dict[str, Any]:
+def _importing(app: App, source: str) -> int | None:
+    """How many channels still miss old messages. None if unknown, or if the source has no slow import."""
+    if source != "slack":
+        return None
+    from .connectors.slack import channels_importing
+    return channels_importing(app.store.cursor(source))
+
+
+def _unfinished(app: App, only: str | None = None) -> list[str]:
+    return [f"{source}: older messages of {count} channels are still being imported."
+            for source in app.config.enabled_sources() if only in (None, source)
+            if (count := _importing(app, source))]
+
+
+def _import_state(app: App) -> list[str]:
+    if "slack" in app.config.enabled_sources() and _importing(app, "slack") is None:
+        return ["slack: the import of older messages has not started."]
+    return _unfinished(app)
+
+
+def _status(app: App, scheduler: Scheduler) -> dict[str, Any]:
+    config, health = app.config, app.store.access_health()
+
     def when(at: datetime | None) -> str | None:
         return at.isoformat(timespec="seconds") if at else None
     sources: dict[str, Any] = {
-        source: {"hidden": scheduler.hidden(source), "jobs": {}} for source in config.enabled_sources()}
+        source: {"containers": asdict(health.get(source, NO_CONTAINERS)),
+                 "channels_importing": _importing(app, source), "jobs": {}}
+        for source in config.enabled_sources()}
     for job in scheduler.status():
         sources.setdefault(job.source, {"jobs": {}})["jobs"][job.kind] = {
             "last_success": when(job.last_success), "last_attempt": when(job.last_attempt),
@@ -207,12 +241,18 @@ def cmd_import_slack(args: argparse.Namespace) -> int:
     applied = 0
     with closing(build(config)) as app:
         export = SlackExport(args.path, live=make_connector(config, "slack", secret))
-        for batch in export.batches():
-            app.store.apply(batch)
-            applied += len(batch.items)
+        missing = None
+        try:
+            for batch in export.batches():
+                app.store.apply(batch)
+                applied += len(batch.items)
+        except Unfinished as error:
+            missing = error
     print(f"Imported {applied} messages. Skipped {len(export.skipped_channels)} channels the app is not in.\n"
           "Next: indexer sync slack")
-    return 0
+    if missing:
+        print(f"Not finished: {missing}")
+    return 1 if missing else 0
 
 
 def cmd_reset_vectors(args: argparse.Namespace) -> int:
@@ -230,7 +270,8 @@ def cmd_reset_vectors(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     with closing(build(config)) as app:
-        status = _status(config, make_scheduler(app))
+        status = _status(app, make_scheduler(app))
+        unfinished = _import_state(app)
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
@@ -240,27 +281,64 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not config.enabled_sources():
         print("No source is connected. Run `indexer connect github` first.")
     for source, state in status["sources"].items():
-        hidden = [mode for mode, is_hidden in state.get("hidden", {}).items() if is_hidden]
-        print(f"\n{source}" + (f"   HIDDEN: {', '.join(hidden)}" if hidden else ""))
+        print(f"\n{source}")
         for kind, job in state["jobs"].items():
             line = f"  {kind:<8} last success {job['last_success'] or 'never'}"
             if job["failures"]:
                 line += (f"   {job['failures']} failures, last: {job['last_error']}, "
                          f"next try {job['next_due']}")
             print(line)
+        counts = state.get("containers", {})
+        if counts.get("incomplete"):
+            print(f"  {counts['incomplete']} of {counts['containers']} hidden from everyone: "
+                  f"{_cause(source)}. `indexer containers` shows which")
+        if counts.get("out_of_date"):
+            print(f"  {counts['out_of_date']} of {counts['containers']} hidden from everyone: "
+                  f"{OUT_OF_DATE}. `indexer containers` shows which")
+    if unfinished:
+        print("\n" + "\n".join(unfinished))
     return 0
+
+
+def _cause(source: str) -> str:
+    """Why a reader list is probably incomplete."""
+    if source == "github":
+        return ("GitHub did not give the full list of collaborators. The token probably lacks write access, "
+                "which GitHub asks for to list them")
+    return (f"{source.capitalize()} did not give the full list of members. "
+            "The app or key may lack access to it")
 
 
 def cmd_containers(args: argparse.Namespace) -> int:
     """For the administrator only: this list ignores everyone's access."""
+    from .store import _excluded  # the rule that is enforced, so that this list cannot disagree with it
     config = Config.load(args.home)
     build(config).close()       # makes sure the table exists
     with closing(sqlite3.connect(config.db_path)) as db:
-        rows = db.execute("SELECT id, kind, name, acl_mode FROM containers ORDER BY id").fetchall()
-    for id, kind, name, mode in rows:
-        excluded = "  EXCLUDED" if (id in config.excluded_containers
-                                    or id.partition(":")[0] in config.excluded_sources) else ""
-        print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}{excluded}")
+        rows = db.execute("SELECT id, kind, name, acl_mode, source, acl_complete, observed_at"
+                          " FROM containers ORDER BY id").fetchall()
+        excluded = _excluded(db, config.admin_rules, {row[0] for row in rows})
+        derived = {id for (id,) in db.execute("SELECT container_id FROM container_parents")}
+    now = utc_now()
+    oldest = {"members": now - config.max_age_members, "restricted": now - config.max_age_restricted}
+    causes: set[str] = set()
+    for id, kind, name, mode, source, complete, observed_at in rows:
+        marks = ""
+        if id in config.excluded_containers or source in config.excluded_sources:
+            marks = "  EXCLUDED"
+        elif id in excluded:
+            marks = "  EXCLUDED: " + ("everything it comes from is" if id in derived else "by its earlier id")
+        if not complete:
+            marks += "  HIDDEN: reader list incomplete"
+            causes.add(f"{source}, incomplete: {_cause(source)}.")
+        elif observed_at < oldest[mode].timestamp():
+            marks += "  HIDDEN: reader list out of date"
+            causes.add(f"Out of date: {OUT_OF_DATE}. See `indexer status`.")
+        print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}"
+              f"{marks}")
+    if causes:
+        print("\nHidden from everyone until the reader list is good again.")
+        print("\n".join(sorted(causes)))
     return 0
 
 
@@ -428,11 +506,13 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
 
     with closing(build(config)) as app:
         try:
-            scheduler = make_scheduler(app)
+            make_scheduler(app)
         except ConfigError as error:        # such as a token file that others can read
             yield "FAIL", str(error)
             return
-        people = app.store.people()
+        people, health = app.store.people(), app.store.access_health()
+        for line in _unfinished(app):
+            yield "warn", line
         if not config.enabled_sources():
             yield "FAIL", "no source is connected: run `indexer connect github`"
         for source in config.enabled_sources():
@@ -443,12 +523,19 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
                 continue
             if not has_token:
                 yield "FAIL", f"{source}: no token. Run `indexer connect {source}`"
-            hidden = [mode for mode, is_hidden in scheduler.hidden(source).items() if is_hidden]
-            if hidden:
-                yield "FAIL", (f"{source}: no access sync within the limit, so this content is hidden: "
-                               f"{', '.join(hidden)}. Run `indexer sync`")
-            else:
+            counts = health.get(source, NO_CONTAINERS)
+            if not counts.containers:
+                yield "FAIL", f"{source}: nothing synced yet. Run `indexer sync`"
+            elif not counts.incomplete and not counts.out_of_date:
                 yield "ok", f"{source}: access lists are fresh"
+            if counts.incomplete:
+                yield ("FAIL" if counts.incomplete == counts.containers else "warn",
+                       f"{source}: {counts.incomplete} of {counts.containers} hidden from everyone: "
+                       f"{_cause(source)}. `indexer containers` shows which")
+            if counts.out_of_date:
+                yield ("FAIL" if counts.out_of_date == counts.containers else "warn",
+                       f"{source}: {counts.out_of_date} of {counts.containers} hidden from everyone: "
+                       f"{OUT_OF_DATE}. Run `indexer sync`, or see `indexer status`")
             if not any(p.startswith(f"{source}:") for person in people for p in person.principals):
                 yield "warn", f"{source}: no person has an account here, so nobody can read it"
     if not any(a.state(datetime.now(UTC)) == "active"
@@ -563,6 +650,14 @@ def main(argv: list[str] | None = None) -> int:
         print(error, file=sys.stderr)
     except KeyboardInterrupt:
         return 130
+    except sqlite3.Error as error:
+        if problem := database_problem(error):
+            busy = "is busy" in problem
+            print(f"{problem[0].upper()}{problem[1:]}. " + (
+                "Wait a minute and run this again, or stop `indexer serve` first." if busy
+                else f"The file is {args.home / 'index.db'}."), file=sys.stderr)
+        else:
+            print(f"Unexpected database error: {describe_error(error)}.", file=sys.stderr)
     except Exception as error:
         # Messages can hold tokens, URLs and private names.
         print(f"Unexpected error: {describe_error(error)}. `indexer doctor` checks the setup.",

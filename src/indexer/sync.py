@@ -18,13 +18,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .auth import utc_now
+from .dense import EmbedReport
 from .models import SyncBatch
-from .ports import Connector, Store
+from .ports import Connector, Store, Unfinished
 
 log = logging.getLogger("indexer.sync")
 
 FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
+LONGEST_UNFINISHED = timedelta(hours=1)     # until the parts a run left out are tried again
 LEASE = timedelta(minutes=2)
 # Linear only: an issue moved out of the key's sight stays readable until a sweep misses it.
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
@@ -61,12 +63,10 @@ class JobStatus:
 class Scheduler:
     def __init__(self, path: Path, store: Store, connectors: Mapping[str, Callable[[], Connector]], *,
                  listen: Iterable[str] = (),
-                 embed_pending: Callable[[int], int] | None = None,
+                 embed: Callable[[int], EmbedReport] | None = None,
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
                  sweep_every: timedelta = timedelta(days=1),
-                 max_age_restricted: timedelta = timedelta(hours=1),
-                 max_age_members: timedelta = timedelta(hours=24),
                  clock: Callable[[], datetime] = utc_now,
                  jitter: Callable[[], float] = random.random,
                  tick: float = 1.0) -> None:
@@ -75,10 +75,9 @@ class Scheduler:
         self._connectors = dict(connectors)
         self._built: dict[str, Connector] = {}
         self._build_lock = threading.Lock()
-        self._embed_pending = embed_pending
+        self._embed_batch = embed
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
                        "listen": timedelta(0), "sweep": sweep_every}
-        self._limits = {"restricted": max_age_restricted, "members": max_age_members}
         self._clock = clock
         self._jitter = jitter
         self._tick = tick
@@ -89,7 +88,7 @@ class Scheduler:
         self._jobs = [(source, kind) for kind in ("access", "content") for source in self._connectors]
         self._jobs += [(source, "sweep") for source in self._connectors]
         self._jobs += [(source, "listen") for source in listen]
-        if embed_pending is not None:
+        if embed is not None:
             self._jobs.append(("local", "embed"))
         with self._db() as db:
             db.execute(SCHEMA)
@@ -152,6 +151,9 @@ class Scheduler:
             self._release(source, kind)
             return False
         except Exception as error:
+            if kind == "content" and isinstance(error, Unfinished):
+                # Everyone sees this time. A channel few people can open must not hold it back.
+                self._store.record_sync(source, slot)
             wait = self._record_failure(source, kind, error)
             log.warning("%s %s failed: %s; next try in %ds",
                         source, kind, describe_error(error), wait.total_seconds())
@@ -195,12 +197,11 @@ class Scheduler:
         return connector.access(sweep=kind == "sweep")
 
     def _embed(self, source: str, kind: str) -> None:
-        assert self._embed_pending is not None
-        before: int | None = None
-        while (waiting := self._embed_pending(EMBED_BATCH)) > 0:
-            if before is not None and waiting >= before:
-                raise RuntimeError("embedding makes no progress")
-            before = waiting
+        assert self._embed_batch is not None
+        # The queue can grow meanwhile: an import may add text faster than the model reads it.
+        while (report := self._embed_batch(EMBED_BATCH)).remaining > 0:
+            if report.embedded == 0:
+                raise EmbeddingStuck
             if not self._renew(source, kind) or self._stop.is_set():
                 raise _Stopped
 
@@ -210,16 +211,6 @@ class Scheduler:
         with self._db() as db:
             rows = {(r["source"], r["kind"]): r for r in db.execute("SELECT * FROM sync_jobs")}
         return [_status(rows[job]) for job in self._jobs]
-
-    def hidden(self, source: str) -> dict[str, bool]:
-        """Whether the source's restricted and member-wide containers are past their published limit.
-
-        This is the operator's estimate from the last full access sync. The store decides per container.
-        """
-        access = next(s for s in self.status() if (s.source, s.kind) == (source, "access"))
-        now = self._clock()
-        return {mode: access.last_success is None or now - access.last_success > limit
-                for mode, limit in self._limits.items()}
 
     # Job state
 
@@ -296,14 +287,16 @@ class Scheduler:
             row = db.execute("SELECT failures FROM sync_jobs WHERE source = ? AND kind = ?",
                              (source, kind)).fetchone()
             failures = (row[0] if row else 0) + 1
-            wait = self._retry_in(kind, failures, error)
+            wait = self._retry_in(source, kind, failures, error)
             db.execute(
                 """UPDATE sync_jobs SET failures = ?, last_error = ?, next_due = ?,
                    lease_owner = NULL, lease_until = 0 WHERE source = ? AND kind = ? AND lease_owner = ?""",
                 (failures, describe_error(error), (now + wait).timestamp(), source, kind, self._owner))
         return wait
 
-    def _retry_in(self, kind: str, failures: int, error: Exception) -> timedelta:
+    def _retry_in(self, source: str, kind: str, failures: int, error: Exception) -> timedelta:
+        if isinstance(error, Unfinished):
+            return min(self._interval(source, kind), LONGEST_UNFINISHED)
         # An access sync never waits longer than its normal interval, or retries alone could pass the limit.
         longest = self._every["access"] if kind == "access" else LONGEST_RETRY
         wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
@@ -327,12 +320,34 @@ def forget_jobs(path: Path, source: str) -> bool:
         return not busy
 
 
+class EmbeddingStuck(RuntimeError):
+    """Chunks are waiting and none could be embedded: the model is failing."""
+
+
 class _Stopped(Exception):
     """The scheduler was asked to stop part-way through a job. Not a failure."""
 
 
+def database_problem(error: sqlite3.Error) -> str | None:
+    """A common database failure in plain words."""
+    return {
+        sqlite3.SQLITE_BUSY: "the index is busy, because another indexer process is writing to it",
+        sqlite3.SQLITE_LOCKED: "the index is busy, because another indexer process is writing to it",
+        sqlite3.SQLITE_FULL: "the disk is full",
+        sqlite3.SQLITE_READONLY: "the index file cannot be written to",
+        sqlite3.SQLITE_CANTOPEN: "the index file cannot be opened",
+        sqlite3.SQLITE_IOERR: "the disk failed to read or write the index file",
+        sqlite3.SQLITE_CORRUPT: "the index file is damaged",
+        sqlite3.SQLITE_NOTADB: "the index file is damaged",
+    }.get(getattr(error, "sqlite_errorcode", 0) & 0xFF)
+
+
 def describe_error(error: Exception) -> str:
-    """Messages can hold tokens, URLs and private names, so keep only the type and HTTP status."""
+    """Messages can hold tokens, URLs and private names, so keep only the type and status."""
+    if isinstance(error, Unfinished):       # its message is made to be shown
+        return str(error)
+    if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
+        return reason
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
 
