@@ -101,7 +101,7 @@ def test_odd_whitespace_does_not_make_chunking_quadratic():
 
 
 def test_nearly_empty_sections_join_the_next_one():
-    body = "# A\n## B\n" + "text " * 400 + "\n" + "# h\n" * 1000
+    body = "# A\n## B\n" + "text " * 200 + "\n" + "# h\n" * 1000
     pieces = chunk_item(item(body, "T"), "docs")
     assert pieces[0].prefix == "T > A > B"
     assert pieces[0].text.startswith("# A\n## B\ntext")

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import sqlite3
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
 from pathlib import Path
@@ -37,6 +39,7 @@ from .models import (
 from .ports import ChunkIndex, RefExtractor
 
 log = logging.getLogger(__name__)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # Times are UTC epoch seconds. `observed_at` is when the source was read; older data never overrides newer.
 _SCHEMA = """
@@ -103,7 +106,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS changes_once ON changes(
     item_id, at, field, ifnull(old, x''), ifnull(new, x''), ifnull(actor_id, x''));
 CREATE INDEX IF NOT EXISTS changes_actor ON changes(actor_id);
 
-CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, cursor TEXT, synced_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, cursor TEXT, synced_at REAL);
 CREATE TABLE IF NOT EXISTS acl_version(version INTEGER NOT NULL);
 INSERT INTO acl_version SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM acl_version)
 """
@@ -202,6 +205,41 @@ class SqliteStore:
                 ", ".join(rejected[:20]),
             )
 
+    def record_sync(self, source: str, at: datetime) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO sync_state(source, synced_at) VALUES (?, ?)"
+                " ON CONFLICT(source) DO UPDATE SET synced_at = excluded.synced_at",
+                (source, _epoch(at)),
+            )
+
+    def forget_source(self, source: str) -> None:
+        """Stop syncing the source first: a batch that arrives later is stored again."""
+        if source == identity.LOCAL_SOURCE:
+            raise ValueError("people added by the administrator are not a source")
+        with self._transaction() as db:
+            _forget(db, source, self._indexes)
+            _bump_acl_version(db)
+        self._shrink()
+
+    def _shrink(self) -> None:
+        """Rewrite the file without its free pages, and empty the write-ahead log."""
+        with self._lock:
+            # VACUUM writes a full copy, then writes it again through the log.
+            needed = 2 * self._path.stat().st_size
+            if disk_free(self._path) < needed:
+                raise OSError(
+                    f"The data was deleted, but shrinking the file needs {needed:,} bytes"
+                    " of free disk space. Free some and forget the source again."
+                )
+            self._db.execute("VACUUM")
+            [(blocked, _, _)] = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if blocked:
+            raise OSError(
+                "The data was deleted, but a running search kept the log file in use."
+                " Forget the source again."
+            )
+
     def add_person(self, name: str, email: str) -> str:
         with self._transaction() as db:
             _bump_acl_version(db)
@@ -243,11 +281,13 @@ class SqliteStore:
 
     def _resolve(self, db: sqlite3.Connection, caller: Caller) -> Scope:
         [(version,)] = db.execute("SELECT version FROM acl_version")
-        accounts = db.execute(
-            f"SELECT id, source, is_member FROM principals WHERE kind = 'user' AND active AND id {_IN}",
-            (_json(identity.principals_of(db, caller.person_id)),),
-        ).fetchall()
         oldest = self._oldest_allowed()
+        # An old account record cannot show that someone is still a member of the workspace.
+        accounts = db.execute(
+            "SELECT id, source, is_member AND observed_at >= ? FROM principals"
+            f" WHERE kind = 'user' AND active AND id {_IN}",
+            (oldest["members"], _json(identity.principals_of(db, caller.person_id))),
+        ).fetchall()
         readable = db.execute(
             _READABLE,
             {
@@ -355,7 +395,8 @@ class SqliteStore:
             rows = db.execute(f"SELECT id, source FROM containers WHERE id {_IN}", (_json(scope.containers),))
             sources = {source for id, source in rows.fetchall() if id in containers}
             rows = db.execute(
-                f"SELECT source, synced_at FROM sync_state WHERE source {_IN}", (_json(sources),)
+                f"SELECT source, synced_at FROM sync_state WHERE synced_at IS NOT NULL AND source {_IN}",
+                (_json(sources),),
             )
             return {source: _time(at) for source, at in rows}
 
@@ -396,10 +437,11 @@ class SqliteStore:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield self._db
+                self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
 
 
 class _Containers:
@@ -436,7 +478,7 @@ class _Apply:
         now: datetime,
     ) -> None:
         self.db = db
-        self.batch = batch
+        self.batch = _clean_batch(batch)
         self.indexes = indexes
         self.extract_refs = extract_refs
         self.now = _epoch(now)
@@ -501,7 +543,10 @@ class _Apply:
         )
 
     def _delete_items(self, ids: Iterable[str]) -> None:
-        """Always obeyed, even if an item was read after its deletion event: reads can lag behind."""
+        """Always obeyed, even if an item was read after its deletion event: reads can lag behind.
+
+        Links that other items give evidence for stay. Nobody sees them unless the item comes back.
+        """
         ids = set(ids)
         if not ids:
             return
@@ -510,10 +555,7 @@ class _Apply:
         self._drop_links(
             _column(
                 self.db,
-                f"SELECT id FROM links WHERE src {_IN} OR dst {_IN}"
-                f" UNION SELECT link_id FROM link_evidence WHERE item_id {_IN}",
-                listed,
-                listed,
+                f"SELECT link_id FROM link_evidence WHERE item_id {_IN}",
                 listed,
             )
         )
@@ -527,11 +569,11 @@ class _Apply:
         self._bury(ids)
         self.stale_threads |= ids
 
-    def _bury(self, ids: Iterable[str]) -> None:
+    def _bury(self, ids: Iterable[str], moved_to: str | None = None) -> None:
         self.db.executemany(
-            "INSERT INTO tombstones VALUES (?, ?) ON CONFLICT(id) DO UPDATE"
-            " SET observed_at = max(observed_at, excluded.observed_at)",
-            [(id, self.observed_at) for id in ids],
+            "INSERT INTO tombstones VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE"
+            " SET observed_at = max(observed_at, excluded.observed_at), moved_to = excluded.moved_to",
+            [(id, self.observed_at, moved_to) for id in ids],
         )
 
     def _unbury(self, ids: Iterable[str]) -> None:
@@ -709,7 +751,14 @@ class _Apply:
     def _store_items(self) -> list[str]:
         incoming = {item.id: item for item in self.batch.items}
         seen = self._observed("items", "id", incoming) | self._observed("tombstones", "id", incoming)
-        outdated = {id for id in incoming if self.observed_at < seen.get(id, self.observed_at)}
+        moved_to = dict(
+            self.db.execute(f"SELECT id, moved_to FROM tombstones WHERE id {_IN}", (_json(incoming),))
+        )
+        outdated = {
+            id
+            for id, item in incoming.items()
+            if self.observed_at < seen.get(id, self.observed_at) and moved_to.get(id) != item.container_id
+        }
         fresh = {id: item for id, item in incoming.items() if id not in outdated}
         known = _column(
             self.db,
@@ -719,7 +768,7 @@ class _Apply:
         rejected = [id for id, item in fresh.items() if item.container_id not in known]
         self._delete_items(rejected)  # it is no longer where we last saw it
         for id in rejected:
-            del fresh[id]
+            self._bury([id], moved_to=fresh.pop(id).container_id)
 
         old = _load_items(self.db, fresh)
         reindex, retext = set(), set()
@@ -816,7 +865,7 @@ class _Apply:
         new = {
             _link_row(link)
             for link in self.batch.links
-            if link.evidence and not skipped.intersection((link.src, link.dst, *link.evidence))
+            if link.evidence and not skipped.intersection(link.evidence)
         }
         stored = {
             tuple(row): id
@@ -849,15 +898,77 @@ class _Apply:
 
     def _finish(self) -> None:
         self.db.execute(
-            "INSERT INTO sync_state VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET"
-            " cursor = ifnull(excluded.cursor, cursor), synced_at = max(synced_at, excluded.synced_at)",
-            (self.batch.source, self.batch.cursor, self.observed_at),
+            "INSERT INTO sync_state(source, cursor) VALUES (?, ?)"
+            " ON CONFLICT(source) DO UPDATE SET cursor = ifnull(excluded.cursor, cursor)",
+            (self.batch.source, self.batch.cursor),
         )
         if self.access_changed:
             _bump_acl_version(self.db)
 
 
 # --- helpers ----------------------------------------------------------------------------------------
+
+
+def disk_free(path: Path) -> int:
+    return shutil.disk_usage(path.parent).free
+
+
+def _forget(db: sqlite3.Connection, source: str, indexes: list[ChunkIndex]) -> None:
+    """Delete by source, by container, and by the source prefix that every id carries."""
+    prefix = source + ":"
+
+    def named(column: str) -> str:
+        return f"substr({column}, 1, {len(prefix)}) = ?"
+
+    containers = _column(db, f"SELECT id FROM containers WHERE source = ? OR {named('id')}", source, prefix)
+    items = _column(
+        db,
+        f"SELECT id FROM items WHERE source = ? OR {named('id')} OR container_id {_IN}",
+        source,
+        prefix,
+        _json(containers),
+    )
+    if chunks := _chunks_of(db, items):
+        for index in indexes:
+            index.remove(db, chunks)
+    links = _column(
+        db,
+        f"SELECT id FROM links WHERE {named('src')} OR {named('dst')} OR src {_IN} OR dst {_IN}"
+        f" UNION SELECT link_id FROM link_evidence WHERE {named('item_id')} OR item_id {_IN}",
+        prefix,
+        prefix,
+        _json(items),
+        _json(items),
+        prefix,
+        _json(items),
+    )
+    principals = _column(db, f"SELECT id FROM principals WHERE source = ? OR {named('id')}", source, prefix)
+    identity.forget(db, source, principals)
+    for table, column, ids in (
+        ("chunks", "item_id", items),
+        ("refs", "item_id", items),
+        ("item_principals", "item_id", items),
+        ("item_principals", "principal_id", principals),
+        ("changes", "item_id", items),
+        ("items", "id", items),
+        ("links", "id", links),
+        ("link_evidence", "link_id", links),
+        ("acl_principals", "container_id", containers),
+        ("acl_principals", "principal_id", principals),
+        ("containers", "id", containers),
+        ("incarnations", "container_id", containers),
+        ("tombstones", "id", items | containers),
+        ("group_members", "group_id", principals),
+        ("group_members", "member_id", principals),
+        ("member_lists", "group_id", principals),
+        ("principal_closure", "group_id", principals),
+        ("principal_closure", "member_id", principals),
+        ("principals", "id", principals),
+    ):
+        db.execute(f"DELETE FROM {table} WHERE {column} {_IN}", (_json(ids),))
+        if column != "link_id" and table not in ("links", "chunks"):
+            db.execute(f"DELETE FROM {table} WHERE {named(column)}", (prefix,))
+    db.execute("DELETE FROM sync_state WHERE source = ?", (source,))
 
 
 def _start_snapshot(db: sqlite3.Connection) -> None:
@@ -992,7 +1103,7 @@ def _indexed(item: Item) -> tuple[Any, ...]:
 
 def _referring(item: Item) -> tuple[Any, ...]:
     """What references are extracted from."""
-    return (item.title, item.body, item.properties.get("linked_urls"))
+    return (item.title, item.body, item.url, item.properties.get("key"), item.properties.get("linked_urls"))
 
 
 def _people_on(item: Item) -> set[str]:
@@ -1028,8 +1139,42 @@ def _json(values: Iterable[Any]) -> str:
 
 
 def _epoch(time: datetime) -> float:
-    return (time if time.tzinfo else time.replace(tzinfo=UTC)).timestamp()
+    return ((time if time.tzinfo else time.replace(tzinfo=UTC)) - _EPOCH).total_seconds()
 
 
 def _time(epoch: float) -> datetime:
-    return datetime.fromtimestamp(epoch, UTC)
+    return _EPOCH + timedelta(seconds=epoch)  # fromtimestamp() fails before 1970 on Windows
+
+
+def _clean_batch(batch: SyncBatch) -> SyncBatch:
+    """Replace broken characters (lone surrogates), which SQLite cannot store, in every text field."""
+    return replace(
+        batch,
+        containers=[replace(c, name=_clean(c.name)) for c in batch.containers],
+        principals=[replace(p, name=_clean(p.name)) for p in batch.principals],
+        items=[_clean_item(item) for item in batch.items],
+        changes=[replace(c, old=c.old and _clean(c.old), new=c.new and _clean(c.new)) for c in batch.changes],
+    )
+
+
+def _clean_item(item: Item) -> Item:
+    properties = json.dumps(item.properties, ensure_ascii=False)
+    texts = (item.title, item.body, item.url or "", item.status or "", properties)
+    if all(_clean(text) is text for text in texts):
+        return item
+    return replace(
+        item,
+        title=_clean(item.title),
+        body=_clean(item.body),
+        url=item.url and _clean(item.url),
+        status=item.status and _clean(item.status),
+        properties=json.loads(_clean(properties)),
+    )
+
+
+def _clean(text: str) -> str:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text

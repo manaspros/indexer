@@ -622,10 +622,15 @@ def test_incarnation_rises_when_a_deleted_container_returns(tmp_path, clock):
 
 def test_cursor_and_freshness(store):
     fill(store, cursor="1")
-    store.apply(batch(NOW - timedelta(hours=1)))
     store.apply(batch(source="g"))
     assert (store.cursor("s"), store.cursor("g"), store.cursor("?")) == ("1", None, None)
-    assert store.freshness(scope(store)) == {"s": NOW}
+    assert store.freshness(scope(store)) == {}
+    early = NOW - timedelta(hours=1)
+    for source in ("s", "g"):
+        store.record_sync(source, early)
+    store.apply(batch(items=[msg("s:h", "s:hidden")]))
+    assert store.freshness(scope(store)) == {"s": early}, "a hidden message must not move it"
+    assert store.cursor("s") == "1"
 
 
 def test_read_connection_is_read_only_and_holds_one_snapshot(store):
@@ -761,6 +766,7 @@ def test_every_read_hides_containers_whose_access_data_got_old(store, clock):
         changes=[Change("s:1", "status", "a", "b", NOW)],
         links=[Link("s:1", "assigned_to", "s:a", "recorded", ("s:1",))],
     )
+    store.record_sync("s", NOW)
     held = scope(store)
 
     def read_everything():
@@ -857,6 +863,87 @@ def test_rejected_item_is_accepted_from_older_data_only_in_the_container_it_move
     assert set(store.items(scope(store), ["s:1"])) == {"s:1"}
 
 
+# --- forgetting ------------------------------------------------------------------------------------
+
+
+def files(store_path):
+    return b"".join(p.read_bytes() for p in store_path.parent.glob(store_path.name + "*"))
+
+
+def test_forgetting_a_source_leaves_nothing_of_it_in_the_files(tmp_path, clock):
+    path = tmp_path / "x.db"
+    canary = "CANARYTEXT"
+    email = {"email": "a@co", "email_verified": True}
+    with SqliteStore(path, [CopyIndex()], AdminRules(), words_as_refs, clock=clock) as store:
+        fill(store, items=[msg("s:1")])
+        store.apply(batch(principals=[user("s:a", **email)]))
+        kept = dump(store)
+        store.apply(
+            batch(
+                source="g",
+                cursor=canary,
+                principals=[user("g:a", **email), group("g:t")],
+                containers=[box("g:1", "g:a", "g:t", name=canary)],
+                members={"g:t": ["g:a"]},
+                items=[msg(f"g:{n}", "g:1", f"{canary} @x " * 300, author_id="g:a") for n in range(20)],
+                changes=[Change("g:1", "title", canary, None, NOW)],
+                deleted_items=["g:old"],
+            )
+        )
+        store.apply(batch(items=[msg("s:2")], links=[Link("s:2", "blocks", "g:1", "recorded", ("s:2",))]))
+        store.record_sync("g", NOW)
+        assert canary.encode() in files(path)
+        assert sees(store, "s:a") == {"s:c", "s:both", "g:1"}
+
+        store.forget_source("g")
+        assert canary.encode() not in files(path)
+        rows = dump(store)
+        assert rows.pop("person_aliases") == [("person:g:a", "s:a")]  # an id issued earlier keeps working
+        assert "g:" not in repr(rows)
+        assert sees(store, "s:a") == {"s:c", "s:both"}
+        assert store.cursor("g") is None
+        store.apply(batch(deleted_items=["s:2"]))
+        left = dump(store)
+        for table in ("acl_version", "tombstones", "person_aliases"):
+            left.pop(table), kept.pop(table)
+        assert left == kept
+        old = NOW - timedelta(days=1)
+        store.apply(batch(old, source="g", containers=[box("g:1", at=old)], items=[msg("g:1", "g:1")]))
+        assert store.rejected == () and store.incarnation("g:1") == 1
+
+
+def test_person_named_after_a_forgotten_account_keeps_their_other_accounts(store):
+    email = {"email": "a@co", "email_verified": True}
+    store.apply(batch(source="g", principals=[user("g:a", **email), user("g:b")]))
+    store.apply(batch(principals=[user("s:a", **email)], containers=[box("s:1", "s:a")]))
+    person, other = store.person_of("s:a"), store.person_of("g:b")
+    assert person == "person:g:a"
+    store.forget_source("g")
+    assert store.resolve_scope(Caller(person, ALL)).containers == {"s:1"}
+    assert store.resolve_scope(Caller(other, ALL)).containers == frozenset()
+
+
+def test_forgetting_reports_a_full_disk_after_deleting(store, monkeypatch):
+    fill(store, items=[msg("s:1")])
+    monkeypatch.setattr("indexer.store.disk_free", lambda path: 10)
+    with pytest.raises(OSError, match="disk space"):
+        store.forget_source("s")
+    assert dump(store)["items"] == dump(store)["copy_chunks"] == []
+
+
+def test_our_own_accounts_cannot_be_forgotten(store):
+    with pytest.raises(ValueError):
+        store.forget_source("indexer")
+
+
+def test_ordinary_deletion_overwrites_the_text(tmp_path, clock):
+    path = tmp_path / "x.db"
+    with SqliteStore(path, clock=clock) as store:
+        fill(store, items=[msg(f"s:{n}", body="CANARYTEXT " * 500) for n in range(20)])
+        store.apply(batch(deleted_items=[f"s:{n}" for n in range(20)]))
+    assert b"CANARYTEXT" not in files(path)
+
+
 # --- randomised ------------------------------------------------------------------------------------
 
 SOURCES = ("s", "g", "l")
@@ -870,6 +957,7 @@ class Company:
         self.now = NOW
         self.users, self.groups, self.containers, self.items = {}, {}, {}, {}
         self.people = range(5)
+        self.users_seen = {}
         self.group_ids = [f"{s}:g{n}" for s in SOURCES for n in range(4)]
         self.container_ids = [f"{s}:c{n}" for s in SOURCES for n in range(4)]
         self.item_ids = [f"{s}:i{n}" for s in SOURCES for n in range(8)]
@@ -880,6 +968,7 @@ class Company:
             for source in SOURCES:
                 email = {"email": f"p{person}@co", "email_verified": True} if person % 2 == 0 else {}
                 self.users[f"{source}:u{person}"] = user(f"{source}:u{person}", **email)
+        self.users_seen = dict.fromkeys(self.users, self.now)
         return batch(self.now, principals=list(self.users.values()))
 
     def principals(self, source):
@@ -896,6 +985,9 @@ class Company:
             new = replace(old, is_member=rng.random() < 0.7, active=not odd or rng.random() < 0.7)
             self.users[old.id] = new
             b.principals.append(new)
+        if rng.random() < 0.3:
+            b.principals = list(self.users.values())
+        self.users_seen |= {p.id: self.now for p in b.principals}
         for g in rng.sample(self.group_ids, rng.randrange(6)):
             b.members[g] = None if rng.random() < 0.15 else self.principals(g[0])
             self.groups[g] = (b.members[g], self.now)
@@ -950,6 +1042,8 @@ class Company:
                 continue
             own = f"{c.source}:u{person}"
             as_member = c.acl.mode == "members" and own in accounts and self.users[own].is_member
+            recently_listed = own in accounts and self.now - self.users_seen[own] <= timedelta(hours=24)
+            as_member = as_member and recently_listed
             if not as_member and not any(self.reaches(p, accounts, limit) for p in c.acl.principals):
                 continue
             grant = caller.grant

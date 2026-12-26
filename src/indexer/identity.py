@@ -33,6 +33,9 @@ CREATE INDEX IF NOT EXISTS admin_links_b ON admin_links(b);
 CREATE TABLE IF NOT EXISTS admin_separated(principal_id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS person_principals(
     seq INTEGER PRIMARY KEY, principal_id TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL);
+-- People named after an account whose source was forgotten, and one of the accounts they have left.
+CREATE TABLE IF NOT EXISTS person_aliases(
+    person_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS person_principals_person ON person_principals(person_id);
 """
 
@@ -51,9 +54,7 @@ def person_of(db: sqlite3.Connection, principal_id: str) -> str | None:
 
 def principals_of(db: sqlite3.Connection, person_id: str) -> set[str]:
     """Every account of the person, active or not. Empty for an unknown person."""
-    if not person_id.startswith(_PREFIX):
-        return set()
-    current = person_of(db, person_id.removeprefix(_PREFIX))
+    current = person_of(db, _named_after(db, person_id))
     return _column(db, "SELECT principal_id FROM person_principals WHERE person_id = ?", current)
 
 
@@ -136,10 +137,43 @@ def people(db: sqlite3.Connection) -> list[Person]:
 
 
 def _anchor(db: sqlite3.Connection, person_id: str) -> str:
-    principal_id = person_id.removeprefix(_PREFIX)
-    if not person_id.startswith(_PREFIX) or person_of(db, principal_id) is None:
+    principal_id = _named_after(db, person_id)
+    if person_of(db, principal_id) is None:
         raise ValueError(f"unknown person: {person_id}")
     return principal_id
+
+
+def _named_after(db: sqlite3.Connection, person_id: str) -> str:
+    """The account a person id stands for. It may no longer exist."""
+    principal_id = person_id.removeprefix(_PREFIX) if person_id.startswith(_PREFIX) else ""
+    if person_of(db, principal_id) is None:
+        row = db.execute(
+            "SELECT principal_id FROM person_aliases WHERE person_id = ?", (person_id,)
+        ).fetchone()
+        return row[0] if row else principal_id
+    return principal_id
+
+
+def forget(db: sqlite3.Connection, source: str, principal_ids: set[str]) -> None:
+    """Drop these accounts, all of one source. Their people keep the accounts they have elsewhere."""
+    left: set[str] = set()
+    for principal_id in principal_ids:
+        names = {_PREFIX + principal_id} | _column(
+            db, "SELECT person_id FROM person_aliases WHERE principal_id = ?", principal_id
+        )
+        others = sorted(principals_of(db, _PREFIX + principal_id) - principal_ids)
+        left.update(others)
+        db.execute("DELETE FROM person_aliases WHERE principal_id = ?", (principal_id,))
+        if others:
+            db.executemany(
+                "INSERT OR REPLACE INTO person_aliases VALUES (?, ?)", [(name, others[0]) for name in names]
+            )
+    for principal_id in principal_ids:
+        db.execute("DELETE FROM admin_links WHERE a = ?1 OR b = ?1", (principal_id,))
+        for table in ("email_joins", "admin_separated", "person_principals"):
+            db.execute(f"DELETE FROM {table} WHERE principal_id = ?", (principal_id,))
+    db.execute("DELETE FROM email_holders WHERE source = ?", (source,))
+    _regroup(db, left)
 
 
 def refresh(db: sqlite3.Connection, principal_ids: Iterable[str]) -> bool:
