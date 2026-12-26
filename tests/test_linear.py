@@ -310,13 +310,21 @@ def test_a_share_list_shorter_than_its_count_is_incomplete(ws, linear):
     assert iid("i2") not in s.visible(user("cat")) | s.visible(user("bob"))
 
 
-def test_losing_the_list_of_shared_issues_ends_every_share_but_not_the_teams_own_access(ws, linear, clock):
+@pytest.mark.parametrize("restart", [False, True])
+def test_while_the_list_of_shared_issues_fails_they_are_closed_but_kept(ws, linear, clock, restart):
     ws.share("i2", "cat")
     s = full(linear)
     ws.broken.add("SharedIssues")
+    clock.later(30)
+    ws.issue("i2", "sec", description="CANARY edited")
+    if restart:
+        linear = connect(ws, clock)
     resync(linear, s, clock)
-    assert OWN.format("i2") not in s.containers and iid("i2") not in s.visible(user("cat"))
-    assert {iid("i2"), cid("c2")} <= s.visible(user("bob"))
+    with pytest.raises(Unfinished, match="shared issues"):
+        s.run(linear.access())
+    assert not s.containers[OWN.format("i2")].acl.complete
+    assert {iid("i2"), cid("c2")} <= set(s.items)
+    assert not {iid("i2"), cid("c2")} & (s.visible(user("cat")) | s.visible(user("bob")))
     ws.broken.clear()
     resync(linear, s, clock)
     assert {iid("i2"), cid("c2")} <= s.visible(user("cat"))
@@ -381,7 +389,7 @@ def test_a_team_list_that_fails_halfway_still_closes_the_teams_it_read(ws, linea
         return httpx.Response(400) if name == "Teams" and variables.get("after") else answer
 
     clock.later(5)
-    with pytest.raises(HttpError):
+    with pytest.raises(Unfinished, match="teams"):
         s.run(connect(halfway, clock).access())
     closed = [iid("i1") not in s.visible(user("ann")), iid("i2") not in s.visible(user("bob"))]
     assert sorted(closed) == [False, True] and {iid("i1"), iid("i2")} <= set(s.items)
@@ -1072,12 +1080,18 @@ def test_when_linear_is_down_the_run_ends_at_once(ws, linear, clock):
 
 
 @pytest.mark.parametrize("query, kept", [
-    ("ListDocuments", {DOC, cid("c1")}), ("ListIssues", {iid("i3"), cid("c1")}),
-    ("ListComments", {cid("c1")})])
+    ("ListDocuments", {DOC}), ("ListIssues", {iid("i3")}), ("ListUpdates", {"linear:project_update:u1"}),
+    ("ListComments", {cid("c1"), cid("c3")})])
 def test_a_sweep_still_covers_the_kinds_it_can_list(busy, linear, clock, query, kept):
     busy.issue("i3", "eng")
+    busy.document("d2", team="eng")
+    busy.update("u2", "p1", "still there")
+    busy.comment("c5", "on a kept document", documentContent={"document": "d2"})
+    busy.comment("c6", "on a kept update", projectUpdate="u2")
     clock.later(60)
     s = full(linear)
+    before = set(s.items)
+    assert {cid("c2"), cid("c5"), cid("c6")} <= before
     clock.later(60)
     for table, id in (("documents", "d1"), ("issues", "i3"), ("comments", "c1"), ("updates", "u1")):
         del getattr(busy, table)[id]
@@ -1085,8 +1099,8 @@ def test_a_sweep_still_covers_the_kinds_it_can_list(busy, linear, clock, query, 
     busy.broken.add(query)
     with pytest.raises(Unfinished, match="the list of"):
         s.run(linear.access())
-    gone = {DOC, iid("i3"), cid("c1"), "linear:project_update:u1"}
-    assert gone & set(s.items) == kept
+    gone = {DOC, iid("i3"), cid("c1"), cid("c3"), "linear:project_update:u1"}
+    assert set(s.items) == before - gone | kept
 
 
 # What the store needs to apply exclusions, and hidden text
@@ -1134,3 +1148,122 @@ def test_comments_in_markdown_are_not_stored(ws, linear):
     ws.document("d1", team="eng", content=f"Doc\n{hidden}")
     text = full(linear).visible_text(user("ann"))
     assert "HIDDEN" not in text and "`<!-- shown -->`" in text and "Said" in text
+
+
+# A list that fails holds up no deletion elsewhere, and deletes nothing itself
+
+@pytest.fixture
+def mixed_up(busy, clock) -> Workspace:
+    """Deletable things in a team, a project and a shared issue, and a second project."""
+    busy.project("p2", ["eng"])
+    for n in ("i3", "i4"):
+        busy.issue(n, "eng")
+    busy.share("i4", "cat")
+    busy.comment("c5", "on the shared one", issue="i4")
+    busy.comment("c6", "on the kept one", issue="i2")
+    busy.document("d2", team="eng")
+    busy.document("d3", project="p1")
+    busy.document("d4", isWorkspaceLevel=True)
+    clock.later(60)
+    return busy
+
+
+GONE = {iid("i3"), cid("c5"), cid("c6"), "linear:document:d2", "linear:document:d4"}
+
+
+@pytest.mark.parametrize("query", ["ProjectTeams", "SharedIssues", "Users"])
+def test_a_failing_list_does_not_stop_the_sweep_of_the_rest(mixed_up, linear, clock, query):
+    s = full(linear)
+    clock.later(60)
+    before = set(s.items)
+    assert GONE <= before
+    for table, id in (("issues", "i3"), ("comments", "c5"), ("comments", "c6"), ("documents", "d2"),
+                      ("documents", "d4")):
+        del getattr(mixed_up, table)[id]
+    mixed_up.broken.add(query)
+    with pytest.raises(Unfinished):
+        s.run(linear.access())
+    unknown = {cid("c5")} if query == "SharedIssues" else set()     # hidden meanwhile
+    assert set(s.items) == before - GONE | unknown
+
+
+def test_a_team_list_that_fails_halfway_does_not_stop_the_sweep_of_the_teams_it_read(ws, clock):
+    ws.page_limit = 1
+    linear = connect(ws, clock)
+    s = full(linear)
+    clock.later(60)
+    del ws.issues["i1"], ws.issues["i2"], ws.comments["c1"], ws.comments["c2"]
+    real = ws._page
+
+    def fail_late(kind, values, args, inner):
+        if kind == "Team" and args.get("after"):
+            from fake_linear import Refused
+            raise Refused("x")
+        return real(kind, values, args, inner)
+
+    ws._page = fail_late
+    with pytest.raises(Unfinished, match="teams"):
+        s.run(linear.access())
+    assert len({iid("i1"), iid("i2")} & set(s.items)) == 1      # that of the team it did not reach
+
+
+def test_one_project_whose_teams_cannot_be_read_does_not_hide_the_others(ws, linear, clock):
+    teams = [f"t{n:02}" for n in range(25)]
+    for t in teams:
+        ws.team(t, "private", ["bob"])
+    ws.project("p1", teams)
+    ws.project("p2", ["sec"])
+    s = full(linear)
+    ws.broken.add("ProjectTeamsRest:p1")
+    clock.later(60)
+    with pytest.raises(Unfinished, match="teams of project p1"):
+        s.run(linear.access())
+    assert not s.containers[PROJECT.format("p1")].acl.complete
+    assert {"linear:project_item:p1", "linear:project_item:p2"} <= set(s.items)
+    assert "linear:project_item:p2" in s.visible(user("bob"))
+
+
+@pytest.mark.parametrize("query", ["ProjectTeams", "SharedIssues"])
+def test_a_failing_list_does_not_keep_a_team_that_is_gone(mixed_up, linear, clock, query):
+    s = full(linear)
+    mixed_up.hidden.add("sec")
+    mixed_up.broken.add(query)
+    clock.later(5)
+    with pytest.raises(Unfinished):
+        s.run(linear.access(sweep=False))
+    assert TEAM.format("sec") not in s.containers
+    assert {PROJECT.format("p1"), OWN.format("i4")} <= set(s.containers)
+
+
+def test_what_is_archived_or_trashed_goes_even_while_projects_cannot_be_read(mixed_up, linear, clock):
+    s = full(linear)
+    clock.later(60)
+    mixed_up.broken.add("ProjectTeams")
+    mixed_up.updates["u1"] |= {"archivedAt": "2026-06-01T00:00:00.000Z"}
+    mixed_up.document("d3", project="p1", trashed=True)
+    failing_sync(linear, s)
+    mixed_up.broken.clear()
+    resync(linear, s, clock)
+    assert not {"linear:project_update:u1", "linear:document:d3"} & set(s.items)
+
+
+def test_a_deactivated_person_loses_shares_and_teams_while_the_user_list_fails(ws, linear, clock):
+    ws.share("i2", "cat")
+    ws.team("sec", "private", ["bob", "ann"])
+    s = full(linear)
+    ws.users["cat"]["active"] = ws.users["ann"]["active"] = False
+    ws.broken.add("Users")
+    clock.later(5)
+    with pytest.raises(Unfinished, match="people"):
+        s.run(linear.access(sweep=False))
+    own = s.containers[OWN.format("i2")]
+    assert own.acl.complete and user("cat") not in own.acl.principals
+    assert s.members["linear:team:sec:members"] == [user("bob")]
+    assert iid("i2") in s.visible(user("bob")) and iid("i2") not in s.visible(user("cat"))
+
+
+def test_text_cut_on_doubt_says_so(ws, linear):
+    ws.issue("i3", "eng", description='`<!--` and [x](u "<!--")\n\nrest')
+    s = full(linear)
+    assert s.items[iid("i3")].properties["truncated"] is True
+    assert "truncated" not in s.items[iid("i1")].properties

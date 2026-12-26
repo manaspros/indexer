@@ -1,6 +1,6 @@
 # Track 6: which evaluation data to use, and whether it works here
 
-Research date: 2026-12-26.
+Research date: 2026-12-26. OpenVINO model tests added 2026-12-27.
 
 **Labels**
 
@@ -21,7 +21,8 @@ Research date: 2026-12-26.
 3. **Run expensive LLM indexing on subset M, not S.** M has all 580 questions, 14,818 documents and 9.0M tokens [M]. S (150 questions, 3.1M tokens) is for smoke tests and for ruling out clear losers.
 4. **Never build a subset from gold documents plus random ones.** That raised BM25 recall@10 from 33 to 69 [M]. Subsets need hard distractors.
 5. **Test permissions ourselves.** No dataset above covers them. Section 7 lists two small starting points.
-6. **Small CPU embedders are not a quality tier.** On subset S, `arctic-embed-xs` found 30% of the evidence in its top 20, against 47% for BM25. Fusing the two added nothing detectable [M].
+6. **Rerank locally with `ettin-reranker-150m-v1` or Qwen3-Reranker-0.6B.** On subset S, BM25 found 46.9% of the evidence in its top 20. Fusing BM25 with Qwen3-Embedding-0.6B and reranking 50 documents raised that to about 61.5% with either reranker [M]. ettin took about a third of Qwen's time on the Arc GPU (section 9).
+7. **Do not use MiniLM or tiny embedders as the quality tier.** MiniLM reranking gave no detectable gain. `arctic-embed-xs` alone was far worse than BM25 [M].
 
 **Before publishing results:** ask the Saga authors for a licence. I found no licence in the [download repository](https://github.com/Yang-Ch-iao/enterprisesaga-dataset), the Open zip or the site. Treat it as local evaluation only, and do not redistribute the corpus or our subsets. I have not contacted them.
 
@@ -240,6 +241,84 @@ I read the clearance-bench card and the paper's abstract, and downloaded neither
 
 ## 9. Local models on this laptop
 
+### Qwen3, ettin and MiniLM on OpenVINO
+
+Tested 2026-12-27 with OpenVINO 2026.5.1 on a Core Ultra 9 185H, its Arc iGPU and its AI Boost NPU. All models are int8.
+
+**Quality on subset S, 150 questions [M].** Every reranker gets the same 50 fused documents, one 400-token chunk each. The chunk is the document's best match by Qwen embedding.
+
+| Method | R@5 | R@10 | R@20 | nDCG@10 |
+|---|---:|---:|---:|---:|
+| BM25 | 27.0 | 36.4 | 46.9 | 31.2 |
+| Dense, Qwen3-Embedding-0.6B | 27.9 | 37.4 | 44.6 | 32.2 |
+| BM25 + dense, rank fusion | 27.6 | 39.1 | 50.9 | 32.6 |
+| Fusion + MiniLM-L6 | 26.0 | 36.1 | 47.3 | 33.2 |
+| Fusion + Qwen3-Reranker-0.6B | 38.7 | 50.6 | **61.6** | 44.2 |
+| Fusion + ettin-reranker-150m-v1 | 37.5 | 51.5 | **61.5** | 46.2 |
+
+Paired differences in R@20, with 95% intervals:
+
+| Comparison | Points |
+|---|---:|
+| Qwen reranker over fusion | +10.7 ± 3.5 |
+| ettin over fusion | +10.6 ± 3.4 |
+| ettin over Qwen reranker | -0.1 ± 2.3 |
+| MiniLM over fusion | -3.6 ± 4.2 |
+| Fusion over BM25 | +4.1 ± 4.3 |
+| Qwen reranker over BM25 | **+14.7 ± 4.2** |
+| ettin over BM25 | **+14.6 ± 4.3** |
+| MiniLM over BM25 | +0.4 ± 4.5 |
+| Qwen dense over BM25 | -2.3 ± 5.1 |
+
+- The reranker is where the gain is. ettin and Qwen cannot be told apart on 150 questions.
+- Fusion's recall@50 is 69.4, which caps what any reranker of 50 documents can reach.
+- Subset S flatters dense retrieval and deep lists (section 3). Confirm the ranking on subset M or the full corpus.
+- The reranker instruction was the model card's default web-search one. I did not tune it.
+
+**Speed [M], taken under load.** Other work on the machine used 22 to 91% of the CPU during these runs, so treat the times as upper bounds. Each run is 8 queries on the GPU or 2 on the CPU. Rerankers get 50 documents per query, averaging 420 to 575 tokens per pair including the prompt.
+
+| Model | Device | Best run | Median run | Runs | Other CPU load |
+|---|---|---:|---:|---:|---:|
+| Qwen3-Reranker-0.6B | Arc GPU | 13.3 s | 13.4 s | 3 | 70 to 91% |
+| ettin-150m | Arc GPU | 4.1 s | 4.1 s | 3 | 64 to 83% |
+| MiniLM-L6 | Arc GPU | 0.55 s | 0.60 s | 3 | 40 to 90% |
+| Qwen3-Reranker-0.6B | CPU | 80 s | 129 s | 2, and 1 over the 10-minute limit | 23 to 69% |
+| ettin-150m | CPU | 36 s | 48 s | 3 | 71 to 88% |
+| MiniLM-L6 | CPU | 4.2 s | 5.2 s | 3 | 65 to 88% |
+| Qwen3-Embedding-0.6B | Arc GPU | 5.7 chunks/s | 5.5 chunks/s | 3 | 70 to 87% |
+| Qwen3-Embedding-0.6B | CPU | 0.69 chunks/s | 0.63 chunks/s | 2, and 1 over the limit | 50 to 67% |
+
+Reranker figures are each run's median query. Over all 150 questions on the GPU, also under load:
+
+| Model | Median | p95 | Other CPU load |
+|---|---:|---:|---:|
+| Qwen3-Reranker-0.6B | 17.2 s | 21.8 s | 90% |
+| ettin-150m | 5.9 s | 11.4 s | 82% |
+| MiniLM-L6 | 0.96 s | 4.0 s | 90% |
+
+**Embedding time.** All 10,484 chunks of subset S ran on the GPU at 5.45 chunks/s, averaging 335 Qwen tokens each. Full Saga (1.22M chunks) would take about **62 hours on the GPU** and about 20 days on the CPU under this load [C]. Subset M (about 30,000 chunks) would take about 1.5 hours on the GPU [C].
+
+**Memory.** Python process, GPU runs, at the end: Qwen embedding 2.3 GB, Qwen reranker 2.0 GB, ettin 1.0 GB, MiniLM 0.8 GB. This includes the test data and may miss memory the GPU driver holds. The Qwen reranker used 2.3 GB on the CPU.
+
+**NPU.** All four models compile and run with a fixed 512-token input, one sequence at a time. I timed random tokens only and did not measure retrieval quality.
+
+| Model | ms per sequence | 50 documents [C] | Compile | Output similarity to CPU |
+|---|---:|---:|---:|---:|
+| MiniLM-L6 | 33 | 1.7 s | 17 s | 1.000 |
+| ettin-150m | 125 | 6.3 s | 59 s | 0.986 |
+| Qwen3-Reranker-0.6B | 315 | 15.8 s | 143 s | 0.991 |
+| Qwen3-Embedding-0.6B | 330 | n/a | 195 s | 1.000 |
+
+**Rerun on a quiet machine** (`ROOT` is the folder in section 10):
+
+```
+ROOT\bench-venv\Scripts\python.exe -I -X utf8 ROOT\bench-scripts\time_models.py ROOT\bench-data 3 20 20 640 3600
+```
+
+The arguments are repeats, GPU queries, CPU queries, chunks and the time limit per job in seconds. It prints a table with the CPU load beside each row.
+
+### Earlier CPU tests with fastembed
+
 Core Ultra 9 185H, 32 GB RAM, CPU only, mains power, fastembed on ONNX, 14 threads. Text is normalised Saga in 400-token chunks, averaging 285 tokens [M].
 
 | Embedder | Licence | Chunks/s | Full Saga, 1.22M chunks [C] | Full ERB [C] |
@@ -271,15 +350,15 @@ BM25 (Tantivy) indexed all 809,170 Saga files in 41 seconds, with a 228 MB index
 
 - Dense is worse than BM25 by 16.6 points at R@20 (95% interval 11.1 to 22.1).
 - Fusion against BM25 (+0.4 ± 4.3) and reranking against fusion (-1.0 ± 3.7) show no detectable difference.
-- The published gains came from 4B-parameter models [P]. They need a GPU or a hosted API here.
+- The published gains came from 4B-parameter models [P]. The 0.6B and 150M models above show similar-sized reranking gains on subset S.
 - nDCG treats every annotated file as relevant, uses the smallest sufficient set as the ideal, and is capped at 100. Do not compare it with other papers.
-- I measured quality for this one embedder and reranker only.
+- Among the fastembed models, I measured quality for this embedder and reranker only.
 
-**What this means:** use BM25 as the low-cost baseline. The high-quality end of the curve needs a hosted or GPU embedder and reranker.
+**What this means:** use BM25 as the low-cost baseline, and fusion plus the ettin reranker as the first local quality tier. Hosted and 4B models are still untested here.
 
 ## 10. Reproducing this
 
-Root: `C:\Users\manas\AppData\Local\Temp\claude\s\218274979183\scratchpad`. **This is a temporary folder that a reboot or cleanup can clear.** Move it if the work continues. Data and environment use about 5.4 GB, including 1.4 GB of model files.
+Root: `C:\Users\manas\AppData\Local\Temp\claude\s\218274979183\scratchpad`. **This is a temporary folder that a reboot or cleanup can clear.** Move it if the work continues. Data and environment use about 6.2 GB, including the model files.
 
 | Item | Path under the root |
 |---|---|
@@ -295,9 +374,13 @@ Root: `C:\Users\manas\AppData\Local\Temp\claude\s\218274979183\scratchpad`. **Th
 
 Scripts are in `bench-scripts`. Run order for Saga: `saga_to_parquet.py`, `saga_normalize.py`, `bm25.py <data> saga`, `subset.py`, `subset_quality.py`. `power.py` computes the ERB detectable differences.
 
+For the OpenVINO tests, run `chunk_and_bm25.py <data>`, then `ov_bench.py <data> emb GPU 999999 32`, then `ov_bench.py <data> qwen|ettin|minilm GPU 150 10`, then `compare_rerankers.py <data>`. The model files are in `bench-data\ov\`.
+
 ## 11. Not done
 
 - No LLM ran, so there are no answer scores, judge checks or agent costs of our own.
 - Saga's answer-score MDE rests on ERB's variance.
 - The subsets have no dense-retrieval distractors yet.
-- No strong hosted or GPU embedder was tested.
+- No hosted or 4B embedder or reranker was tested.
+- OpenVINO timings were taken on a busy machine. Rerun them with the command in section 9.
+- The new rerankers were not run on subset M or the full corpus.

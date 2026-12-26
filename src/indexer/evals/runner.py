@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
 
 from . import prompts
 from .access import Case, Overlay
@@ -179,22 +180,30 @@ class Runner:
         split: str = "dev",
         options: Mapping[str, Any] | None = None,
         session: Mapping[str, Any] | None = None,
+        ledger: Path | None = None,
+        reopen: bool = False,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._dataset, self._overlay, self._out = dataset, overlay, out
         self._serve, self._settings, self._sleep = serve, settings, sleep
         self._model = _Metered(model, self._spend)
         self._split, self._options = split, dict(options or {})
+        self._ledger, self._reopen = ledger, reopen
         self._session = dict(session or {})  # recorded, but may change when a run is resumed
         self._judge = Judge(self._model, settings.judge, dataset.prompts, settings.facts_together)
         self._questions = {q.id: q for q in dataset.questions}
         self._docs = {item_id(d.source, d.id): d for d in dataset.docs}
+        gold = frozenset().union(*overlay.gold.values())
+        self._gold_ref = {d.id: ref for ref, d in self._docs.items() if d.id in gold}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.limit_reached, self.resets_at = False, None
         self._spent = 0.0
 
     def run(self, arms: Sequence[Arm], cases: Sequence[Case]) -> dict[str, int]:
-        """Counts of cases done, failed and not started. Call it again to retry whatever is missing."""
+        """Counts of cases done, failed and not finished. Call it again to do whatever is missing."""
+        self._stop.clear()
+        self.limit_reached = False
         self._write_manifest(arms, cases)
         self._leaks = Leaks(self._dataset, self._overlay, cases)
         counts = {"done": 0, "failed": 0, "skipped": 0}
@@ -241,6 +250,7 @@ class Runner:
                         prompts.AGENT,
                         prompts.SUPPORT,
                         prompts.FACTS_TOGETHER,
+                        prompts.BOTH,
                         sorted(self._dataset.prompts.items()),
                     ]
                 ).encode()
@@ -252,7 +262,7 @@ class Runner:
         saved = (
             json.loads(path.read_text("utf-8"))
             if path.exists()
-            else {"arms": {}, "cases": [], "sessions": []}
+            else {"id": uuid4().hex, "arms": {}, "cases": [], "sessions": []}
         )
         if differs := sorted(k for k in fixed if k in saved and saved[k] != fixed[k]):
             raise RunError(
@@ -262,6 +272,8 @@ class Runner:
             if saved["arms"].setdefault(arm.name, arm.to_json()) != arm.to_json():
                 raise RunError(f"This folder holds a different arm called {arm.name}. Use a new folder.")
         saved |= fixed
+        if self._split == "sealed":
+            self._open_sealed(arms, saved, len({c.question for c in cases}))
         saved["cases"] = list(dict.fromkeys([*saved["cases"], *(c.key for c in cases)]))
         saved["sessions"].append(
             {
@@ -274,6 +286,45 @@ class Runner:
         )
         self._out.mkdir(parents=True, exist_ok=True)
         _save(path, saved)
+
+    def _open_sealed(self, arms: Sequence[Arm], manifest: Mapping[str, Any], questions: int) -> None:
+        """Write down each opening before it happens. A second look at the same code is a second chance."""
+        if self._ledger is None:
+            raise RunError("Sealed questions need a ledger file, where every opening is recorded.")
+        lines = self._ledger.read_text("utf-8").splitlines() if self._ledger.exists() else []
+        entries = [json.loads(line) for line in lines]
+        new = []
+        for arm in arms:
+            what = {
+                "dataset": manifest["dataset"],
+                "code": manifest["code"],
+                "arm": arm.name,
+                "arm_sha256": sha256(json.dumps(arm.to_json(), sort_keys=True).encode()).hexdigest()[:12],
+            }
+            before = [e for e in entries if all(e[k] == what[k] for k in ("dataset", "code", "arm_sha256"))]
+            if any(e["run"] == manifest["id"] for e in before):
+                continue  # resuming the same run
+            if before and not self._reopen:
+                raise RunError(
+                    f"{arm.name} already saw the sealed questions with this code, on {before[-1]['at']}. "
+                    "Resume that run in its own folder, or pass --reopen-sealed and report both results."
+                )
+            new.append(
+                {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    **what,
+                    "commit": _commit(),
+                    "model": manifest["model"],
+                    "judge": manifest["judge"],
+                    "questions": questions,
+                    "run": manifest["id"],
+                    "reopened": bool(before),
+                }
+            )
+        if new:
+            self._ledger.parent.mkdir(parents=True, exist_ok=True)
+            with self._ledger.open("a", encoding="utf-8", newline="\n") as f:
+                f.writelines(json.dumps(entry) + "\n" for entry in new)
 
     def _failed(self, arm: Arm, case: Case, stage: str, error: Exception | str) -> None:
         log.warning("%s %s %s: %s", arm.name, case.key, stage, error)
@@ -308,7 +359,10 @@ class Runner:
             return "done"
         except LimitReached as error:
             self._stop.set()
-            self._failed(arm, case, stage, error)
+            self.resets_at = error.resets_at or self.resets_at
+            self.limit_reached = True
+            self._failed(arm, case, "limit", error)
+            return "skipped"
         except Exception as error:  # one broken case must not lose the others
             self._failed(arm, case, stage, error)
         return "failed"
@@ -373,7 +427,8 @@ class Runner:
             ]
         else:
             load, start = Load(), time.monotonic()
-            depth = RANKED if arm.mode == "retrieve" else 20
+            # Every page searches again, which is slow with a reranker.
+            depth = RANKED if arm.mode == "retrieve" and not arm.reranker else 20
             shown = ranking(call, question.text, depth)
             read, reply = [], None
             record["ranked"] = {
@@ -436,8 +491,10 @@ class Runner:
     def _reachable_gold(self, case: Case) -> tuple[frozenset[str], ...]:
         """Gold as refs. In a withheld case the forbidden document is not something to find."""
         hidden = self._overlay.withheld[case.question] if case.withheld else None
-        source = {d.id: ref for ref, d in self._docs.items()}
-        sets = (frozenset(source[d] for d in s if d != hidden) for s in self._questions[case.question].gold)
+        sets = (
+            frozenset(self._gold_ref[d] for d in s if d != hidden)
+            for s in self._questions[case.question].gold
+        )
         return tuple(s for s in sets if s)
 
     def _score(self, case: Case, record: Mapping[str, Any]) -> dict[str, Any]:

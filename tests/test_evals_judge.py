@@ -4,7 +4,15 @@ import pytest
 from evals_fakes import question
 
 from indexer.evals.claude import CallFailure, Reply
-from indexer.evals.judge import Claim, Judge, change_number, check_judge, cited_claims, strip_citations
+from indexer.evals.judge import (
+    Claim,
+    Judge,
+    change_number,
+    check_judge,
+    cited_claims,
+    passages,
+    strip_citations,
+)
 from indexer.evals.prompts import ERB_CORRECTNESS, ERB_FACT
 
 A, B = "slack:d" + "a" * 14, "github:d" + "b" * 14
@@ -41,20 +49,39 @@ def test_claims_keep_their_own_citations():
         {"correctness": "Saga correctness", "fact": "Saga fact"},
     ],
 )
-def test_correctness_is_judged_without_the_facts_or_citations(prompts):
+def test_one_call_judges_the_answer_and_one_its_citations(prompts):
     model = FakeModel(
-        {"reason": "ok", "aligned": "yes"},
-        {"verdicts": [True, False]},
+        {"reason": "ok", "aligned": "yes", "covered": [True, False]},
         {"supported": [True, True, False], "admits_gap": False},
     )
     q = question()
-    q = type(q)(**{**vars(q), "facts": ("SECRET FACT", "other")})
+    q = type(q)(**{**vars(q), "facts": ("FACT ONE", "other")})
     verdict = Judge(model, "judge-1", prompts).score(q, ANSWER, {A: "text a", B: "text b"})
-    assert verdict.correct and verdict.complete == 0.5 and verdict.cost_usd == pytest.approx(0.03)
-    first, second, third = (p + s for p, s, _ in model.asked)
-    assert "SECRET FACT" not in first and "SECRET FACT" in second
-    assert A not in first + second and "text a" in third
+    assert verdict.correct and verdict.complete == 0.5 and verdict.cost_usd == pytest.approx(0.02)
+    first, second = (p + s for p, s, _ in model.asked)
+    assert "FACT ONE" in first and A not in first and prompts["fact"][:9] in first
+    assert prompts["correctness"][:9] in first and "text a" in second and "FACT ONE" not in second
     assert {m for *_, m in model.asked} == {"judge-1"}
+
+
+def test_long_sources_are_shown_as_the_passages_that_match_the_claims():
+    long = "Intro.\n" + "filler words here. " * 900 + "The limit is 5 units. " + "more filler text. " * 900
+    model = FakeModel(
+        {"reason": "", "aligned": "yes", "covered": [True, True]},
+        {"supported": [True, False, False], "admits_gap": True},
+    )
+    prompts = {"correctness": "c", "fact": "f"}
+    verdict = Judge(model, "j", prompts).score(question(), ANSWER, {A: long, B: "short"})
+    sources = json.loads(model.asked[1][0])["sources"]
+    assert "The limit is 5 units" in sources[A] and len(sources[A]) < len(long) / 3
+    assert sources[B] == "short" and verdict.supported == (True, False, False) and verdict.admits_gap
+
+
+def test_passages_keep_the_start_and_the_best_parts():
+    text = "TITLE " + "a b c d " * 1500 + "retention is ninety days " + "x y z " * 1500
+    cut = passages(text, ["Retention is ninety days"])
+    assert cut.startswith("TITLE") and "retention is ninety days" in cut and "[...]" in cut
+    assert len(cut) < 4500 and passages("short", ["x"]) == "short"
 
 
 def test_one_call_per_fact_when_asked():
@@ -71,14 +98,14 @@ def test_one_call_per_fact_when_asked():
 
 
 def test_a_wrong_number_of_verdicts_is_a_failure_not_a_score():
-    model = FakeModel({"reason": "", "aligned": "yes"}, {"verdicts": [True]})
+    model = FakeModel({"reason": "", "aligned": "yes", "covered": [True]})
     with pytest.raises(CallFailure):
         Judge(model, "j", {"correctness": "c", "fact": "f"}).score(question(), "x", {})
 
 
 def test_payload_text_cannot_break_the_prompt_format():
     model = FakeModel(
-        {"reason": "", "aligned": "yes"}, {"verdicts": [True, True]}, {"supported": [], "admits_gap": False}
+        {"reason": "", "aligned": "yes", "covered": [True, True]}, {"supported": [], "admits_gap": False}
     )
     Judge(model, "j", {"correctness": ERB_CORRECTNESS, "fact": ERB_FACT}).score(
         question(), "braces {query} and {0}", {}

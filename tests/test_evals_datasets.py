@@ -6,6 +6,7 @@ from evals_fakes import question
 
 from indexer.evals.datasets import (
     DatasetError,
+    _stored,
     clean_gmail,
     data_root,
     item_id,
@@ -97,3 +98,11 @@ def test_question_round_trips_as_json():
 
     q = question()
     assert question_from_json(json.loads(json.dumps(question_to_json(q)))) == q
+
+
+def test_documents_read_from_a_file_equal_those_in_memory():
+    docs = [saga_doc(f"source/slack/c/{n}.json", "slack", f"naïve text {n} 🙂\n" * n) for n in range(5)]
+    stored = _stored(docs)
+    assert [d.body for d in stored] == [d.body for d in docs]
+    assert [(d.id, d.title, d.created) for d in stored] == [(d.id, d.title, d.created) for d in docs]
+    assert not any(isinstance(d.text, str) for d in stored)
