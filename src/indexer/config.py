@@ -1,0 +1,224 @@
+"""Settings in one TOML file, and secrets kept apart from it."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import dataclass, field, fields
+from datetime import timedelta
+from pathlib import Path
+
+from .models import AdminRules
+
+SOURCES = ("github", "linear", "slack")
+# Accounts that mean "other people on this machine" in a Windows permission string:
+# Everyone, Users, Authenticated Users, Interactive, Guests, Domain Users, Anonymous.
+_SHARED_ACCOUNTS = {"WD", "BU", "AU", "IU", "BG", "DU", "AN"}
+
+
+class ConfigError(Exception):
+    """A setup problem the operator can fix. The message never contains a secret."""
+
+
+class Secret:
+    """A credential that does not show up in logs, tracebacks or printed objects."""
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Secret(***)"
+
+
+def default_home() -> Path:
+    return Path(os.environ.get("INDEXER_HOME") or Path.home() / ".indexer")
+
+
+@dataclass
+class Config:
+    home: Path
+    server_id: str
+    host: str = "127.0.0.1"
+    port: int = 8765
+    public_url: str = ""                        # required when host is not this machine
+    extra_tools: bool = False                   # get_entity and get_history
+    calls_per_minute: int = 120                 # per agent
+    content_minutes: int = 5
+    access_minutes: int = 15
+    max_age_restricted_minutes: int = 60        # the published staleness limits
+    max_age_members_minutes: int = 1440
+    excluded_sources: frozenset[str] = frozenset()
+    excluded_containers: frozenset[str] = frozenset()
+    sources: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def path(self) -> Path:
+        return self.home / "config.toml"
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "index.db"
+
+    @property
+    def admin_rules(self) -> AdminRules:
+        return AdminRules(self.excluded_sources, self.excluded_containers)
+
+    @property
+    def max_age_restricted(self) -> timedelta:
+        return timedelta(minutes=self.max_age_restricted_minutes)
+
+    @property
+    def max_age_members(self) -> timedelta:
+        return timedelta(minutes=self.max_age_members_minutes)
+
+    def enabled_sources(self) -> list[str]:
+        return [name for name in SOURCES if self.sources.get(name)]
+
+    @classmethod
+    def create(cls, home: Path) -> Config:
+        """Load the settings in `home`, or write new ones."""
+        if (home / "config.toml").exists():
+            return cls.load(home)
+        home.mkdir(parents=True, exist_ok=True)
+        # The index holds everything every person can read, so the whole folder is private.
+        restrict(home)
+        config = cls(home, server_id=secrets.token_hex(16))
+        config.save()
+        return config
+
+    @classmethod
+    def load(cls, home: Path) -> Config:
+        path = home / "config.toml"
+        try:
+            data = tomllib.loads(path.read_text("utf-8"))
+        except FileNotFoundError:
+            raise ConfigError(f"No settings in {home}. Run `indexer init` first.") from None
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+            raise ConfigError(f"{path} is not valid TOML: {error}") from None
+        known = {f.name: f for f in fields(cls) if f.name != "home"}
+        if unknown := sorted(set(data) - set(known)):
+            raise ConfigError(f"{path} has unknown settings: {', '.join(unknown)}")
+        if not isinstance(data.get("server_id"), str) or not data["server_id"]:
+            raise ConfigError(f"{path} has no server_id")
+        defaults = cls(home, server_id="-")
+        for name, value in data.items():
+            data[name] = _checked(name, value, getattr(defaults, name))
+        config = cls(home, **data)
+        config._validate()
+        return config
+
+    def _validate(self) -> None:
+        for name in ("port", "calls_per_minute", "content_minutes", "access_minutes",
+                     "max_age_restricted_minutes", "max_age_members_minutes"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"{name} must be at least 1")
+        # Two missed runs must fit inside the limit, or one slow sync would hide everything.
+        if self.access_minutes * 2 > min(self.max_age_restricted_minutes, self.max_age_members_minutes):
+            raise ConfigError("access_minutes must be at most half of the max_age limits")
+        if unknown := sorted(set(self.sources) - set(SOURCES)):
+            raise ConfigError(f"Unknown sources: {', '.join(unknown)}")
+
+    def save(self) -> None:
+        self._validate()
+        lines, tables = [], []
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if f.name == "home":
+                continue
+            if isinstance(value, dict):
+                tables += ["", f"[{f.name}]", *(f"{key} = {_toml(v)}" for key, v in value.items())]
+            else:
+                lines.append(f"{f.name} = {_toml(value)}")
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text("\n".join([*lines, *tables, ""]), "utf-8")
+        temporary.replace(self.path)
+
+    # Secrets
+
+    @staticmethod
+    def secret_variable(name: str) -> str:
+        return f"INDEXER_{name.upper()}_TOKEN"
+
+    def secret_path(self, name: str) -> Path:
+        return self.home / "secrets" / name
+
+    def secret(self, name: str) -> Secret | None:
+        if value := os.environ.get(self.secret_variable(name), "").strip():
+            return Secret(value)
+        path = self.secret_path(name)
+        if not path.exists():
+            return None
+        if readable_by_others(path):
+            raise ConfigError(f"{path} can be read by other users of this machine. "
+                              f"Run `indexer connect {name}` again to rewrite it.")
+        value = path.read_text("utf-8").strip()
+        return Secret(value) if value else None
+
+    def save_secret(self, name: str, value: str) -> None:
+        path = self.secret_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        restrict(path.parent)
+        path.unlink(missing_ok=True)
+        # Permissions are set while the file is still empty.
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        restrict(path)
+        path.write_text(value, "utf-8")
+
+
+def _checked(name: str, value: object, default: object) -> object:
+    if isinstance(default, frozenset):
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return frozenset(value)
+        raise ConfigError(f"{name} must be a list of strings")
+    if isinstance(default, dict):
+        if isinstance(value, dict) and all(isinstance(v, bool) for v in value.values()):
+            return value
+        raise ConfigError(f"{name} must be a table of true or false values")
+    if type(value) is not type(default):
+        raise ConfigError(f"{name} must be a {type(default).__name__}")
+    return value
+
+
+def _toml(value: object) -> str:
+    # JSON strings, numbers, booleans and flat lists are also valid TOML.
+    return json.dumps(sorted(value) if isinstance(value, frozenset) else value)
+
+
+def restrict(path: Path) -> None:
+    """Leave access to the current user only."""
+    if os.name != "nt":
+        path.chmod(0o700 if path.is_dir() else 0o600)
+        return
+    rights = "(OI)(CI)F" if path.is_dir() else "F"
+    user = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ.get('USERNAME', '')}"
+    done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:{rights}"],
+                          capture_output=True)
+    if done.returncode != 0:
+        raise ConfigError(f"Could not restrict access to {path}")
+
+
+def readable_by_others(path: Path) -> bool:
+    if os.name != "nt":
+        return bool(path.stat().st_mode & 0o077)
+    with tempfile.TemporaryDirectory() as folder:
+        saved = Path(folder) / "acl"
+        done = subprocess.run(["icacls", str(path), "/save", str(saved)], capture_output=True)
+        if done.returncode != 0:
+            return True
+        return sddl_is_loose(saved.read_text("utf-16-le").partition("\n")[2].strip())
+
+
+def sddl_is_loose(sddl: str) -> bool:
+    """Whether a Windows permission string lets a shared account in. Unknown forms count as loose."""
+    entries = re.findall(r"\(([^)]*)\)", sddl)
+    if not entries:
+        return True
+    allowed = [entry.split(";") for entry in entries if entry.startswith("A;")]
+    return any(len(parts) < 6 or parts[5] in _SHARED_ACCOUNTS or parts[5] == "S-1-1-0" for parts in allowed)

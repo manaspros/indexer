@@ -1,0 +1,338 @@
+import threading
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from indexer.models import SyncBatch
+from indexer.sync import Scheduler
+
+START = datetime(2026, 12, 26, 9, tzinfo=UTC)
+SECRET = "xoxb-secret"
+
+
+class Clock:
+    def __init__(self):
+        self.now = START
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, **kwargs):
+        self.now += timedelta(**kwargs)
+
+
+class FakeStore:
+    def __init__(self):
+        self.applied = []
+        self.cursors = {}
+
+    def apply(self, batch):
+        self.applied.append(batch)
+        if batch.cursor:
+            self.cursors[batch.source] = batch.cursor
+
+    def cursor(self, source):
+        return self.cursors.get(source)
+
+
+class FakeConnector:
+    def __init__(self, source, clock):
+        self.source, self.clock = source, clock
+        self.calls = []
+        self.fail = set()
+        self.error = RuntimeError(f"bad token {SECRET}")
+
+    def sync(self, cursor):
+        self.calls.append(("content", cursor))
+        yield SyncBatch(self.source, self.clock(), cursor="c1")
+        if "content" in self.fail:
+            raise self.error
+        yield SyncBatch(self.source, self.clock(), cursor="c2")
+
+    def access(self):
+        self.calls.append(("access", None))
+        if "access" in self.fail:
+            raise self.error
+        yield SyncBatch(self.source, self.clock())
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def store():
+    return FakeStore()
+
+
+@pytest.fixture
+def slack(clock):
+    return FakeConnector("slack", clock)
+
+
+def make(tmp_path, store, clock, *connectors, **kwargs):
+    kwargs.setdefault("jitter", lambda: 0.0)
+    return Scheduler(tmp_path / "index.db", store, {c.source: (lambda c=c: c) for c in connectors},
+                     clock=clock, **kwargs)
+
+
+def row(scheduler, source, kind):
+    return next(s for s in scheduler.status() if (s.source, s.kind) == (source, kind))
+
+
+def test_first_run_reads_access_before_content_and_saves_the_cursor(tmp_path, store, clock, slack):
+    make(tmp_path, store, clock, slack).run_due()
+    assert slack.calls == [("access", None), ("content", None)]
+    assert store.cursor("slack") == "c2"
+
+
+def test_content_waits_until_access_has_succeeded_once(tmp_path, store, clock, slack):
+    slack.fail = {"access"}
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert slack.calls == [("access", None)]
+    slack.fail = set()
+    clock.advance(minutes=1)
+    scheduler.run_due()
+    assert [kind for kind, _ in slack.calls] == ["access", "access", "content"]
+
+
+def test_jobs_run_on_their_own_intervals(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    slack.calls.clear()
+    scheduler.run_due()
+    assert slack.calls == []
+    clock.advance(minutes=5)
+    scheduler.run_due()
+    assert slack.calls == [("content", "c2")]
+    clock.advance(minutes=10)
+    scheduler.run_due()
+    assert slack.calls[1:] == [("access", None), ("content", "c2")]
+
+
+def test_failure_backs_off_and_recovery_resets_it(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    slack.fail = {"content"}
+    clock.advance(minutes=5)
+    waits = []
+    for _ in range(4):
+        scheduler.run_due()
+        status = row(scheduler, "slack", "content")
+        waits.append((status.next_due - clock()).total_seconds())
+        clock.now = status.next_due
+    assert waits == [30, 60, 120, 240]
+    assert status.failures == 4
+    slack.fail = set()
+    scheduler.run_due()
+    status = row(scheduler, "slack", "content")
+    assert (status.failures, status.last_error) == (0, None)
+
+
+def test_access_retries_stay_well_inside_the_published_limit(tmp_path, store, clock, slack):
+    slack.fail = {"access"}
+    scheduler = make(tmp_path, store, clock, slack)
+    for _ in range(20):
+        scheduler.run_due()
+        status = row(scheduler, "slack", "access")
+        clock.now = status.next_due
+    assert status.next_due - status.last_attempt <= timedelta(minutes=15)
+
+
+def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    slack.fail = {"content"}
+    slack.error.retry_after = 900
+    clock.advance(minutes=5)
+    scheduler.run_due()
+    assert row(scheduler, "slack", "content").next_due == clock() + timedelta(seconds=900)
+
+
+def test_failed_content_keeps_the_batches_that_arrived(tmp_path, store, clock, slack):
+    slack.fail = {"content"}
+    make(tmp_path, store, clock, slack).run_due()
+    assert store.cursor("slack") == "c1"
+
+
+def test_one_broken_source_does_not_stop_another(tmp_path, store, clock, slack):
+    github = FakeConnector("github", clock)
+    github.fail = {"access", "content"}
+    make(tmp_path, store, clock, github, slack).run_due()
+    assert store.cursor("slack") == "c2"
+
+
+def test_a_connector_that_cannot_be_built_is_a_failure_not_a_crash(tmp_path, store, clock):
+    def broken():
+        raise ValueError(SECRET)
+    scheduler = Scheduler(tmp_path / "index.db", store, {"slack": broken}, clock=clock)
+    scheduler.run_due()
+    assert row(scheduler, "slack", "access").last_error == "ValueError"
+
+
+def test_errors_never_carry_message_text(tmp_path, store, clock, slack, caplog):
+    slack.fail = {"access"}
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert row(scheduler, "slack", "access").last_error == "RuntimeError"
+    assert SECRET not in caplog.text
+    assert SECRET.encode() not in b"".join(p.read_bytes() for p in tmp_path.iterdir())
+
+
+def test_http_errors_show_their_status_code(tmp_path, store, clock, slack):
+    import httpx
+    request = httpx.Request("GET", f"https://api.example/{SECRET}")
+    slack.error = httpx.HTTPStatusError("no", request=request, response=httpx.Response(403, request=request))
+    slack.fail = {"access"}
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert row(scheduler, "slack", "access").last_error == "HTTPStatusError 403"
+
+
+def test_batches_from_another_source_are_refused(tmp_path, store, clock, slack):
+    slack.access = lambda: iter([SyncBatch("github", clock())])
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    assert store.applied == []
+    assert row(scheduler, "slack", "access").failures == 1
+
+
+def test_status_says_when_the_published_limit_has_passed(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    assert scheduler.hidden("slack") == {"restricted": True, "members": True}
+    scheduler.run_due()
+    assert scheduler.hidden("slack") == {"restricted": False, "members": False}
+    clock.advance(minutes=61)
+    assert scheduler.hidden("slack") == {"restricted": True, "members": False}
+    clock.advance(hours=24)
+    assert scheduler.hidden("slack") == {"restricted": True, "members": True}
+
+
+def test_status_survives_a_restart(tmp_path, store, clock, slack):
+    make(tmp_path, store, clock, slack).run_due()
+    assert row(make(tmp_path, store, clock, slack), "slack", "content").last_success == START
+
+
+def test_two_processes_do_not_run_the_same_job(tmp_path, store, clock, slack):
+    first, second = make(tmp_path, store, clock, slack), make(tmp_path, store, clock, slack)
+    seen = []
+    slack.access = lambda: (seen.append(second.run_due(["access"])), iter([SyncBatch("slack", clock())]))[1]
+    first.run_due(["access"])
+    assert seen == [0]
+
+
+def test_a_crashed_process_frees_its_job_after_the_lease(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+
+    def die():
+        raise KeyboardInterrupt
+        yield
+    slack.access, original = die, slack.access
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.run_due(["access"])
+    slack.access = original
+    assert scheduler.run_due(["access"]) == 0
+    clock.advance(minutes=11)
+    assert scheduler.run_due(["access"]) == 1
+
+
+def test_embedding_drains_the_queue_and_reports_failure(tmp_path, store, clock, slack):
+    waiting = [5, 2, 0]
+    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: waiting.pop(0))
+    scheduler.run_due()
+    assert waiting == []
+    assert row(scheduler, "local", "embed").last_success == START
+
+
+def test_embedding_that_makes_no_progress_stops(tmp_path, store, clock, slack):
+    calls = []
+    scheduler = make(tmp_path, store, clock, slack, embed_pending=lambda limit: calls.append(1) or 7)
+    scheduler.run_due()
+    assert len(calls) == 2
+    assert row(scheduler, "local", "embed").failures == 1
+
+
+def test_run_once_ignores_the_schedule_and_can_pick_a_source(tmp_path, store, clock, slack):
+    github = FakeConnector("github", clock)
+    scheduler = make(tmp_path, store, clock, github, slack)
+    scheduler.run_due()
+    slack.calls.clear()
+    github.calls.clear()
+    assert scheduler.run_once("slack") is True
+    assert slack.calls == [("access", None), ("content", "c2")]
+    assert github.calls == []
+    slack.fail = {"access"}
+    assert scheduler.run_once("slack") is False
+
+
+def test_a_slow_backfill_does_not_block_access_sync(tmp_path, store, clock, slack):
+    """The published limit depends on this: a first Slack import can take hours."""
+    release, started, access_again = threading.Event(), threading.Event(), threading.Event()
+
+    def slow(cursor):
+        started.set()
+        release.wait(10)
+        yield SyncBatch("slack", clock(), cursor="done")
+    slack.sync = slow
+    original = slack.access
+
+    def access():
+        if started.is_set():
+            access_again.set()
+        return original()
+    slack.access = access
+    scheduler = make(tmp_path, store, clock, slack, tick=0.01)
+    scheduler.start()
+    try:
+        assert started.wait(10)
+        clock.advance(minutes=15)
+        assert access_again.wait(10)
+    finally:
+        release.set()
+        scheduler.stop()
+
+
+def test_events_are_applied_as_they_arrive_and_a_dropped_stream_is_reopened(tmp_path, store, clock, slack):
+    opened, second = [], threading.Event()
+
+    def listen(stop):
+        opened.append(1)
+        yield SyncBatch("slack", clock(), cursor=f"event{len(opened)}")
+        if len(opened) == 1:
+            raise ConnectionError
+        second.set()
+        stop.wait(10)
+    scheduler = make(tmp_path, store, clock, slack, listeners={"slack": listen}, tick=0.01)
+    scheduler.run_due(["access"])
+    scheduler.start()
+    try:
+        for _ in range(500):
+            clock.advance(seconds=1)
+            if second.wait(0.01):
+                break
+        assert second.is_set()
+    finally:
+        scheduler.stop()
+    assert {"event1", "event2"} <= {b.cursor for b in store.applied}
+
+
+def test_stopping_is_not_a_failure(tmp_path, store, clock, slack):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due(["access"])
+
+    def sync(cursor):
+        scheduler._stop.set()
+        yield SyncBatch("slack", clock())
+    slack.sync = sync
+    scheduler.run_due(["content"])
+    status = row(scheduler, "slack", "content")
+    assert (status.failures, status.last_success) == (0, None)
+
+
+def test_a_one_off_sync_does_not_wait_on_the_event_stream(tmp_path, store, clock, slack):
+    def listen(stop):
+        raise AssertionError("must not be opened")
+        yield
+    assert make(tmp_path, store, clock, slack, listeners={"slack": listen}).run_once() is True
