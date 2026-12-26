@@ -252,6 +252,10 @@ class _Phrase:
         return self.flat in flat_text and self.pattern.search(flat_text) is not None
 
 
+def holds_phrase(text: str, phrase: str) -> bool:
+    return any(map(str.isalnum, phrase)) and _Phrase(phrase).within(_flat(text))
+
+
 # --- the index ------------------------------------------------------------------------------------
 
 _SCHEMA = (

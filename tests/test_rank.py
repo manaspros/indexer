@@ -424,6 +424,48 @@ def test_a_phrase_that_contains_a_key_is_still_a_phrase(world):
     assert (names(page), page.exact_matches) == (["1"], 1)
 
 
+QUOTED = [f"is the {quoted} project late" for quoted in (
+    '"blue red"', "“blue red”", '"blue red”', '"blue red', "blue red”", '“"blue" red”', '"“blue red”"',
+    "«blue red»", '"blue" "red"')]
+
+
+@pytest.mark.parametrize("boost", [0.0, 0.5])
+@pytest.mark.parametrize("query", QUOTED)
+def test_quotes_in_a_query_never_filter(world, query, boost):
+    search = world([note(1, "blue then red"), note(2, "a late project"), note(3, "blue red"),
+                    note(4, "other")], SearchConfig(phrase_boost=boost))
+    plain = search("is the blue red project late")
+    page = search(query)
+    assert sorted(names(page)) == sorted(names(plain)) == ["1", "2", "3"]
+    assert (page.candidates, page.exact_matches, page.exact_complete) == (3, None, True)
+    if not boost:
+        assert page.hits == plain.hits
+
+
+@pytest.mark.parametrize("quotes", ['""', "“”"])
+def test_a_boost_lifts_chunks_that_hold_the_whole_phrase(world, quotes):
+    items = [note(1, "red red blue blue"), note(2, "blue red and many more words than the first note has")]
+    query = f"{quotes[0]}Blue red{quotes[1]} blue"
+    assert names(world(items)(query)) == ["1", "2"]
+    assert names(world(items, SearchConfig(phrase_boost=0.5))(query)) == ["2", "1"]
+
+
+@pytest.mark.parametrize("boost", [0.0, 0.5])
+def test_a_hidden_phrase_in_a_query_behaves_like_a_made_up_one(world, boost):
+    seen = [note(n, body) for n, body in enumerate(["zebra plan", "falcon then zebra", "plan"])]
+    config = SearchConfig(phrase_boost=boost)
+    for query in ('the "zebra falcon" plan', "the “zebra falcon” plan"):
+        pages = [world(seen + hidden, config)(query)
+                 for hidden in ([], [note(9, "zebra falcon", "hidden"), note(8, "plan", "hidden")])]
+        assert names(pages[0]) == names(pages[1])
+        assert len({(p.candidates, p.exact_matches, p.exact_complete) for p in pages}) == 1
+
+
+def test_typographic_quotes_in_an_exact_term_cannot_end_the_phrase(world):
+    search = world([note(1, "say blue red now"), note(2, "blue")])
+    assert names(search(exact=("say “blue” red",))) == ["1"]
+
+
 def test_every_exact_term_must_match_a_named_item_too(world):
     search = world([issue("PAY-12", "checkout is slow"), issue("PAY-13", "refunds"),
                     note(1, "checkout, see PAY-12"), note(2, "see PAY-12"), note(3, "checkout")])
@@ -492,8 +534,6 @@ def test_a_hidden_key_behaves_like_a_made_up_one(world):
     ((), ("red blue",), 1),
     ((), ("PAY-12", "red blue"), 0),            # the lookup that joins a named item with the other term
     (("red blue",), ("red blue",), 1),
-    (('"red blue"',), (), None),
-    (("PAY-12", 'why "red blue"'), (), None),
 ])
 def test_an_unfinished_phrase_check_is_reported_from_readable_chunks_only(
         world, monkeypatch, queries, exact, count):
@@ -512,10 +552,10 @@ def test_an_unfinished_phrase_check_is_reported_from_readable_chunks_only(
     assert answer(items + noise + hidden) == answer(items + noise)
 
 
-def test_unquoted_queries_are_always_complete(world, monkeypatch):
+def test_queries_are_always_complete(world, monkeypatch):
     monkeypatch.setattr(lexical_module, "MAX_PHRASE_CHECKS", 10)
     search = world([issue("PAY-12"), *(note(n, "blue red") for n in range(20))])
-    assert search("red blue").exact_complete and search("PAY-12").exact_complete
+    assert all(search(query).exact_complete for query in ("red blue", '"red blue"', "“red blue”", "PAY-12"))
 
 
 @pytest.mark.parametrize("incomplete", range(4))
