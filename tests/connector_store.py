@@ -7,10 +7,11 @@ import tempfile
 import weakref
 from collections.abc import Iterable
 from contextlib import closing
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
-from indexer.models import Caller, Change, Container, Grant, Item, Link, Principal, Scope, SyncBatch
+from indexer.models import Caller, Change, Container, Grant, Item, Link, Principal, Scan, Scope, SyncBatch
 from indexer.store import SqliteStore
 
 FOREVER = timedelta(days=36500)     # tests of staleness belong to the store
@@ -35,6 +36,7 @@ class MiniStore:
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.path = Path(folder.name) / "store.db"
         self.real = SqliteStore(self.path, max_age_restricted=FOREVER, max_age_members=FOREVER)
+        self.real._db.execute("PRAGMA synchronous = OFF")      # tests need no protection from power loss
         weakref.finalize(self, _close, self.real, folder)
 
     def run(self, batches: Iterable[SyncBatch]) -> MiniStore:
@@ -52,7 +54,7 @@ class MiniStore:
         assert containers == set(self.containers)
 
     def apply(self, b: SyncBatch) -> None:
-        self.real.apply(b)
+        self.real.apply(replace(b, scans=[self._without_prefix(s) for s in b.scans]))
         assert self.real.rejected == ()
         for cid in b.deleted_containers:
             self._drop_container(cid)
@@ -68,6 +70,8 @@ class MiniStore:
                     counts &= item.thread_id == scan.thread_id
                 elif not scan.include_replies:
                     counts &= item.thread_id in (None, item.id)
+                if scan.id_prefix:
+                    counts &= item.id.startswith(scan.id_prefix)
                 if scan.after:
                     counts &= item.created_at >= scan.after
                 if scan.before:
@@ -93,6 +97,13 @@ class MiniStore:
         if b.cursor is not None:
             self.cursor = b.cursor
 
+    def _without_prefix(self, scan: Scan) -> Scan:
+        """TEMPORARY: the real store does not know id_prefix yet. Say the same by listing the other items."""
+        if not scan.id_prefix:
+            return scan
+        others = {i for i in self.items if not i.startswith(scan.id_prefix)}
+        return replace(scan, ids=scan.ids | others, id_prefix=None)
+
     def incarnation(self, container_id: str) -> int | None:
         number = self.incarnations[container_id] if container_id in self.containers else None
         assert number == self.real.incarnation(container_id)
@@ -111,6 +122,8 @@ class MiniStore:
 
     def scope(self, user: str) -> Scope:
         """What the real store lets this account read, with every private container granted."""
+        if user not in self.principals:
+            return Scope(Caller("unknown"), frozenset(), 0)
         person = self.real.person_of(user)
         if person is None:
             person = self.real.add_person(user, f"{user}@people.test")
