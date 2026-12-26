@@ -59,6 +59,11 @@ class Store(Protocol):
 
     def cursor(self, source: str) -> str | None: ...
 
+    def record_sync(self, source: str, at: datetime) -> None:
+        """Called once when a scheduled sync() run ends without error. `at` is when that run was due to
+        start. Never the time of a batch, an event or the end of the run: those reveal hidden activity."""
+        ...
+
     def incarnation(self, container_id: str) -> int | None:
         """For syncing only. Rises each time a deleted container is stored again. None if not stored now."""
         ...
@@ -92,7 +97,7 @@ class Store(Protocol):
     def person_of(self, principal_id: str) -> str | None: ...
     def changes(self, scope: Scope, item_id: str) -> list[Change]: ...
     def freshness(self, scope: Scope) -> dict[str, datetime]:
-        """Last successful sync per source the caller has at least one readable container in."""
+        """The last time given to record_sync, per source where the caller can read a container."""
         ...
 
     def read(self) -> sqlite3.Connection:
@@ -150,5 +155,7 @@ class Connector(Protocol):
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         """Full reconciliation of containers, ACLs and groups, without content. These come first.
+        Every principal is sent again each time: an
+        account not seen for 24 hours stops counting for "members" containers.
         With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
