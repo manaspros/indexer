@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -58,6 +58,16 @@ class Store(Protocol):
         ...
 
     def cursor(self, source: str) -> str | None: ...
+
+    def record_sync(self, source: str, at: datetime) -> None:
+        """Called once when a scheduled sync() run ends without error. `at` is when that run was due to
+        start. Never the time of a batch, an event or the end of the run: those reveal hidden activity."""
+        ...
+
+    def incarnation(self, container_id: str) -> int | None:
+        """For syncing only. Rises each time a deleted container is stored again. None if not stored now."""
+        ...
+
     def resolve_scope(self, caller: Caller) -> Scope: ...
     def recheck(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
         """The subset still readable under the current ACL state. Can only remove."""
@@ -87,7 +97,7 @@ class Store(Protocol):
     def person_of(self, principal_id: str) -> str | None: ...
     def changes(self, scope: Scope, item_id: str) -> list[Change]: ...
     def freshness(self, scope: Scope) -> dict[str, datetime]:
-        """Last successful sync per source the caller has at least one readable container in."""
+        """The last time given to record_sync, per source where the caller can read a container."""
         ...
 
     def read(self) -> sqlite3.Connection:
@@ -102,6 +112,11 @@ class PeopleAdmin(Protocol):
     def link_person(self, person_id: str, principal_id: str) -> None: ...
     def unlink_person(self, person_id: str, principal_id: str) -> None: ...
     def people(self) -> list[Person]: ...
+
+    def forget_source(self, source: str) -> None:
+        """Delete everything stored about a source, then shrink the files so its text is gone from disk.
+        A later reconnect starts from nothing."""
+        ...
 
 
 class Searcher(Protocol):
@@ -123,14 +138,24 @@ class Reranker(Protocol):
 
 
 class Connector(Protocol):
+    """One instance per source and process. sync, access and Slack's listen run at the same time in separate
+    threads, at most one call of each kind (access with and without sweep count as two). Guard shared state
+    with a lock, copy it before iterating, and never hold the lock while waiting or making a request."""
     source: str
 
-    def sync(self, cursor: str | None) -> Iterator[SyncBatch]:
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
         """Backfill when cursor is None, otherwise changes since it. Each batch is safe to apply twice.
-        Containers and their ACLs come before, or with, the first item in them."""
+        Containers and their ACLs come before, or with, the first item in them.
+
+        The caller applies each batch before asking for the next. The cursor records, per container, the
+        incarnation its content was fetched under, read after the container's batch was applied. If the
+        store now reports another one, the content was deleted meanwhile: backfill that container again.
+        """
         ...
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         """Full reconciliation of containers, ACLs and groups, without content. These come first.
+        Every principal is sent again each time: an
+        account not seen for 24 hours stops counting for "members" containers.
         With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
