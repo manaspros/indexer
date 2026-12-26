@@ -10,14 +10,17 @@ def db():
     connection = sqlite3.connect(":memory:")
     connection.execute(
         "CREATE TABLE principals(id TEXT PRIMARY KEY, source TEXT, kind TEXT, name TEXT, email TEXT,"
-        " email_verified INTEGER, is_member INTEGER, active INTEGER)")
+        " email_verified INTEGER, is_member INTEGER, active INTEGER, observed_at REAL)"
+    )
     identity.create(connection)
     return connection
 
 
 def put(db, id, email=None, verified=True, active=True, name="Asha", kind="user"):
-    db.execute("INSERT OR REPLACE INTO principals VALUES (?,?,?,?,?,?,1,?)",
-               (id, id.split(":")[0], kind, name, email, verified, active))
+    db.execute(
+        "INSERT OR REPLACE INTO principals VALUES (?,?,?,?,?,?,1,?,0)",
+        (id, id.split(":")[0], kind, name, email, verified, active),
+    )
     return identity.refresh(db, [id])
 
 
@@ -92,20 +95,57 @@ def test_admin_link_joins_and_unlink_separates(db):
     put(db, "slack:1")
     put(db, "github:1", "a@x.com")
     put(db, "linear:1", "a@x.com")
-    assert identity.link(db, "slack:1", "github:1")
+    person = identity.person_of(db, "slack:1")
+    assert identity.link(db, person, "github:1")
     assert together(db, "slack:1", "linear:1")
-    assert not identity.link(db, "github:1", "slack:1"), "already linked"
-    assert identity.unlink(db, "slack:1", "github:1")
-    assert not together(db, "slack:1", "github:1")
-    assert together(db, "github:1", "linear:1")
+    assert not identity.link(db, person, "github:1"), "already linked"
+    assert identity.unlink(db, person, "github:1")
+    assert identity.principals_of(db, person) == {"slack:1"}
 
 
-def test_admin_link_needs_known_users(db):
+def test_unlink_also_ends_a_join_by_email_for_good(db):
+    put(db, "slack:1", "a@x.com")
+    put(db, "github:1", "a@x.com")
+    person = identity.person_of(db, "slack:1")
+    assert identity.unlink(db, person, "github:1")
+    put(db, "linear:1", "a@x.com")
+    assert identity.principals_of(db, person) == {"slack:1", "linear:1"}
+    assert identity.link(db, person, "github:1")
+    assert identity.principals_of(db, person) == {"slack:1", "linear:1", "github:1"}
+
+
+def test_admin_link_needs_a_known_person_and_user(db):
     put(db, "slack:1")
     put(db, "slack:g", kind="group")
-    for other in ("github:nobody", "slack:g"):
+    person = identity.person_of(db, "slack:1")
+    for bad in (
+        (person, "github:nobody"),
+        (person, "slack:g"),
+        ("person:nobody", "slack:1"),
+        ("slack:1",) * 2,
+    ):
         with pytest.raises(ValueError):
-            identity.link(db, "slack:1", other)
+            identity.link(db, *bad)
+    with pytest.raises(ValueError):
+        identity.unlink(db, person, "slack:1")
+
+
+def test_added_person_follows_the_email_rules(db):
+    person = identity.add_person(db, "Asha", "asha@co.com")
+    assert (
+        identity.add_person(db, "Asha", "ASHA@co.com")
+        == person
+        == identity.person_for_email(db, "asha@co.com")
+    )
+    put(db, "slack:1", "asha@co.com")
+    put(db, "github:1", "asha@co.com", verified=False)
+    [listed] = [p for p in identity.people(db) if p.id == person]
+    assert (listed.name, listed.principals) == ("Asha", {"slack:1"})
+    put(db, "slack:2", "asha@co.com")
+    [listed] = [p for p in identity.people(db) if p.id == person]
+    assert listed.principals == set()
+    with pytest.raises(ValueError):
+        identity.add_person(db, "Nobody", " ")
 
 
 def test_groups_are_not_people(db):

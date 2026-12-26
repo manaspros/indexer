@@ -3,6 +3,7 @@
 How access is decided is in resolve_scope(). Everything unknown, unreadable or too old means no access.
 Every read filters by the scope it is given; recheck() works the scope out again from current state.
 """
+
 from __future__ import annotations
 
 import json
@@ -19,7 +20,20 @@ from typing import Any
 
 from . import identity
 from .chunking import chunk_item
-from .models import AdminRules, Caller, Change, Chunk, Container, Item, Link, Principal, Scope, SyncBatch
+from .models import (
+    AdminRules,
+    Caller,
+    Change,
+    Chunk,
+    Container,
+    Item,
+    Link,
+    Person,
+    Principal,
+    Scan,
+    Scope,
+    SyncBatch,
+)
 from .ports import ChunkIndex, RefExtractor
 
 log = logging.getLogger(__name__)
@@ -55,7 +69,10 @@ CREATE TABLE IF NOT EXISTS items(
     url_key TEXT, key TEXT, observed_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS items_container ON items(container_id);
 CREATE INDEX IF NOT EXISTS items_thread ON items(thread_id);
-CREATE INDEX IF NOT EXISTS items_author ON items(author_id);
+-- Author, assignee, lead and code owners.
+CREATE TABLE IF NOT EXISTS item_principals(
+    principal_id TEXT, item_id TEXT, PRIMARY KEY(principal_id, item_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS item_principals_item ON item_principals(item_id);
 CREATE INDEX IF NOT EXISTS items_url_key ON items(url_key);
 CREATE INDEX IF NOT EXISTS items_key ON items(key);
 CREATE TABLE IF NOT EXISTS chunks(
@@ -73,7 +90,8 @@ CREATE INDEX IF NOT EXISTS links_dst ON links(dst);
 CREATE TABLE IF NOT EXISTS link_evidence(
     item_id TEXT, link_id INTEGER, PRIMARY KEY(item_id, link_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS link_evidence_link ON link_evidence(link_id);
-CREATE TABLE IF NOT EXISTS refs(item_id TEXT, rel TEXT, key TEXT, PRIMARY KEY(item_id, rel, key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS refs(
+    item_id TEXT, rel TEXT, key TEXT, basis TEXT, PRIMARY KEY(item_id, rel, key)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS refs_key ON refs(key);
 CREATE TABLE IF NOT EXISTS changes(item_id TEXT, field TEXT, old TEXT, new TEXT, at REAL, actor_id TEXT);
 -- NULLs never count as equal in a unique index; an empty blob stands in for them.
@@ -86,8 +104,10 @@ CREATE TABLE IF NOT EXISTS acl_version(version INTEGER NOT NULL);
 INSERT INTO acl_version SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM acl_version)
 """
 
-_ITEM = ("id, source, container_id, kind, title, body, created_at, updated_at, author_id, url, thread_id,"
-         " status, properties")
+_ITEM = (
+    "id, source, container_id, kind, title, body, created_at, updated_at, author_id, url, thread_id,"
+    " status, properties"
+)
 _CHUNK = "id, item_id, container_id, ord, start, prefix, text"
 _LINK = "src, rel, dst, basis, evidence, origin"
 _IN = "IN (SELECT value FROM json_each(?))"
@@ -106,7 +126,7 @@ usable AS (
         AND observed_at >= CASE acl_mode WHEN 'members' THEN :oldest_members ELSE :oldest_restricted END
 )
 SELECT id, source, acl_mode FROM usable
-WHERE acl_mode = 'members' AND source {_IN.replace('?', ':member_of')}
+WHERE acl_mode = 'members' AND source {_IN.replace("?", ":member_of")}
 UNION
 SELECT c.id, c.source, c.acl_mode FROM mine
 CROSS JOIN acl_principals a ON a.principal_id = mine.id
@@ -116,29 +136,36 @@ WHERE mine.observed_at >= c.oldest
 
 
 class SqliteStore:
-    """Implements ports.Store. Safe to share between threads; close it when done.
+    """Implements ports.Store and ports.PeopleAdmin. Safe to share between threads; close it when done.
 
     `rejected` holds the ids from the last batch whose container is unknown. They were not stored.
     A scope goes stale with time as well as with acl_version, so don't cache one for long.
     """
 
-    def __init__(self, path: str | Path, indexes: Sequence[ChunkIndex], admin: AdminRules,
-                 extract_refs: RefExtractor | None = None, *,
-                 restricted_max_age: timedelta = timedelta(hours=1),
-                 members_max_age: timedelta = timedelta(hours=24),
-                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        indexes: Sequence[ChunkIndex] = (),
+        admin: AdminRules = AdminRules(),
+        extract_refs: RefExtractor | None = None,
+        *,
+        max_age_restricted: timedelta = timedelta(hours=1),
+        max_age_members: timedelta = timedelta(hours=24),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
         self._path = Path(path).resolve()
         self._indexes = list(indexes)
         self._admin = admin
         self._extract_refs = extract_refs
-        self._max_age = {"restricted": restricted_max_age, "members": members_max_age}
+        self._max_age = {"restricted": max_age_restricted, "members": max_age_members}
         self._clock = clock
         self._lock = threading.Lock()
+        self._idle_readers: list[sqlite3.Connection] = []
         self.rejected: tuple[str, ...] = ()
         self._db = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=30)
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = NORMAL")
-        self._db.execute("PRAGMA secure_delete = ON")   # overwrite deleted text in the file
+        self._db.execute("PRAGMA secure_delete = ON")  # overwrite deleted text in the file
         with self._transaction() as db:
             for statement in _SCHEMA.split(";\n"):
                 db.execute(statement)
@@ -147,6 +174,8 @@ class SqliteStore:
                 index.create(db)
 
     def close(self) -> None:
+        while self._idle_readers:
+            self._idle_readers.pop().close()
         self._db.close()
 
     def __enter__(self) -> SqliteStore:
@@ -162,19 +191,31 @@ class SqliteStore:
             rejected = _Apply(db, batch, self._indexes, self._extract_refs, self._clock()).run()
         self.rejected = tuple(rejected)
         if rejected:
-            log.warning("%s: %d items not stored, container unknown: %s",
-                        batch.source, len(rejected), ", ".join(rejected[:20]))
+            log.warning(
+                "%s: %d items not stored, container unknown: %s",
+                batch.source,
+                len(rejected),
+                ", ".join(rejected[:20]),
+            )
 
-    def link_accounts(self, a: str, b: str) -> None:
-        """An administrator states that two accounts belong to one person."""
+    def add_person(self, name: str, email: str) -> str:
         with self._transaction() as db:
-            if identity.link(db, a, b):
+            _bump_acl_version(db)
+            return identity.add_person(db, name, email)
+
+    def link_person(self, person_id: str, principal_id: str) -> None:
+        with self._transaction() as db:
+            if identity.link(db, person_id, principal_id):
                 _bump_acl_version(db)
 
-    def unlink_accounts(self, a: str, b: str) -> None:
+    def unlink_person(self, person_id: str, principal_id: str) -> None:
         with self._transaction() as db:
-            if identity.unlink(db, a, b):
+            if identity.unlink(db, person_id, principal_id):
                 _bump_acl_version(db)
+
+    def people(self) -> list[Person]:
+        with self._snapshot() as db:
+            return identity.people(db)
 
     # --- access -------------------------------------------------------------------------------------
 
@@ -200,16 +241,27 @@ class SqliteStore:
         [(version,)] = db.execute("SELECT version FROM acl_version")
         accounts = db.execute(
             f"SELECT id, source, is_member FROM principals WHERE kind = 'user' AND active AND id {_IN}",
-            (_json(identity.principals_of(db, caller.person_id)),)).fetchall()
+            (_json(identity.principals_of(db, caller.person_id)),),
+        ).fetchall()
+        oldest = self._oldest_allowed()
+        readable = db.execute(
+            _READABLE,
+            {
+                "accounts": _json(id for id, _, _ in accounts),
+                "member_of": _json({source for _, source, is_member in accounts if is_member}),
+                "oldest_members": oldest["members"],
+                "oldest_restricted": oldest["restricted"],
+            },
+        )
+        return Scope(
+            caller,
+            frozenset(id for id, source, mode in readable if self._permitted(caller, id, source, mode)),
+            version,
+        )
+
+    def _oldest_allowed(self) -> dict[str, float]:
         now = self._clock()
-        readable = db.execute(_READABLE, {
-            "accounts": _json(id for id, _, _ in accounts),
-            "member_of": _json({source for _, source, is_member in accounts if is_member}),
-            "oldest_members": _epoch(now - self._max_age["members"]),
-            "oldest_restricted": _epoch(now - self._max_age["restricted"]),
-        })
-        return Scope(caller, frozenset(
-            id for id, source, mode in readable if self._permitted(caller, id, source, mode)), version)
+        return {mode: _epoch(now - age) for mode, age in self._max_age.items()}
 
     def _permitted(self, caller: Caller, container_id: str, source: str, mode: str) -> bool:
         grant, admin = caller.grant, self._admin
@@ -224,51 +276,62 @@ class SqliteStore:
     # --- reading ------------------------------------------------------------------------------------
 
     def items(self, scope: Scope, ids: Sequence[str]) -> dict[str, Item]:
-        with self._snapshot() as db:
-            return {id: item for id, item in _load_items(db, ids).items()
-                    if item.container_id in scope.containers}
+        with self._view(scope) as (db, containers):
+            return {id: item for id, item in _load_items(db, ids).items() if item.container_id in containers}
 
     def chunks(self, scope: Scope, ids: Sequence[int]) -> dict[int, Chunk]:
-        with self._snapshot() as db:
+        with self._view(scope) as (db, containers):
             rows = db.execute(f"SELECT {_CHUNK} FROM chunks WHERE id {_IN}", (_json(ids),))
-            return {chunk.id: chunk for chunk in (Chunk(*row) for row in rows)
-                    if chunk.container_id in scope.containers}
+            return {
+                chunk.id: chunk for chunk in [Chunk(*row) for row in rows] if chunk.container_id in containers
+            }
 
     def thread(self, scope: Scope, thread_id: str) -> list[Item]:
-        with self._snapshot() as db:
-            rows = db.execute(f"SELECT {_ITEM} FROM items WHERE thread_id = ?1 OR id = ?1"
-                              " ORDER BY created_at, id", (thread_id,))
-            return [item for item in map(_item, rows) if item.container_id in scope.containers]
+        with self._view(scope) as (db, containers):
+            rows = db.execute(
+                f"SELECT {_ITEM} FROM items WHERE thread_id = ?1 OR id = ?1 ORDER BY created_at, id",
+                (thread_id,),
+            ).fetchall()
+            return [item for item in map(_item, rows) if item.container_id in containers]
 
     def changes(self, scope: Scope, item_id: str) -> list[Change]:
-        with self._snapshot() as db:
-            if not _readable_items(db, scope.containers, [item_id]):
+        with self._view(scope) as (db, containers):
+            if not _readable_items(db, containers, [item_id]):
                 return []
-            rows = db.execute("SELECT item_id, field, old, new, at, actor_id FROM changes WHERE item_id = ?"
-                              " ORDER BY at, rowid", (item_id,))
+            rows = db.execute(
+                "SELECT item_id, field, old, new, at, actor_id FROM changes WHERE item_id = ?"
+                " ORDER BY at, rowid",
+                (item_id,),
+            )
             return [Change(id, field, old, new, _time(at), actor) for id, field, old, new, at, actor in rows]
 
     def links(self, scope: Scope, item_id: str) -> list[Link]:
-        with self._snapshot() as db:
+        with self._view(scope) as (db, containers):
             rows = db.execute(f"SELECT {_LINK} FROM links WHERE src = ?1 OR dst = ?1 ORDER BY id", (item_id,))
             links = [_link(row) for row in rows]
-            readable = _readable_items(
-                db, scope.containers, {id for link in links for id in (link.src, link.dst, *link.evidence)})
-            links = [link for link in links if link.evidence and readable.issuperset(link.evidence)]
-            # A source relation we may read is itself readable data naming the person.
-            named = {end for link in links if link.basis != "inferred" for end in (link.src, link.dst)}
-
-            def visible(end: str) -> bool:
-                return end in readable or (
-                    _is_principal(db, end) and (end in named or _appears(db, scope.containers, end)))
-
-            return [link for link in links if visible(link.src) and visible(link.dst)
-                    ] + _text_links(db, scope.containers, item_id)
+            ends = {end for link in links for end in (link.src, link.dst)}
+            readable = _readable_items(db, containers, ends.union(*(link.evidence for link in links)))
+            visible = readable | _appearing(db, containers, ends - readable)
+            return [
+                link
+                for link in links
+                if link.evidence and readable.issuperset(link.evidence) and {link.src, link.dst} <= visible
+            ] + _text_links(db, containers, item_id)
 
     def find(self, scope: Scope, keys: Sequence[str]) -> dict[str, list[str]]:
-        with self._snapshot() as db:
-            found = {key: sorted(_items_with_key(db, scope.containers, _key(key))) for key in keys}
+        with self._view(scope) as (db, containers):
+            found = {key: sorted(_items_with_key(db, containers, _key(key))) for key in keys}
             return {key: ids for key, ids in found.items() if ids}
+
+    def names(self, scope: Scope, principal_ids: Sequence[str]) -> dict[str, str]:
+        with self._view(scope) as (db, containers):
+            shown = _appearing(db, containers, set(principal_ids))
+            return dict(db.execute(f"SELECT id, name FROM principals WHERE id {_IN}", (_json(shown),)))
+
+    def container_names(self, scope: Scope) -> dict[str, str]:
+        with self._view(scope) as (db, containers):
+            rows = db.execute(f"SELECT id, name FROM containers WHERE id {_IN}", (_json(scope.containers),))
+            return {id: name for id, name in rows.fetchall() if id in containers}
 
     def cursor(self, source: str) -> str | None:
         with self._snapshot() as db:
@@ -276,27 +339,44 @@ class SqliteStore:
             return row[0] if row else None
 
     def freshness(self, scope: Scope) -> dict[str, datetime]:
-        with self._snapshot() as db:
+        with self._view(scope) as (db, containers):
+            rows = db.execute(f"SELECT id, source FROM containers WHERE id {_IN}", (_json(scope.containers),))
+            sources = {source for id, source in rows.fetchall() if id in containers}
             rows = db.execute(
-                "SELECT source, synced_at FROM sync_state WHERE source IN"
-                f" (SELECT source FROM containers WHERE id {_IN})", (_json(scope.containers),))
+                f"SELECT source, synced_at FROM sync_state WHERE source {_IN}", (_json(sources),)
+            )
             return {source: _time(at) for source, at in rows}
 
     def read(self) -> sqlite3.Connection:
         """A read-only connection holding one snapshot, for index searches. The caller closes it."""
-        db = sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True, isolation_level=None,
-                             check_same_thread=False, timeout=30)
-        db.execute("BEGIN")
-        db.execute("SELECT version FROM acl_version").fetchone()    # the snapshot starts at the first read
+        db = self._open_reader()
+        _start_snapshot(db)
         return db
+
+    def _open_reader(self) -> sqlite3.Connection:
+        uri = self._path.as_uri() + "?mode=ro"
+        return sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False, timeout=30)
+
+    @contextmanager
+    def _view(self, scope: Scope) -> Iterator[tuple[sqlite3.Connection, _Containers]]:
+        with self._snapshot() as db:
+            yield db, _Containers(db, scope, self._oldest_allowed())
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:
-        db = self.read()
+        """Reuses connections: opening one takes longer than most reads."""
         try:
+            db = self._idle_readers.pop()
+        except IndexError:
+            db = self._open_reader()
+        try:
+            _start_snapshot(db)
             yield db
-        finally:
+            db.execute("COMMIT")
+        except BaseException:
             db.close()
+            raise
+        self._idle_readers.append(db)
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -310,11 +390,39 @@ class SqliteStore:
             self._db.execute("COMMIT")
 
 
+class _Containers:
+    """The containers of a scope whose access data is, right now, still complete and recent enough."""
+
+    def __init__(self, db: sqlite3.Connection, scope: Scope, oldest_allowed: dict[str, float]) -> None:
+        self._db = db
+        self._scope = scope.containers
+        self._oldest_allowed = oldest_allowed
+        self._usable: dict[str, bool] = {}
+
+    def __contains__(self, container_id: str) -> bool:
+        if container_id not in self._scope:
+            return False
+        if container_id not in self._usable:
+            row = self._db.execute(
+                "SELECT acl_complete, acl_mode, observed_at FROM containers WHERE id = ?", (container_id,)
+            ).fetchone()
+            self._usable[container_id] = bool(
+                row and row[0] and row[2] >= self._oldest_allowed.get(row[1], float("inf"))
+            )
+        return self._usable[container_id]
+
+
 class _Apply:
     """One batch inside one transaction: deletions, lost access, new access, then content."""
 
-    def __init__(self, db: sqlite3.Connection, batch: SyncBatch, indexes: list[ChunkIndex],
-                 extract_refs: RefExtractor | None, now: datetime) -> None:
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        batch: SyncBatch,
+        indexes: list[ChunkIndex],
+        extract_refs: RefExtractor | None,
+        now: datetime,
+    ) -> None:
         self.db = db
         self.batch = batch
         self.indexes = indexes
@@ -323,7 +431,7 @@ class _Apply:
         # A clock that runs ahead must not keep access alive for longer.
         self.observed_at = min(_epoch(batch.observed_at), self.now)
         self.access_changed = False
-        self.stale_threads: set[str] = set()        # first messages that changed, moved or went away
+        self.stale_threads: set[str] = set()  # first messages that changed, moved or went away
         self.renamed_containers: set[str] = set()
 
     def run(self) -> list[str]:
@@ -339,13 +447,46 @@ class _Apply:
     # --- deletions ----------------------------------------------------------------------------------
 
     def _delete(self) -> None:
-        gone = _json(self.batch.deleted_containers)
-        self._delete_items([*self.batch.deleted_items, *_column(
-            self.db, f"SELECT id FROM items WHERE container_id {_IN}", gone)])
-        self._bury(self.batch.deleted_containers)
+        containers = set(self.batch.deleted_containers)
+        if self.batch.all_containers is not None:
+            containers |= _column(
+                self.db,
+                f"SELECT id FROM containers WHERE source = ? AND observed_at <= ? AND id NOT {_IN}",
+                self.batch.source,
+                self.observed_at,
+                _json(self.batch.all_containers),
+            )
+        gone = _json(containers)
+        self._delete_items(
+            [
+                *self.batch.deleted_items,
+                *_column(self.db, f"SELECT id FROM items WHERE container_id {_IN}", gone),
+                *(id for scan in self.batch.scans for id in self._missing_from(scan)),
+            ]
+        )
+        self._bury(containers)
         self.db.execute(f"DELETE FROM acl_principals WHERE container_id {_IN}", (gone,))
         if self.db.execute(f"DELETE FROM containers WHERE id {_IN}", (gone,)).rowcount:
             self.access_changed = True
+
+    def _missing_from(self, scan: Scan) -> set[str]:
+        if scan.thread_id is not None:
+            covered, values = "(thread_id = ? OR id = ?)", (scan.thread_id, scan.thread_id)
+        elif scan.include_replies:
+            covered, values = "1", ()
+        else:
+            covered, values = "(thread_id IS NULL OR thread_id = id)", ()
+        return _column(
+            self.db,
+            "SELECT id FROM items WHERE container_id = ? AND observed_at <= ?"
+            f" AND created_at >= ? AND created_at < ? AND id NOT {_IN} AND {covered}",
+            scan.container_id,
+            self.observed_at,
+            _epoch(scan.after) if scan.after else float("-inf"),
+            _epoch(scan.before) if scan.before else float("inf"),
+            _json(scan.ids),
+            *values,
+        )
 
     def _delete_items(self, ids: Iterable[str]) -> None:
         """Always obeyed, even if an item was read after its deletion event: reads can lag behind."""
@@ -354,10 +495,22 @@ class _Apply:
             return
         self._drop_chunks(_chunks_of(self.db, ids))
         listed = _json(ids)
-        self._drop_links(_column(
-            self.db, f"SELECT id FROM links WHERE src {_IN} OR dst {_IN}"
-            f" UNION SELECT link_id FROM link_evidence WHERE item_id {_IN}", listed, listed, listed))
-        for table, column in (("refs", "item_id"), ("changes", "item_id"), ("items", "id")):
+        self._drop_links(
+            _column(
+                self.db,
+                f"SELECT id FROM links WHERE src {_IN} OR dst {_IN}"
+                f" UNION SELECT link_id FROM link_evidence WHERE item_id {_IN}",
+                listed,
+                listed,
+                listed,
+            )
+        )
+        for table, column in (
+            ("refs", "item_id"),
+            ("item_principals", "item_id"),
+            ("changes", "item_id"),
+            ("items", "id"),
+        ):
             self.db.execute(f"DELETE FROM {table} WHERE {column} {_IN}", (listed,))
         self._bury(ids)
         self.stale_threads |= ids
@@ -365,14 +518,18 @@ class _Apply:
     def _bury(self, ids: Iterable[str]) -> None:
         self.db.executemany(
             "INSERT INTO tombstones VALUES (?, ?) ON CONFLICT(id) DO UPDATE"
-            " SET observed_at = max(observed_at, excluded.observed_at)", [(id, self.observed_at) for id in ids])
+            " SET observed_at = max(observed_at, excluded.observed_at)",
+            [(id, self.observed_at) for id in ids],
+        )
 
     def _unbury(self, ids: Iterable[str]) -> None:
         self.db.execute(f"DELETE FROM tombstones WHERE id {_IN}", (_json(ids),))
 
     # --- access -------------------------------------------------------------------------------------
 
-    def _newer_access(self) -> tuple[list[tuple[Container, float]], list[Principal], dict[str, list[str] | None]]:
+    def _newer_access(
+        self,
+    ) -> tuple[list[tuple[Container, float]], list[Principal], dict[str, list[str] | None]]:
         """The access data in the batch, without anything observed before what is stored."""
         batch, observed_at = self.batch, self.observed_at
         ids = [c.id for c in batch.containers]
@@ -390,53 +547,81 @@ class _Apply:
         return list(containers.values()), list(principals.values()), members
 
     def _observed(self, table: str, column: str, ids: Iterable[str]) -> dict[str, float]:
-        return dict(self.db.execute(f"SELECT {column}, observed_at FROM {table} WHERE {column} {_IN}",
-                                    (_json(ids),)))
+        return dict(
+            self.db.execute(f"SELECT {column}, observed_at FROM {table} WHERE {column} {_IN}", (_json(ids),))
+        )
 
-    def _remove_access(self, containers: list[tuple[Container, float]],
-                       members: dict[str, list[str] | None]) -> None:
+    def _remove_access(
+        self, containers: list[tuple[Container, float]], members: dict[str, list[str] | None]
+    ) -> None:
         for container, _ in containers:
             kept = _json(container.acl.principals)
-            self._access(f"DELETE FROM acl_principals WHERE container_id = ? AND principal_id NOT {_IN}",
-                         container.id, kept)
+            self._access(
+                f"DELETE FROM acl_principals WHERE container_id = ? AND principal_id NOT {_IN}",
+                container.id,
+                kept,
+            )
         for group, listed in members.items():
-            self._access(f"DELETE FROM group_members WHERE group_id = ? AND member_id NOT {_IN}",
-                         group, _json(listed or ()))
+            self._access(
+                f"DELETE FROM group_members WHERE group_id = ? AND member_id NOT {_IN}",
+                group,
+                _json(listed or ()),
+            )
 
-    def _grant_access(self, containers: list[tuple[Container, float]], principals: list[Principal],
-                      members: dict[str, list[str] | None]) -> None:
+    def _grant_access(
+        self,
+        containers: list[tuple[Container, float]],
+        principals: list[Principal],
+        members: dict[str, list[str] | None],
+    ) -> None:
         for container, at in containers:
             self._put_container(container, at)
         self._unbury(container.id for container, _ in containers)
         regroup = self._put_principals(principals)
         for group, listed in members.items():
-            self.db.executemany("INSERT OR IGNORE INTO group_members VALUES (?, ?)",
-                                [(group, member) for member in listed or ()])
-            self.db.execute("INSERT OR REPLACE INTO member_lists VALUES (?, ?, ?)",
-                            (group, listed is not None, self.observed_at))
+            self.db.executemany(
+                "INSERT OR IGNORE INTO group_members VALUES (?, ?)",
+                [(group, member) for member in listed or ()],
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO member_lists VALUES (?, ?, ?)",
+                (group, listed is not None, self.observed_at),
+            )
         self._rebuild_closure(regroup | members.keys())
 
     def _put_container(self, c: Container, at: float) -> None:
-        old = self.db.execute("SELECT name, source, acl_mode, acl_complete FROM containers WHERE id = ?",
-                              (c.id,)).fetchone()
+        old = self.db.execute(
+            "SELECT name, source, acl_mode, acl_complete FROM containers WHERE id = ?", (c.id,)
+        ).fetchone()
         if old and old[0] != c.name:
             self.renamed_containers.add(c.id)
         if old is None or old[1:] != (c.source, c.acl.mode, c.acl.complete):
             self.access_changed = True
-        self.db.execute("INSERT OR REPLACE INTO containers VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (c.id, c.source, c.kind, c.name, c.url, c.acl.mode, c.acl.complete, at))
+        self.db.execute(
+            "INSERT OR REPLACE INTO containers VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (c.id, c.source, c.kind, c.name, c.url, c.acl.mode, c.acl.complete, at),
+        )
         for principal in c.acl.principals:
             self._access("INSERT OR IGNORE INTO acl_principals VALUES (?, ?)", principal, c.id)
 
     def _put_principals(self, principals: list[Principal]) -> set[str]:
         """Store them and work out who is who again. Returns the groups that were switched on or off."""
-        old = {row[0]: row for row in self.db.execute(
-            "SELECT id, source, kind, name, email, email_verified, is_member, active FROM principals"
-            f" WHERE id {_IN}", (_json(p.id for p in principals),))}
-        rows = [(p.id, p.source, p.kind, p.name, p.email, p.email_verified, p.is_member, p.active)
-                for p in principals]
-        self.db.executemany("INSERT OR REPLACE INTO principals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            [(*row, self.observed_at) for row in rows])
+        old = {
+            row[0]: row
+            for row in self.db.execute(
+                "SELECT id, source, kind, name, email, email_verified, is_member, active FROM principals"
+                f" WHERE id {_IN}",
+                (_json(p.id for p in principals),),
+            )
+        }
+        rows = [
+            (p.id, p.source, p.kind, p.name, p.email, p.email_verified, p.is_member, p.active)
+            for p in principals
+        ]
+        self.db.executemany(
+            "INSERT OR REPLACE INTO principals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(*row, self.observed_at) for row in rows],
+        )
         changed = [row for row in rows if row != old.get(row[0])]
         if any(row[0] not in old or row[6:] != old[row[0]][6:] for row in changed):
             self.access_changed = True
@@ -453,22 +638,33 @@ class _Apply:
         if not groups:
             return
         affected = _column(
-            self.db, "WITH RECURSIVE up(id) AS (SELECT value FROM json_each(?) UNION"
+            self.db,
+            "WITH RECURSIVE up(id) AS (SELECT value FROM json_each(?) UNION"
             " SELECT m.group_id FROM up JOIN group_members m ON m.member_id = up.id) SELECT id FROM up",
-            _json(groups))
-        lists = dict(self.db.execute(
-            "SELECT group_id, observed_at FROM member_lists WHERE readable AND group_id NOT IN"
-            " (SELECT id FROM principals WHERE kind = 'group' AND NOT active)"))
+            _json(groups),
+        )
+        lists = dict(
+            self.db.execute(
+                "SELECT group_id, observed_at FROM member_lists WHERE readable AND group_id NOT IN"
+                " (SELECT id FROM principals WHERE kind = 'group' AND NOT active)"
+            )
+        )
         children: dict[str, list[str]] = {}
 
         def members_of(group: str) -> list[str]:
             if group not in children:
-                children[group] = [m for (m,) in self.db.execute(
-                    "SELECT member_id FROM group_members WHERE group_id = ?", (group,))]
+                children[group] = [
+                    m
+                    for (m,) in self.db.execute(
+                        "SELECT member_id FROM group_members WHERE group_id = ?", (group,)
+                    )
+                ]
             return children[group]
 
-        before = {group: _column(self.db, "SELECT member_id FROM principal_closure WHERE group_id = ?", group)
-                  for group in affected}
+        before = {
+            group: _column(self.db, "SELECT member_id FROM principal_closure WHERE group_id = ?", group)
+            for group in affected
+        }
         self.db.execute(f"DELETE FROM principal_closure WHERE group_id {_IN}", (_json(affected),))
         for group in affected:
             reached: dict[str, float] = {}
@@ -484,8 +680,10 @@ class _Apply:
                     reached.setdefault(member, -age)
                     if member in lists and member not in done:
                         heappush(queue, (max(age, -lists[member]), member))
-            self.db.executemany("INSERT INTO principal_closure VALUES (?, ?, ?)",
-                                [(member, group, at) for member, at in reached.items()])
+            self.db.executemany(
+                "INSERT INTO principal_closure VALUES (?, ?, ?)",
+                [(member, group, at) for member, at in reached.items()],
+            )
             if reached.keys() != before[group]:
                 self.access_changed = True
 
@@ -496,10 +694,13 @@ class _Apply:
         seen = self._observed("items", "id", incoming) | self._observed("tombstones", "id", incoming)
         outdated = {id for id in incoming if self.observed_at < seen.get(id, self.observed_at)}
         fresh = {id: item for id, item in incoming.items() if id not in outdated}
-        known = _column(self.db, f"SELECT id FROM containers WHERE id {_IN}",
-                        _json({item.container_id for item in fresh.values()}))
+        known = _column(
+            self.db,
+            f"SELECT id FROM containers WHERE id {_IN}",
+            _json({item.container_id for item in fresh.values()}),
+        )
         rejected = [id for id, item in fresh.items() if item.container_id not in known]
-        self._delete_items(rejected)    # it is no longer where we last saw it
+        self._delete_items(rejected)  # it is no longer where we last saw it
         for id in rejected:
             del fresh[id]
 
@@ -510,12 +711,18 @@ class _Apply:
             if before is None or _indexed(before) != _indexed(item):
                 reindex.add(id)
                 self.stale_threads.add(id)
-            if before is None or (before.title, before.body) != (item.title, item.body):
+            if before is None or _referring(before) != _referring(item):
                 retext.add(id)
         self._drop_chunks(_chunks_of(self.db, reindex))
         self.db.executemany(
             f"INSERT OR REPLACE INTO items VALUES ({', '.join('?' * 16)})",
-            [_item_row(item, self.observed_at) for item in fresh.values()])
+            [_item_row(item, self.observed_at) for item in fresh.values()],
+        )
+        self.db.execute(f"DELETE FROM item_principals WHERE item_id {_IN}", (_json(fresh),))
+        self.db.executemany(
+            "INSERT INTO item_principals VALUES (?, ?)",
+            [(who, item.id) for item in fresh.values() for who in _people_on(item)],
+        )
         self._unbury(fresh)
         self._rechunk(reindex)
         self._store_refs([fresh[id] for id in retext])
@@ -524,19 +731,31 @@ class _Apply:
 
     def _rechunk(self, changed: set[str]) -> None:
         """Write chunks for changed items, and for others whose prefix quotes something that changed."""
-        quoting = _column(
-            self.db, f"SELECT id FROM items WHERE thread_id {_IN} UNION"
-            f" SELECT id FROM items WHERE container_id {_IN}",
-            _json(self.stale_threads), _json(self.renamed_containers)) - changed
+        quoting = (
+            _column(
+                self.db,
+                f"SELECT id FROM items WHERE thread_id {_IN} UNION"
+                f" SELECT id FROM items WHERE container_id {_IN}",
+                _json(self.stale_threads),
+                _json(self.renamed_containers),
+            )
+            - changed
+        )
         items = _load_items(self.db, changed | quoting)
         roots = _load_items(self.db, {item.thread_id for item in items.values() if item.thread_id})
-        names = dict(self.db.execute(f"SELECT id, name FROM containers WHERE id {_IN}",
-                                     (_json({item.container_id for item in items.values()}),)))
+        names = dict(
+            self.db.execute(
+                f"SELECT id, name FROM containers WHERE id {_IN}",
+                (_json({item.container_id for item in items.values()}),),
+            )
+        )
         stored = defaultdict(list)
         for chunk in _chunks_of(self.db, quoting):
             stored[chunk.item_id].append(chunk)
 
-        [(last_id,)] = self.db.execute("SELECT ifnull(max(seq), 0) FROM sqlite_sequence WHERE name = 'chunks'")
+        [(last_id,)] = self.db.execute(
+            "SELECT ifnull(max(seq), 0) FROM sqlite_sequence WHERE name = 'chunks'"
+        )
         old: list[Chunk] = []
         new: list[Chunk] = []
         for id, item in items.items():
@@ -551,7 +770,8 @@ class _Apply:
         self._drop_chunks(old)
         self.db.executemany(
             "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(c.id, c.item_id, c.container_id, c.ord, c.start, c.prefix, c.text) for c in new])
+            [(c.id, c.item_id, c.container_id, c.ord, c.start, c.prefix, c.text) for c in new],
+        )
         if new:
             for index in self.indexes:
                 index.add(self.db, new)
@@ -565,25 +785,38 @@ class _Apply:
     def _store_refs(self, items: list[Item]) -> None:
         self.db.execute(f"DELETE FROM refs WHERE item_id {_IN}", (_json(item.id for item in items),))
         if self.extract_refs:
-            self.db.executemany(
-                "INSERT OR IGNORE INTO refs VALUES (?, ?, ?)",
-                [(item.id, ref.rel, key) for item in items for ref in self.extract_refs(item)
-                 if (key := _key(ref.key))])
+            rows = [
+                (item.id, ref.rel, key, ref.basis)
+                for item in items
+                for ref in self.extract_refs(item)
+                if (key := _key(ref.key))
+            ]
+            # Sorted, "recorded" comes before "stated" and wins when both name the same key.
+            self.db.executemany("INSERT OR IGNORE INTO refs VALUES (?, ?, ?, ?)", sorted(rows))
 
     def _store_links(self, fresh: dict[str, Item], skipped: set[str]) -> None:
         """The batch's links replace every stored link that has one of its items as evidence."""
-        new = {_link_row(link) for link in self.batch.links
-               if link.evidence and not skipped.intersection((link.src, link.dst, *link.evidence))}
-        stored = {tuple(row): id for id, *row in self.db.execute(
-            f"SELECT id, {_LINK} FROM links WHERE id IN (SELECT link_id FROM link_evidence WHERE item_id {_IN})",
-            (_json(fresh),))}
+        new = {
+            _link_row(link)
+            for link in self.batch.links
+            if link.evidence and not skipped.intersection((link.src, link.dst, *link.evidence))
+        }
+        stored = {
+            tuple(row): id
+            for id, *row in self.db.execute(
+                f"SELECT id, {_LINK} FROM links WHERE id IN"
+                f" (SELECT link_id FROM link_evidence WHERE item_id {_IN})",
+                (_json(fresh),),
+            )
+        }
         self._drop_links(id for row, id in stored.items() if row not in new)
         for row in sorted(new - stored.keys()):
-            added = self.db.execute(
-                f"INSERT OR IGNORE INTO links({_LINK}) VALUES (?, ?, ?, ?, ?, ?)", row)
+            added = self.db.execute(f"INSERT OR IGNORE INTO links({_LINK}) VALUES (?, ?, ?, ?, ?, ?)", row)
             if added.rowcount:
-                self.db.executemany("INSERT INTO link_evidence VALUES (?, ?)",
-                                    [(item_id, added.lastrowid) for item_id in set(json.loads(row[4]))])
+                self.db.executemany(
+                    "INSERT INTO link_evidence VALUES (?, ?)",
+                    [(item_id, added.lastrowid) for item_id in set(json.loads(row[4]))],
+                )
 
     def _drop_links(self, ids: Iterable[int]) -> None:
         listed = _json(ids)
@@ -594,62 +827,104 @@ class _Apply:
         self.db.executemany(
             "INSERT OR IGNORE INTO changes SELECT ?1, ?2, ?3, ?4, ?5, ?6"
             " WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1)",
-            [(c.item_id, c.field, c.old, c.new, _epoch(c.at), c.actor_id) for c in self.batch.changes])
+            [(c.item_id, c.field, c.old, c.new, _epoch(c.at), c.actor_id) for c in self.batch.changes],
+        )
 
     def _finish(self) -> None:
         self.db.execute(
             "INSERT INTO sync_state VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET"
             " cursor = ifnull(excluded.cursor, cursor), synced_at = max(synced_at, excluded.synced_at)",
-            (self.batch.source, self.batch.cursor, self.observed_at))
+            (self.batch.source, self.batch.cursor, self.observed_at),
+        )
         if self.access_changed:
             _bump_acl_version(self.db)
 
 
 # --- helpers ----------------------------------------------------------------------------------------
 
+
+def _start_snapshot(db: sqlite3.Connection) -> None:
+    db.execute("BEGIN")
+    db.execute("SELECT version FROM acl_version").fetchone()  # the snapshot starts at the first read
+
+
 def _bump_acl_version(db: sqlite3.Connection) -> None:
     db.execute("UPDATE acl_version SET version = version + 1")
 
 
-def _readable_items(db: sqlite3.Connection, containers: frozenset[str], ids: Iterable[str]) -> set[str]:
+def _readable_items(
+    db: sqlite3.Connection, containers: frozenset[str] | _Containers, ids: Iterable[str]
+) -> set[str]:
     rows = db.execute(f"SELECT id, container_id FROM items WHERE id {_IN}", (_json(ids),))
     return {id for id, container_id in rows if container_id in containers}
 
 
-def _is_principal(db: sqlite3.Connection, id: str) -> bool:
-    return db.execute("SELECT 1 FROM principals WHERE id = ?", (id,)).fetchone() is not None
+def _appearing(db: sqlite3.Connection, containers: _Containers, principal_ids: set[str]) -> set[str]:
+    """The principals named by a readable item, a change to one, or a relation a source recorded."""
+    listed = _json(principal_ids)
+    known = _column(db, f"SELECT id FROM principals WHERE id {_IN}", listed)
+    found = set()
+    for principal_id, container_id in db.execute(
+        "SELECT DISTINCT p.principal_id, i.container_id"
+        " FROM item_principals p JOIN items i ON i.id = p.item_id"
+        f" WHERE p.principal_id {_IN} UNION SELECT c.actor_id, i.container_id FROM changes c"
+        f" JOIN items i ON i.id = c.item_id WHERE c.actor_id {_IN}",
+        (listed, listed),
+    ).fetchall():
+        if container_id in containers:
+            found.add(principal_id)
+    if missing := _json(known - found):
+        links = [
+            _link(row)
+            for row in db.execute(
+                f"SELECT {_LINK} FROM links WHERE basis != 'inferred' AND (src {_IN} OR dst {_IN})",
+                (missing, missing),
+            )
+        ]
+        for link in links:
+            ends = {link.src, link.dst}
+            needed = {*ends, *link.evidence} - (ends & known)
+            if link.evidence and needed <= _readable_items(db, containers, needed):
+                found |= ends
+    return found & known
 
 
-def _appears(db: sqlite3.Connection, containers: frozenset[str], principal_id: str) -> bool:
-    """Whether the principal wrote or changed anything in these containers."""
-    rows = db.execute(
-        "SELECT container_id FROM items WHERE author_id = ?1 UNION SELECT i.container_id"
-        " FROM changes c JOIN items i ON i.id = c.item_id WHERE c.actor_id = ?1", (principal_id,))
-    return any(container_id in containers for (container_id,) in rows)
-
-
-def _items_with_key(db: sqlite3.Connection, containers: frozenset[str], key: str | None) -> set[str]:
+def _items_with_key(
+    db: sqlite3.Connection, containers: frozenset[str] | _Containers, key: str | None
+) -> set[str]:
     rows = db.execute("SELECT id, container_id FROM items WHERE key = ?1 OR url_key = ?1", (key,))
     return {id for id, container_id in rows if container_id in containers}
 
 
-def _text_links(db: sqlite3.Connection, containers: frozenset[str], item_id: str) -> list[Link]:
+def _text_links(db: sqlite3.Connection, containers: frozenset[str] | _Containers, item_id: str) -> list[Link]:
     if not _readable_items(db, containers, [item_id]):
         return []
-    found = {(item_id, rel, target)
-             for rel, key in db.execute("SELECT rel, key FROM refs WHERE item_id = ?", (item_id,))
-             for target in _items_with_key(db, containers, key)}
+    found = [
+        (item_id, rel, target, basis)
+        for rel, key, basis in db.execute("SELECT rel, key, basis FROM refs WHERE item_id = ?", (item_id,))
+        for target in _items_with_key(db, containers, key)
+    ]
     incoming = db.execute(
-        "SELECT r.item_id, r.rel FROM items i JOIN refs r ON r.key IN (i.key, i.url_key) WHERE i.id = ?",
-        (item_id,)).fetchall()
-    sources = _readable_items(db, containers, {src for src, _ in incoming})
-    found |= {(src, rel, item_id) for src, rel in incoming if src in sources}
-    return [Link(src, rel, dst, "stated", (src,), "text") for src, rel, dst in sorted(found) if src != dst]
+        "SELECT r.item_id, r.rel, r.basis FROM items i JOIN refs r ON r.key IN (i.key, i.url_key)"
+        " WHERE i.id = ?",
+        (item_id,),
+    ).fetchall()
+    sources = _readable_items(db, containers, {src for src, _, _ in incoming})
+    found += [(src, rel, item_id, basis) for src, rel, basis in incoming if src in sources]
+    # Reversed, so that "recorded" is written last and wins.
+    strongest = {(src, rel, dst): basis for src, rel, dst, basis in sorted(found, reverse=True) if src != dst}
+    return [
+        Link(src, rel, dst, basis, (src,), "text") for (src, rel, dst), basis in sorted(strongest.items())
+    ]
 
 
 def _chunks_of(db: sqlite3.Connection, item_ids: Iterable[str]) -> list[Chunk]:
-    return [Chunk(*row) for row in db.execute(
-        f"SELECT {_CHUNK} FROM chunks WHERE item_id {_IN} ORDER BY item_id, ord", (_json(item_ids),))]
+    return [
+        Chunk(*row)
+        for row in db.execute(
+            f"SELECT {_CHUNK} FROM chunks WHERE item_id {_IN} ORDER BY item_id, ord", (_json(item_ids),)
+        )
+    ]
 
 
 def _load_items(db: sqlite3.Connection, ids: Iterable[str]) -> dict[str, Item]:
@@ -659,21 +934,59 @@ def _load_items(db: sqlite3.Connection, ids: Iterable[str]) -> dict[str, Item]:
 
 def _item(row: Sequence[Any]) -> Item:
     *start, created_at, updated_at, author_id, url, thread_id, status, properties = row
-    return Item(*start, _time(created_at), _time(updated_at), author_id, url, thread_id, status,
-                json.loads(properties))
+    return Item(
+        *start,
+        _time(created_at),
+        _time(updated_at),
+        author_id,
+        url,
+        thread_id,
+        status,
+        json.loads(properties),
+    )
 
 
 def _item_row(item: Item, observed_at: float) -> tuple[Any, ...]:
     key = item.properties.get("key")
-    return (item.id, item.source, item.container_id, item.kind, item.title, item.body,
-            _epoch(item.created_at), _epoch(item.updated_at), item.author_id, item.url, item.thread_id,
-            item.status, json.dumps(item.properties, sort_keys=True), _key(item.url),
-            _key(key) if isinstance(key, str) else None, observed_at)
+    return (
+        item.id,
+        item.source,
+        item.container_id,
+        item.kind,
+        item.title,
+        item.body,
+        _epoch(item.created_at),
+        _epoch(item.updated_at),
+        item.author_id,
+        item.url,
+        item.thread_id,
+        item.status,
+        json.dumps(item.properties, sort_keys=True),
+        _key(item.url),
+        _key(key) if isinstance(key, str) else None,
+        observed_at,
+    )
 
 
 def _indexed(item: Item) -> tuple[Any, ...]:
     """What a chunk or an index row may be built from."""
     return (item.kind, item.source, item.updated_at, item.container_id, item.title, item.body, item.thread_id)
+
+
+def _referring(item: Item) -> tuple[Any, ...]:
+    """What references are extracted from."""
+    return (item.title, item.body, item.properties.get("linked_urls"))
+
+
+def _people_on(item: Item) -> set[str]:
+    owners = item.properties.get("code_owners")
+    named = [
+        item.author_id,
+        item.properties.get("assignee"),
+        item.properties.get("lead"),
+        *(owners if isinstance(owners, list | tuple) else ()),
+    ]
+    return {id for id in named if isinstance(id, str)}
 
 
 def _link(row: Sequence[str]) -> Link:

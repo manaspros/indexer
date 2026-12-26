@@ -1,4 +1,5 @@
 """Cut an item into searchable pieces that point back into its body."""
+
 from __future__ import annotations
 
 import re
@@ -113,7 +114,7 @@ def _trim(body: str, start: int, end: int) -> tuple[int, int] | None:
 
 
 def _shorten(text: str, limit: int) -> str:
-    return " ".join(text[:limit * 4].split())[:limit].rstrip()
+    return " ".join(text[: limit * 4].split())[:limit].rstrip()
 
 
 def _join(parts: list[str]) -> str:

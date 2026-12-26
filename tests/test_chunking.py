@@ -25,7 +25,10 @@ def test_long_document_splits_on_headings_and_carries_the_heading_path():
     body = "\n".join(["# Billing", "a " * 500, "## Refunds", "b " * 500, "# Other", "c " * 100])
     pieces = chunk_item(item(body, "Handbook"), "docs")
     assert [p.prefix for p in pieces] == [
-        "Handbook > Billing", "Handbook > Billing > Refunds", "Handbook > Other"]
+        "Handbook > Billing",
+        "Handbook > Billing > Refunds",
+        "Handbook > Other",
+    ]
     assert pieces[1].text.startswith("## Refunds")
 
 
@@ -52,7 +55,7 @@ def test_every_chunk_fits_and_offsets_point_into_the_body():
         pieces = chunk_item(item(body, "t"), "docs")
         for p in pieces:
             assert 0 < len(p.text) <= MAX_CHARS
-            assert body[p.start:p.start + len(p.text)] == p.text
+            assert body[p.start : p.start + len(p.text)] == p.text
         kept = "".join("".join(p.text.split()) for p in pieces)
         assert kept == "".join(body.split())
 
