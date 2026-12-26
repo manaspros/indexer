@@ -3,7 +3,12 @@ name = "indexer"
 version = "0.0.1"
 description = "Self-hosted company context for AI agents, limited to what each person can already open"
 requires-python = ">=3.12"
-dependencies = ["numpy>=2", "httpx>=0.27", "mcp>=2.4,<3"]
+dependencies = [
+    "numpy>=2",
+ "httpx>=0.27",
+ "mcp>=2.4,<3",
+ "websockets>=13",
+]
 
 [project.optional-dependencies]
 local-models = ["fastembed>=0.4"]
