@@ -22,8 +22,11 @@ from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
 from .models import AccessHealth, Grant
+from .profiles import describe, estimate, profile_names
 from .sync import Scheduler, database_problem, describe_error, forget_jobs
 
+# Results of our own benchmark runs. They come with the source code, not with an installed package.
+RUNS = Path(__file__).parents[2] / "docs" / "benchmarks" / "results"
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
 NO_CONTAINERS = AccessHealth(0, 0, 0)
 OUT_OF_DATE = "their reader lists were not confirmed within the limit"
@@ -291,8 +294,8 @@ def _cause(source: str) -> str:
     if source == "github":
         return ("GitHub did not give the full list of collaborators. The token probably lacks write access, "
                 "which GitHub asks for to list them")
-    return f"{source.capitalize()} did not give the full list of members. The app or key may lack access "
-    "to it"
+    return (f"{source.capitalize()} did not give the full list of members. "
+            "The app or key may lack access to it")
 
 
 def cmd_containers(args: argparse.Namespace) -> int:
@@ -527,6 +530,14 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
 
 # Arguments
 
+def cmd_estimate(args: argparse.Namespace) -> int:
+    if args.people < 1:
+        raise ConfigError("--people must be at least 1")
+    names = [args.profile] if args.profile else profile_names()
+    print("\n\n".join(describe(estimate(name, args.people, args.runs)) for name in names))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="indexer", description="Company context for AI agents, limited to "
                                      "what each person can already open.")
@@ -601,6 +612,11 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     serve.add_argument("--no-sync", action="store_true", help="another process keeps the index up to date")
+
+    cost = add("estimate", cmd_estimate, "Estimate what each profile costs, with its measured quality if any")
+    cost.add_argument("profile", nargs="?", choices=profile_names(), help="default: all of them")
+    cost.add_argument("--people", type=int, default=200, help="company size")
+    cost.add_argument("--runs", type=Path, default=RUNS, help="folder with recorded benchmark runs")
 
     add("doctor", cmd_doctor, "Check the local setup")
     return parser

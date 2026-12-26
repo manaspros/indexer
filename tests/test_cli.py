@@ -13,6 +13,7 @@ from indexer.auth import AgentTokens
 from indexer.config import Config
 from indexer.connectors import slack
 from indexer.models import AccessHealth, Acl, Container, Person, SyncBatch
+from indexer.profiles import profile_names
 from indexer.store import SqliteStore
 
 SECRET = "ghp_verysecret"
@@ -428,3 +429,28 @@ def test_an_unfinished_slack_import_is_not_up_to_date(ready, capsys, monkeypatch
     left[0] = 0
     ready("sync")
     assert "Up to date." in capsys.readouterr().out
+
+
+def test_estimate_gives_costs_and_says_what_was_never_measured(tmp_path, capsys):
+    assert cli.main(["estimate", "--runs", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    for name in profile_names():
+        assert f"Profile {name}, 200 people" in out
+    assert out.count("Answer quality: not measured") == len(profile_names())
+
+
+def test_estimate_shows_quality_only_from_a_recorded_run(tmp_path, capsys):
+    arm = {"config": {"mode": "agent", "embedder": None, "reranker": None, "extra_tools": False,
+                      "terms": "none"},
+           "quality": {"score": {"mean": 0.42, "low": 0.35, "high": 0.49, "questions": 150}},
+           "missing": 0, "leaks": {"cases_with_leaks": 0}}
+    (tmp_path / "r.json").write_text(json.dumps({
+        "format": 1, "id": "r", "dataset": "d", "split": "dev", "model": "m", "arms": {"agent": arm}}))
+    assert cli.main(["estimate", "lexical-only", "--people", "50", "--runs", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "50 people" in out and "42.0 of 100" in out and "not measured" not in out
+
+
+def test_estimate_refuses_bad_input_plainly(tmp_path, capsys):
+    assert cli.main(["estimate", "--people", "0", "--runs", str(tmp_path)]) == 1
+    assert "at least 1" in capsys.readouterr().err
