@@ -1,0 +1,712 @@
+"""Linear, over its GraphQL API. The key sees what its owner sees: use one that is in every team to index.
+
+Who may read what:
+- Public team: every member of the workspace, plus the guests who belong to the team.
+- Private team: its members. "restricted" teams, which sit inside a private team, are treated the same: the
+  docs do not say whether members of the outer team can read them before joining, and unknown means no access.
+- Shared issue: a container of its own, for its team plus the people it is shared with. They may not see the
+  project, team or cycle, so those are left out, and documents on the issue stay with the team. While the
+  list of shares cannot be read, no share counts: the issues go back to their teams.
+- Project: anyone who belongs to one of its teams, and every member if one is public. Issues stay with their
+  own team. Non-public teams are never named, and totals, progress and generated summaries, which count
+  private issues, are never requested.
+
+Not indexed:
+- Uploaded files. Linear checks workspace membership for them, not the team, so an upload in a private team
+  has wider readers than its issue and no reader list of its own. Links to uploads are not recorded either.
+- Archived project updates.
+- Personal documents, those of initiatives, cycles and releases, and any whose place is not recognised.
+- Project history. ProjectHistory.entries is a JSONObject that the public schema does not describe.
+
+Emails count as verified: Linear signs people in through a link sent to the address, Google, or the
+customer's identity provider, and an address changes only once both the old and new one confirm.
+The API has no such flag.
+
+Deactivated people are listed as inactive. Someone Linear stops listing at all leaves every team and share at
+the next check, but keeps what all members can open until the store's age limit for account records (a day).
+
+A sweep deletes what is no longer in its place, and a sync must bring back whatever is still somewhere. For
+documents and project updates the cursor remembers every place. For issues there are too many, so this
+relies on moving, trashing and restoring one to advance its updatedAt, as "meaningful" changes should.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
+from .http import Api, HttpError
+
+log = logging.getLogger(__name__)
+
+OVERLAP = 600       # seconds read again on each sync, for clock differences and late updates
+WORKSPACE = "linear:workspace"
+STREAMS = ("projects", "issues", "updates", "documents")
+PAGE = "pageInfo { hasNextPage endCursor }"
+COMMENT = "id body createdAt updatedAt url parentId user { id }"
+HISTORY = ("createdAt actorId fromStateId toStateId fromState { name } toState { name } "
+           "fromAssigneeId toAssigneeId")
+RELATION = "type relatedIssue { id }"
+DOCUMENT = ("id trashed isWorkspaceLevel team { id } project { id } "
+            "issue { id updatedAt trashed team { id } } "
+            "personalUser { id } initiative { id } cycle { id } release { id }")
+
+
+def _query_texts(text: str) -> dict[str, str]:
+    """Split on blank lines, fill in the words in capitals, and name each query by its first word."""
+    shared = {"PAGE": PAGE, "COMMENT": COMMENT, "HISTORY": HISTORY, "RELATION": RELATION,
+              "DOCUMENT": DOCUMENT, "ISSUE": "id identifier trashed team { id }"}
+    text = re.sub(rf"\b({'|'.join(shared)})\b", lambda m: shared[m[0]], text)
+    return {q.split("(")[0].split()[1]: q for q in text.strip().split("\n\n")}
+
+
+# Page sizes keep each query under 10,000 complexity points. A list inside an item that does not fit
+# is read to the end with _MORE.
+QUERIES = _query_texts("""
+query Users($after: String) {
+  users(first: 250, after: $after, includeDisabled: true) {
+    nodes { id name displayName email active guest app } PAGE } }
+
+query Teams($after: String) {
+  teams(first: 250, after: $after) { nodes { id name visibility } PAGE } }
+
+query ProjectTeams($after: String) {
+  projects(first: 250, after: $after, includeArchived: true) {
+    nodes { id name url trashed teams(first: 20) { nodes { id } PAGE } } PAGE } }
+
+query SharedIssues($after: String) {
+  issues(first: 50, after: $after, includeArchived: true, filter: {hasSharedUsers: {eq: true}}) {
+    nodes { id identifier url trashed team { id }
+      sharedAccess { isShared sharedWithCount sharedWithUsers { id } } } PAGE } }
+
+query Issues($after: String, $filter: IssueFilter) {
+  issues(first: 60, after: $after, filter: $filter, includeArchived: true, orderBy: updatedAt) {
+    nodes { id identifier title description url createdAt updatedAt archivedAt trashed dueDate priorityLabel
+      state { name } team { id } assignee { id } creator { id } parent { id } project { id name }
+      labels(first: 10) { nodes { name } PAGE }
+      comments(first: 10, includeArchived: true) { nodes { COMMENT } PAGE }
+      history(first: 15) { nodes { HISTORY } PAGE }
+      attachments(first: 5) { nodes { url } PAGE }
+      relations(first: 5) { nodes { RELATION } PAGE } } PAGE } }
+
+query Projects($after: String, $filter: ProjectFilter) {
+  projects(first: 50, after: $after, filter: $filter, includeArchived: true, orderBy: updatedAt) {
+    nodes { id name description content url createdAt updatedAt archivedAt trashed targetDate
+      status { name } lead { id } creator { id }
+      comments(first: 20, includeArchived: true) { nodes { COMMENT } PAGE } } PAGE } }
+
+query Updates($after: String, $filter: ProjectUpdateFilter) {
+  projectUpdates(first: 50, after: $after, filter: $filter, includeArchived: true, orderBy: updatedAt) {
+    nodes { id body url health createdAt updatedAt archivedAt user { id } project { id name }
+      comments(first: 20, includeArchived: true) { nodes { COMMENT } PAGE } } PAGE } }
+
+query Documents($after: String, $filter: DocumentFilter) {
+  documents(first: 50, after: $after, filter: $filter, includeArchived: true, orderBy: updatedAt) {
+    nodes { DOCUMENT title content url createdAt updatedAt archivedAt creator { id }
+      comments(first: 20, includeArchived: true) { nodes { COMMENT } PAGE } } PAGE } }
+
+query Comments($after: String, $filter: CommentFilter) {
+  comments(first: 100, after: $after, filter: $filter, includeArchived: true, orderBy: updatedAt) {
+    nodes { COMMENT issue { ISSUE } project { id name } projectUpdate { id project { id name } }
+      documentContent { issue { ISSUE } project { id name } document { id title } } } PAGE } }
+
+query ListIssues($after: String) {
+  issues(first: 250, after: $after, includeArchived: true) { nodes { id trashed team { id } } PAGE } }
+
+query ListUpdates($after: String) {
+  projectUpdates(first: 250, after: $after, includeArchived: true) {
+    nodes { id updatedAt archivedAt project { id } } PAGE } }
+
+query ListDocuments($after: String) {
+  documents(first: 250, after: $after, includeArchived: true) {
+    nodes { DOCUMENT updatedAt parentDocument { id } } PAGE } }
+
+query ListComments($after: String) {
+  comments(first: 250, after: $after, includeArchived: true) {
+    nodes { id issue { id } project { id } projectUpdate { id }
+      documentContent { issue { id } project { id } document { id } } } PAGE } }
+""")
+
+# The rest of one list inside an object: (query name, root field, selection).
+_MORE = {
+    "members": ("TeamMembers", "team", "id"),
+    "teams": ("ProjectTeamsRest", "project", "id"),
+    "labels": ("IssueLabels", "issue", "name"),
+    "history": ("IssueHistory", "issue", HISTORY),
+    "attachments": ("IssueAttachments", "issue", "url"),
+    "relations": ("IssueRelations", "issue", RELATION),
+}
+
+
+class GraphQLError(HttpError):
+    """The answer had an `errors` entry. Any data beside it is ignored, since it may be partial."""
+
+
+@dataclass
+class _Listing:
+    """What the key can see now."""
+    began: datetime
+    visibility: dict[str, str] = field(default_factory=dict)        # team id: public, private, restricted
+    projects: set[str] = field(default_factory=set)
+    shared: set[str] = field(default_factory=set)                   # issue ids
+    failures: list[str] = field(default_factory=list)               # parts that could not be read
+
+    def containers(self) -> set[str]:
+        return ({WORKSPACE} | {_team(t) for t in self.visibility} | {_project(p) for p in self.projects}
+                | {_own(i) for i in self.shared})
+
+    def issue_container(self, issue_id: str, team_id: str) -> str | None:
+        return _own(issue_id) if issue_id in self.shared else self.team_container(team_id)
+
+    def team_container(self, team_id: str) -> str | None:
+        return _team(team_id) if team_id in self.visibility else None
+
+    def project_container(self, project_id: str) -> str | None:
+        return _project(project_id) if project_id in self.projects else None
+
+    def update_container(self, update: dict[str, Any]) -> str | None:
+        return None if update["archivedAt"] else self.project_container(update["project"]["id"])
+
+    def document_container(self, doc: dict[str, Any]) -> str | None:
+        parents = [k for k in ("team", "project", "issue", "personalUser", "initiative", "cycle", "release")
+                   if doc[k]]
+        if doc["isWorkspaceLevel"]:
+            parents.append("workspace")
+        if doc["trashed"] or (doc["issue"] or {}).get("trashed"):
+            return None
+        match parents:
+            case ["team"]:
+                return self.team_container(doc["team"]["id"])
+            case ["project"]:
+                return self.project_container(doc["project"]["id"])
+            case ["issue"]:
+                return self.team_container(doc["issue"]["team"]["id"])
+            case ["workspace"]:
+                return WORKSPACE
+        return None
+
+
+@dataclass
+class _Places:
+    """Where every project update and document is now, by item id. Few enough to list on each sync."""
+    container: dict[str, str] = field(default_factory=dict)
+    # The latest change to it or to what it sits in, whose move it follows without being changed itself.
+    touched: dict[str, datetime] = field(default_factory=dict)
+
+
+class LinearConnector:
+    source = "linear"
+
+    def __init__(self, token: str | Callable[[], str], client: httpx.Client | None = None, *,
+                 now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep) -> None:
+        def auth() -> dict[str, str]:
+            key = token() if callable(token) else token
+            return {"Authorization": key if key.startswith("lin_api_") else f"Bearer {key}"}
+
+        client = client or httpx.Client(timeout=30)
+        # A sweep reads many pages, so it must not hold up the light check either.
+        self._content, self._sweeps, self._checks = (
+            Api("https://api.linear.app", auth, client=client, now=now, sleep=sleep, limited=_limited,
+                reserve=reserve) for reserve in (0.1, 0.1, 0.0))
+
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+        return _Run(self._content).sync(cursor, incarnation)
+
+    def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
+        return _Run(self._sweeps if sweep else self._checks).access(sweep)
+
+
+class _Run:
+    """One call of sync or access. It shares nothing that changes with other runs, which may be in progress.
+
+    The cursor holds: `since`, where the next sync starts; `started`, when the current one did; `jobs`, the
+    lists still to read, with the page reached; `containers`, the incarnation each one was read under;
+    `shared`, the issues that have a container of their own; and `places`, the updates and documents read or
+    about to be, by container.
+    """
+
+    def __init__(self, api: Api) -> None:
+        self.api, self.now = api, api.now
+
+    def sync(self, cursor: str | None, incarnation: Callable[[str], int | None]) -> Iterator[SyncBatch]:
+        started = self.now()
+        state = json.loads(cursor) if cursor else {
+            "since": None, "started": started, "containers": {}, "shared": [], "places": {},
+            "jobs": [{"stream": stream, "filter": None, "after": None} for stream in STREAMS]}
+        listing = _Listing(self._at())
+        yield from self._listing(listing)
+        incarnations = {c: incarnation(c) for c in listing.containers()}
+        observed, places = self._at(), self._places(listing)
+        moved = self._plan(state, listing, places, started, incarnations, first=cursor is None)
+        yield SyncBatch("linear", observed, json.dumps(state), scans=moved)
+
+        restarted = False
+        while state["jobs"]:
+            job = state["jobs"][0]
+            observed = self._at()
+            try:
+                page = self._page(job["stream"].title(), job["after"], job["filter"])
+            except HttpError as e:
+                if restarted or not job["after"] or not (isinstance(e, GraphQLError) or e.status == 400):
+                    raise
+                log.warning("linear: page cursor for %s refused, reading the list again", job["stream"])
+                job["after"], restarted = None, True
+                continue
+            batch = SyncBatch("linear", observed)
+            for node in page["nodes"]:
+                if job["stream"] == "comments":
+                    self._add_comment(batch, node, listing, places)
+                else:
+                    getattr(self, "_add_" + job["stream"])(batch, node, listing)
+            if page["pageInfo"]["hasNextPage"]:
+                job["after"] = page["pageInfo"]["endCursor"]
+            else:
+                state["jobs"].pop(0)
+                restarted = False
+                if not state["jobs"]:
+                    state["since"] = state["started"] - OVERLAP
+            batch.cursor = json.dumps(state)
+            yield batch
+
+    def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
+        listing = _Listing(self._at())
+        yield from self._listing(listing)
+        if sweep:
+            yield self._sweep(listing)
+        if listing.failures:
+            raise HttpError("linear: everything else was checked, but not " + ", ".join(listing.failures))
+
+    # Containers and readers
+
+    def _listing(self, out: _Listing) -> Iterator[SyncBatch]:
+        """Every container with its readers. The last batch deletes the containers that are gone.
+
+        Everything is stamped with the time the listing began. The readers of projects and shared issues
+        follow from the teams read first: a later stamp could overrule what a newer run has already closed.
+        """
+        batch, readable = self._batch(out), set()
+        batch.containers.append(Container(WORKSPACE, "linear", "workspace", "Linear workspace",
+                                          Acl("members", frozenset(), out.began)))
+        try:
+            for team in self._all("Teams"):
+                out.visibility[team["id"]] = team["visibility"]
+                group = _group(team["id"])
+                batch.principals.append(Principal(group, "linear", "group", f"Members of {team['name']}"))
+                try:
+                    batch.members[group] = [_user(m["id"]) for m in self._rest(team["id"], "members", None)]
+                    readable.add(team["id"])
+                except HttpError as e:
+                    self._failed(out, f"members of team {team['id']}", e)
+                    batch.members[group] = None
+                batch.containers.append(Container(
+                    _team(team["id"]), "linear", "team", team["name"],
+                    self._acl(out, [team["id"]], complete=team["id"] in readable)))
+        except HttpError:
+            yield batch     # what is settled so far; everything else builds on the full list of teams
+            raise
+        try:
+            batch.principals += [_person(u) for u in self._all("Users")]
+        except HttpError as e:
+            self._failed(out, "people", e)
+        yield batch
+
+        batch, unfinished = self._batch(out), None
+        try:
+            for project in self._all("ProjectTeams"):
+                if project["trashed"]:
+                    continue
+                teams = [t["id"] for t in self._whole(project, "teams")]
+                out.projects.add(project["id"])
+                batch.containers.append(Container(_project(project["id"]), "linear", "project",
+                                                  project["name"], self._acl(out, teams), project["url"]))
+        except HttpError as e:
+            self._failed(out, "projects", e)
+            unfinished = e
+        yield batch
+
+        batch = self._batch(out)
+        try:
+            shared = [i for i in self._all("SharedIssues")
+                      if not i["trashed"] and i["team"]["id"] in out.visibility]
+        except HttpError as e:
+            # No share can be confirmed, so all of them end here. A sync puts the issues back in their teams.
+            self._failed(out, "shared issues", e)
+            shared = []
+        for issue in shared:
+            access, team_id = issue["sharedAccess"], issue["team"]["id"]
+            users = [_user(u["id"]) for u in access["sharedWithUsers"]]
+            acl = self._acl(out, [team_id], users,
+                            team_id in readable and len(users) == access["sharedWithCount"])
+            batch.containers.append(Container(_own(issue["id"]), "linear", "shared_issue",
+                                              issue["identifier"], acl, issue["url"]))
+            out.shared.add(issue["id"])
+        if unfinished:
+            yield batch     # without every project, nothing can be called gone
+            raise unfinished
+        batch.all_containers = frozenset(out.containers())
+        yield batch
+
+    def _batch(self, listing: _Listing) -> SyncBatch:
+        return SyncBatch("linear", listing.began)
+
+    def _failed(self, listing: _Listing, what: str, error: HttpError) -> None:
+        log.warning("linear: could not read %s: %s", what, error)
+        listing.failures.append(what)
+
+    def _acl(self, listing: _Listing, teams: list[str], users: list[str] | None = None,
+             complete: bool = True) -> Acl:
+        teams = [t for t in teams if t in listing.visibility]
+        public = any(listing.visibility[t] == "public" for t in teams)
+        readers = frozenset([_group(t) for t in teams] + (users or []))
+        return Acl("members" if public else "restricted", readers, listing.began, complete)
+
+    def _places(self, listing: _Listing) -> _Places:
+        out = _Places()
+        for update in self._all("ListUpdates"):
+            if container := listing.update_container(update):
+                out.container[_update(update["id"])] = container
+                out.touched[_update(update["id"])] = _time(update["updatedAt"])
+        docs = {d["id"]: d for d in self._all("ListDocuments")}
+        for doc in docs.values():
+            if not (container := listing.document_container(doc)):
+                continue
+            times, seen, above = [doc["issue"]["updatedAt"]] if doc["issue"] else [], set(), doc
+            while above and above["id"] not in seen:
+                seen.add(above["id"])
+                times.append(above["updatedAt"])
+                above = docs.get((above["parentDocument"] or {}).get("id"))
+            out.container[_document(doc["id"])] = container
+            out.touched[_document(doc["id"])] = max(map(_time, times))
+        return out
+
+    def _plan(self, state: dict[str, Any], now: _Listing, places: _Places, started: float,
+              incarnations: dict[str, int | None], first: bool) -> list[Scan]:
+        """Add the lists this sync must read to those an interrupted one left.
+
+        Returns scans that empty the threads of updates and documents that left their container.
+        """
+        def add(stream: str, filter: dict[str, Any] | None) -> None:
+            state["jobs"].append({"stream": stream, "filter": filter, "after": None})
+
+        def add_ids(stream: str, ids: Iterable[str], of: str = "") -> None:
+            ids = sorted(ids)
+            for i in range(0, len(ids), 50):
+                wanted = {"id": {"in": ids[i:i + 50]}}
+                add(stream, {of: wanted} if of else wanted)
+
+        # Containers whose content the store lacks: new ones, and those deleted and stored again since.
+        empty = {c for c, n in incarnations.items() if n is None or state["containers"].get(c) != n}
+        old = {item: c for c, ids in state["places"].items() for item in ids}
+        reread = {i for i, c in places.container.items() if c in empty or old.get(i) != c}
+        if not state["jobs"]:
+            state["started"] = started
+            since = datetime.fromtimestamp(state["since"], UTC)
+            for stream in ("projects", "issues", "comments"):
+                add(stream, {"updatedAt": {"gte": since.isoformat()}})
+            reread |= {i for i, at in places.touched.items() if at >= since}
+        if not first:       # the first sync reads everything, and comments come with their parents
+            add_ids("issues", [t for t in now.visibility if _team(t) in empty], of="team")
+            add_ids("projects", [p for p in now.projects if _project(p) in empty])
+            add_ids("issues", {i for i in now.shared if _own(i) in empty} | set(state["shared"]) - now.shared)
+            for stream, prefix in (("updates", _update("")), ("documents", _document(""))):
+                add_ids(stream, [i.removeprefix(prefix) for i in reread if i.startswith(prefix)])
+
+        state["containers"], state["shared"] = incarnations, sorted(now.shared)
+        state["places"] = {}
+        for item, container in places.container.items():
+            state["places"].setdefault(container, []).append(item)
+        return [Scan(c, frozenset(), thread_id=item) for item, c in old.items()
+                if c in incarnations and places.container.get(item) != c]
+
+    def _sweep(self, listing: _Listing) -> SyncBatch:
+        """Every item id, so the store can drop what was deleted. A failure raises before it is sent."""
+        batch = SyncBatch("linear", self._at())
+        found: dict[str, set[str]] = {c: set() for c in listing.containers()}
+        homes: dict[str, list[str]] = {}
+        for project_id in listing.projects:
+            homes[_project_item(project_id)] = [_project(project_id)]
+        for issue in self._all("ListIssues"):
+            if not issue["trashed"]:
+                # A shared issue may still be with its team until the next sync moves it.
+                places = {listing.team_container(issue["team"]["id"]),
+                          listing.issue_container(issue["id"], issue["team"]["id"])}
+                homes[_issue(issue["id"])] = [c for c in places if c]
+        homes |= {item: [c] for item, c in self._places(listing).container.items()}
+        for item, containers in homes.items():
+            for container in containers:
+                found[container].add(item)
+        for comment in self._all("ListComments"):
+            parent = _comment_parent(comment)
+            for container in homes.get(parent[0], ()) if parent else ():
+                found[container].add(_comment(comment["id"]))
+        batch.scans = [Scan(c, frozenset(ids), include_replies=True) for c, ids in found.items()]
+        return batch
+
+    # Content. A parent brings its comments, because moving it does not touch them.
+
+    def _add_issues(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
+        item_id, container = _issue(node["id"]), listing.issue_container(node["id"], node["team"]["id"])
+        comments = self._whole(node, "comments")
+        if not container or node["trashed"]:
+            batch.deleted_items += [item_id, *(_comment(c["id"]) for c in comments)]
+            if container:
+                batch.scans.append(Scan(container, frozenset(), thread_id=item_id))
+            return
+        shared = container == _own(node["id"])
+        assignee, project = node["assignee"], node["project"]
+        urls = [a["url"] for a in self._whole(node, "attachments")]
+        properties = {
+            "key": node["identifier"],
+            "assignee": assignee and _user(assignee["id"]),
+            "due_date": node["dueDate"],
+            "priority": node["priorityLabel"],
+            "labels": [x["name"] for x in self._whole(node, "labels")],
+            "project": project and not shared and project["name"],
+            "linked_urls": [u for u in urls if urlsplit(u).hostname != "uploads.linear.app"],
+            "archived": bool(node["archivedAt"]),
+        }
+        batch.items.append(self._item(node, item_id, container, "issue", node["title"], node["description"],
+                                      node["creator"], node["state"]["name"], properties))
+        if assignee:
+            _link(batch, item_id, "assigned_to", _user(assignee["id"]))
+        if project:
+            _link(batch, item_id, "part_of", _project_item(project["id"]))
+        if node["parent"]:
+            _link(batch, item_id, "part_of", _issue(node["parent"]["id"]))
+        for relation in self._whole(node, "relations"):
+            if rel := {"blocks": "blocks", "duplicate": "duplicates"}.get(relation["type"]):
+                _link(batch, item_id, rel, _issue(relation["relatedIssue"]["id"]))
+        for entry in self._whole(node, "history"):
+            batch.changes += _changes(item_id, entry)
+        self._add_replies(batch, comments, item_id, container, node["identifier"])
+        batch.scans.append(Scan(container, frozenset([item_id, *(_comment(c["id"]) for c in comments)]),
+                                thread_id=item_id))
+
+    def _add_projects(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
+        container = listing.project_container(node["id"])
+        if not container or node["trashed"]:
+            return      # its container is deleted, or arrives with the next sync
+        item_id = _project_item(node["id"])
+        body = "\n\n".join(filter(None, [node["description"], node["content"]]))
+        lead = node["lead"]
+        batch.items.append(self._item(
+            node, item_id, container, "project", node["name"], body, node["creator"], node["status"]["name"],
+            {"lead": lead and _user(lead["id"]), "due_date": node["targetDate"],
+             "archived": bool(node["archivedAt"])}))
+        if lead:
+            _link(batch, item_id, "led_by", _user(lead["id"]))
+        comments = self._whole(node, "comments", "ProjectComments", "project")
+        self._add_replies(batch, comments, item_id, container, node["name"])
+
+    def _add_updates(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
+        project, item_id, container = node["project"], _update(node["id"]), listing.update_container(node)
+        comments = self._whole(node, "comments", "UpdateComments", "projectUpdate")
+        if not container:
+            batch.deleted_items += [item_id, *(_comment(c["id"]) for c in comments)]
+            return
+        name = project["name"]
+        batch.items.append(self._item(node, item_id, container, "project_update", f"Update on {name}",
+                                      node["body"], node["user"], node["health"], {"project": name}))
+        _link(batch, item_id, "part_of", _project_item(project["id"]))
+        self._add_replies(batch, comments, item_id, container, f"update on {name}")
+
+    def _add_documents(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing) -> None:
+        item_id, container = _document(node["id"]), listing.document_container(node)
+        comments = self._whole(node, "comments", "DocumentComments", "document")
+        if not container:
+            batch.deleted_items += [item_id, *(_comment(c["id"]) for c in comments)]
+            return
+        title = node["title"] or "Untitled document"
+        batch.items.append(self._item(node, item_id, container, "document", title, node["content"],
+                                      node["creator"], None, {"archived": bool(node["archivedAt"])}))
+        if node["project"]:
+            _link(batch, item_id, "part_of", _project_item(node["project"]["id"]))
+        if node["issue"]:
+            _link(batch, item_id, "part_of", _issue(node["issue"]["id"]))
+        self._add_replies(batch, comments, item_id, container, title)
+
+    def _add_comment(self, batch: SyncBatch, node: dict[str, Any], listing: _Listing,
+                     places: _Places) -> None:
+        if not (parent := _comment_parent(node)):
+            return
+        thread, about, name = parent
+        if thread.startswith(_issue("")):
+            if about["trashed"]:
+                return
+            container = listing.issue_container(about["id"], about["team"]["id"])
+        elif thread.startswith(_project_item("")):
+            container = listing.project_container(about["id"])
+        else:
+            container = places.container.get(thread)
+        if container:
+            self._add_replies(batch, [node], thread, container, name)
+
+    def _add_replies(self, batch: SyncBatch, comments: list[dict[str, Any]], thread: str, container: str,
+                     name: str) -> None:
+        for c in comments:
+            parent = c["parentId"] and _comment(c["parentId"])
+            batch.items.append(self._item(c, _comment(c["id"]), container, "comment", f"Comment on {name}",
+                                          c["body"], c["user"], None, {"reply_to": parent}, thread))
+
+    def _item(self, node: dict[str, Any], item_id: str, container: str, kind: str, title: str,
+              body: str | None, author: dict[str, Any] | None, status: str | None, properties: dict[str, Any],
+              thread: str | None = None) -> Item:
+        return Item(item_id, "linear", container, kind, title, body or "", _time(node["createdAt"]),
+                    _time(node["updatedAt"]), author and _user(author["id"]), node["url"], thread or item_id,
+                    status, {k: v for k, v in properties.items() if v})
+
+    # Requests
+
+    def _at(self) -> datetime:
+        return datetime.fromtimestamp(self.now(), UTC)
+
+    def _query(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        name = query[6:query.index("(")]
+        answer = self.api.post("/graphql", {"query": query, "variables": variables}).json()
+        if errors := answer.get("errors"):
+            raise GraphQLError(f"Linear refused {name}: {', '.join(sorted(_codes(errors)))}", 200)
+        return answer["data"]
+
+    def _page(self, name: str, after: str | None, filter: dict[str, Any] | None = None) -> dict[str, Any]:
+        variables: dict[str, Any] = {"after": after}
+        if filter:
+            variables["filter"] = filter
+        return next(iter(self._query(QUERIES[name], variables).values()))
+
+    def _all(self, name: str) -> Iterator[dict[str, Any]]:
+        after = None
+        while True:
+            page = self._page(name, after)
+            yield from page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                return
+            after = page["pageInfo"]["endCursor"]
+
+    def _whole(self, node: dict[str, Any], name: str, query: str = "IssueComments",
+               root: str = "issue") -> list[dict[str, Any]]:
+        """A list inside an item, with the pages that did not fit in the item's own query."""
+        page = node[name]
+        if not page["pageInfo"]["hasNextPage"]:
+            return page["nodes"]
+        return page["nodes"] + self._rest(node["id"], name, page["pageInfo"]["endCursor"], query, root)
+
+    def _rest(self, id: str, name: str, after: str | None, query: str = "IssueComments",
+              root: str = "issue") -> list[dict[str, Any]]:
+        query, root, fields = _MORE.get(name, (query, root, COMMENT))
+        archived = ",includeArchived:true" if name == "comments" else ""
+        text = (f"query {query}($id:String!,$after:String)"
+                f"{{{root}(id:$id){{{name}(first:250,after:$after{archived})"
+                f"{{nodes{{{fields}}} {PAGE}}}}}}}")
+        nodes: list[dict[str, Any]] = []
+        while True:
+            page = self._query(text, {"id": id, "after": after})[root][name]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                return nodes
+            after = page["pageInfo"]["endCursor"]
+
+
+def _comment_parent(node: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
+    """The item a comment is on, its record, and its name. None for places that are not indexed."""
+    text = node["documentContent"] or {}        # inline comments hang on the text of what they are about
+    if issue := node["issue"] or text.get("issue"):
+        return _issue(issue["id"]), issue, issue.get("identifier", "")
+    if update := node["projectUpdate"]:
+        return _update(update["id"]), update, f"update on {update.get('project', {}).get('name', '')}"
+    if project := node["project"] or text.get("project"):
+        return _project_item(project["id"]), project, project.get("name", "")
+    if doc := text.get("document"):
+        return _document(doc["id"]), doc, doc.get("title") or "Untitled document"
+    return None
+
+
+def _changes(item_id: str, entry: dict[str, Any]) -> list[Change]:
+    at, actor = _time(entry["createdAt"]), entry["actorId"] and _user(entry["actorId"])
+    out = []
+    if entry["fromStateId"] or entry["toStateId"]:
+        old, new = ((entry[side] or {}).get("name") or ("unknown status" if entry[side + "Id"] else None)
+                    for side in ("fromState", "toState"))
+        out.append(Change(item_id, "status", old, new, at, actor))
+    if entry["fromAssigneeId"] or entry["toAssigneeId"]:
+        old, new = (entry[side] and _user(entry[side]) for side in ("fromAssigneeId", "toAssigneeId"))
+        out.append(Change(item_id, "assignee", old, new, at, actor))
+    return out
+
+
+def _person(u: dict[str, Any]) -> Principal:
+    human = not u["app"]
+    return Principal(_user(u["id"]), "linear", "user", u["name"] or u["displayName"],
+                     u["email"] if human else None, human and bool(u["email"]),
+                     is_member=human and not u["guest"], active=u["active"])
+
+
+def _link(batch: SyncBatch, src: str, rel: str, dst: str) -> None:
+    batch.links.append(Link(src, rel, dst, "recorded", (src,)))
+
+
+def _codes(errors: list[dict[str, Any]]) -> set[str]:
+    return {str((e.get("extensions") or {}).get("code", "UNKNOWN")) for e in errors}
+
+
+def _limited(response: httpx.Response) -> bool:
+    if response.status_code == 429:
+        return True
+    if response.status_code != 400:
+        return False
+    try:
+        return "RATELIMITED" in _codes(response.json().get("errors") or [])
+    except ValueError:
+        return False
+
+
+def _time(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _user(id: str) -> str:
+    return f"linear:user:{id}"
+
+
+def _group(team_id: str) -> str:
+    return f"linear:team:{team_id}:members"
+
+
+def _team(id: str) -> str:
+    return f"linear:team:{id}"
+
+
+def _project(id: str) -> str:
+    return f"linear:project:{id}"
+
+
+def _own(issue_id: str) -> str:
+    return f"linear:shared_issue:{issue_id}"
+
+
+def _issue(id: str) -> str:
+    return f"linear:issue:{id}"
+
+
+def _project_item(id: str) -> str:
+    return f"linear:project_item:{id}"
+
+
+def _update(id: str) -> str:
+    return f"linear:project_update:{id}"
+
+
+def _document(id: str) -> str:
+    return f"linear:document:{id}"
+
+
+def _comment(id: str) -> str:
+    return f"linear:comment:{id}"

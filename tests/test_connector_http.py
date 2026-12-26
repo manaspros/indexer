@@ -169,3 +169,28 @@ def test_errors_do_not_contain_the_token_or_the_response_body():
     with pytest.raises(HttpError) as e:
         a.get("/x")
     assert "secret text" not in str(e.value) and "Bearer" not in str(e.value)
+
+
+def test_a_reserve_leaves_requests_for_access_checks():
+    clock = Clock(1_000_000_000.0)
+    headers = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "400", "X-RateLimit-Reset": "1000000020"}
+
+    def replies():
+        return [httpx.Response(200, json=1, headers=headers), httpx.Response(200, json=2)]
+
+    content, _, _ = api(replies(), clock, reserve=0.1)
+    access, _, _ = api(replies(), clock)
+    for a in (access, access, content):
+        a.get("/x")
+    assert clock.sleeps == []
+    content.get("/x")
+    assert sum(clock.sleeps) == pytest.approx(20, abs=2)
+
+
+def test_a_reserve_does_not_turn_a_refusal_into_a_rate_limit():
+    a, seen, _ = api([httpx.Response(403, json={}, headers={
+        "X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "10", "X-RateLimit-Reset": "1000000020"})],
+        reserve=0.1)
+    with pytest.raises(HttpError):
+        a.get("/x")
+    assert len(seen) == 1

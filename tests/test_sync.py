@@ -95,15 +95,14 @@ def test_first_run_reads_access_before_content_and_saves_the_cursor(tmp_path, st
     assert store.cursor("slack") == "c2"
 
 
-def test_content_waits_until_access_has_succeeded_once(tmp_path, store, clock, slack):
+def test_content_waits_for_the_first_access_check_but_not_for_a_perfect_one(tmp_path, store, clock, slack):
     slack.fail = {"access"}
     scheduler = make(tmp_path, store, clock, slack)
+    assert scheduler.run_due(("content",)) == 0
+    assert slack.calls == []
     scheduler.run_due()
-    assert slack.calls == [("access", None)]
-    slack.fail = set()
-    clock.advance(minutes=1)
-    scheduler.run_due()
-    assert [kind for kind, _ in slack.calls] == ["access", "access", "content"]
+    assert [kind for kind, _ in slack.calls] == ["access", "content"]
+    assert row(scheduler, "slack", "access").failures == 1
 
 
 def test_jobs_run_on_their_own_intervals(tmp_path, store, clock, slack):
@@ -204,7 +203,7 @@ def test_http_errors_show_their_status_code(tmp_path, store, clock, slack):
 def test_batches_from_another_source_are_refused(tmp_path, store, clock, slack):
     slack.access = lambda sweep: iter([SyncBatch("github", clock())])
     scheduler = make(tmp_path, store, clock, slack)
-    scheduler.run_due()
+    scheduler.run_due(("access",))
     assert store.applied == []
     assert row(scheduler, "slack", "access").failures == 1
 
@@ -365,6 +364,18 @@ def test_the_full_sweep_runs_daily_and_on_request(tmp_path, store, clock, slack)
     clock.advance(days=1)
     scheduler.run_due()
     assert [kind for kind, _ in slack.calls].count("sweep") == 2
+
+
+def test_linear_is_swept_hourly(tmp_path, store, clock, slack):
+    linear = FakeConnector("linear", clock)
+    scheduler = make(tmp_path, store, clock, linear)
+    scheduler.run_due()
+    clock.advance(minutes=59)
+    scheduler.run_due()
+    assert "sweep" not in [kind for kind, _ in linear.calls]
+    clock.advance(minutes=1)
+    scheduler.run_due()
+    assert [kind for kind, _ in linear.calls].count("sweep") == 1
 
 
 def test_each_source_keeps_one_connector_between_runs(tmp_path, store, clock, slack):

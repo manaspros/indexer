@@ -30,7 +30,7 @@ class RateLimited(HttpError):
         self.retry_at = retry_at
 
 
-def _default_limited(response: httpx.Response) -> bool:
+def default_limited(response: httpx.Response) -> bool:
     if response.status_code == 429:
         return True
     return response.status_code == 403 and (
@@ -39,35 +39,47 @@ def _default_limited(response: httpx.Response) -> bool:
         or "rate limit" in response.text.lower())
 
 
-def _reset_time(response: httpx.Response) -> float | None:
-    """When an exhausted budget refills, in epoch seconds. None if no budget is exhausted.
+def _reset_time(response: httpx.Response, reserve: float = 0.0) -> float | None:
+    """When a used-up budget refills, in epoch seconds. None if every budget has more than `reserve` left.
 
     Reads every "*-remaining" header, since Linear has one budget for requests and one for complexity.
     """
     resets = []
     for name, value in response.headers.items():
-        if name.startswith("x-ratelimit-") and name.endswith("-remaining") and value.strip() == "0":
-            try:
-                reset = float(response.headers.get(name.removesuffix("remaining") + "reset", ""))
-            except ValueError:
-                continue
+        if not (name.startswith("x-ratelimit-") and name.endswith("-remaining")):
+            continue
+        budget = name.removesuffix("remaining")
+        try:
+            limit = float(response.headers.get(budget + "limit", 0))
+            reset = float(response.headers[budget + "reset"])
+            used_up = float(value) <= limit * reserve
+        except (KeyError, ValueError):
+            continue
+        if used_up:
             resets.append(reset / 1000 if reset > 1e11 else reset)      # Linear sends milliseconds
     return max(resets, default=None)
 
 
 class Api:
-    """One source's API. `auth` gives the headers of each request, so a short-lived token can be renewed."""
+    """One source's API. `auth` gives the headers of each request, so a short-lived token can be renewed.
+
+    `reserve` is the share of each rate limit to leave unused. A connector gives its content requests one
+    Api with a reserve, and its access checks another without, so that a long backfill cannot use up the
+    requests needed to notice that somebody lost access. Each Api waits on its own, so one that sleeps does
+    not hold up the other. An instance may be used from several threads.
+    """
 
     def __init__(self, base_url: str, auth: Callable[[], Mapping[str, str]], *,
                  client: httpx.Client | None = None, now: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, tries: int = 6, max_wait: float = 3700,
+                 reserve: float = 0.0,
                  limited: Callable[[httpx.Response], bool] | None = None) -> None:
         self.base = httpx.URL(base_url.rstrip("/") + "/")
         self.auth = auth
         self.client = client or httpx.Client(timeout=30)
         self.now, self.sleep = now, sleep
-        self.tries, self.max_wait = tries, max_wait
-        self.limited = limited or _default_limited
+        self.tries, self.max_wait, self.reserve = tries, max_wait, reserve
+        self.limited = limited or default_limited
         self._not_before = 0.0
 
     def get(self, path: str, params: Mapping[str, Any] | None = None,
@@ -124,7 +136,7 @@ class Api:
         raise HttpError(f"{what}: gave up after {self.tries} tries")
 
     def _note_budget(self, response: httpx.Response, limited: bool, attempt: int) -> None:
-        reset = _reset_time(response)
+        reset = _reset_time(response, self.reserve)
         if limited and (after := response.headers.get("retry-after", "")).replace(".", "", 1).isdigit():
             self._not_before = self.now() + float(after)
         elif reset is not None:
