@@ -117,21 +117,13 @@ def scope(store, principal="s:a"):
 
 def dump(store):
     """Every stored row, without chunk ids."""
-    db = store.read()
-    try:
-        tables = [
-            r[0]
-            for r in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            )
-        ]
+    with store._snapshot() as db:  # opening a connection for each dump would take most of the test time
+        tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
         skip = {"chunks": 1, "copy_chunks": 1}
         return {
             t: sorted((tuple(r)[skip.get(t, 0) :] for r in db.execute(f"SELECT * FROM {t}")), key=repr)
-            for t in tables
+            for (t,) in tables.fetchall()
         }
-    finally:
-        db.close()
 
 
 def fill(store, **kw):
@@ -463,7 +455,8 @@ def test_deleting_removes_every_copy(store):
     )
     store.apply(batch(deleted_items=["s:1"], deleted_containers=["s:both"]))
     rows = dump(store)
-    rows.pop("tombstones")
+    for ids_only in ("tombstones", "incarnations"):
+        rows.pop(ids_only)
     assert "GONE" not in repr(rows) and "s:1" not in repr(rows) and "s:both" not in repr(rows)
     assert set(store.items(scope(store), ["s:1", "s:2", "s:3"])) == {"s:3"}
 
@@ -608,6 +601,21 @@ def test_failed_batch_leaves_nothing_behind(store):
             )
         )
     assert dump(store) == before
+
+
+def test_incarnation_rises_when_a_deleted_container_returns(tmp_path, clock):
+    with SqliteStore(tmp_path / "x.db", clock=clock) as store:
+        assert store.incarnation("s:c") is None
+        fill(store)
+        fill(store)
+        first = store.incarnation("s:c")
+        assert first is not None and store.incarnation("s:both") == first
+        store.apply(batch(deleted_containers=["s:c"]))
+        assert store.incarnation("s:c") is None
+    with SqliteStore(tmp_path / "x.db", clock=clock) as store:
+        fill(store)
+        assert store.incarnation("s:c") > first
+        assert store.incarnation("s:both") == first
 
 
 def test_cursor_and_freshness(store):
@@ -912,8 +920,9 @@ def test_random_companies_match_the_separate_answer(tmp_path, clock, seed):
             store.apply(b)
             again = dump(store)
             if {c.id for c in b.containers} & set(b.deleted_containers):
-                # Deleting and re-adding a container changes access each time, so only the counter moves.
-                again["acl_version"] = after["acl_version"]
+                # Deleting and re-adding a container is a real change each time, so its counters move.
+                for counter in ("acl_version", "incarnations"):
+                    again[counter] = after[counter]
             assert again == after, "applying twice changed something"
             for person in company.people:
                 for caller in (

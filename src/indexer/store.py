@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS containers(
     id TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT, name TEXT, url TEXT,
     acl_mode TEXT NOT NULL, acl_complete INTEGER NOT NULL, observed_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS containers_source ON containers(source, acl_mode);
+-- How often a container was stored after being absent. Outlives the container.
+CREATE TABLE IF NOT EXISTS incarnations(container_id TEXT PRIMARY KEY, number INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS acl_principals(
     principal_id TEXT, container_id TEXT, PRIMARY KEY(principal_id, container_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS acl_principals_container ON acl_principals(container_id);
@@ -127,7 +129,7 @@ usable AS (
 )
 SELECT id, source, acl_mode FROM usable
 WHERE acl_mode = 'members' AND source {_IN.replace("?", ":member_of")}
-UNION
+UNION ALL
 SELECT c.id, c.source, c.acl_mode FROM mine
 CROSS JOIN acl_principals a ON a.principal_id = mine.id
 CROSS JOIN usable c ON c.id = a.container_id
@@ -336,6 +338,14 @@ class SqliteStore:
     def cursor(self, source: str) -> str | None:
         with self._snapshot() as db:
             row = db.execute("SELECT cursor FROM sync_state WHERE source = ?", (source,)).fetchone()
+            return row[0] if row else None
+
+    def incarnation(self, container_id: str) -> int | None:
+        with self._snapshot() as db:
+            row = db.execute(
+                "SELECT number FROM incarnations JOIN containers ON id = container_id WHERE container_id = ?",
+                (container_id,),
+            ).fetchone()
             return row[0] if row else None
 
     def freshness(self, scope: Scope) -> dict[str, datetime]:
@@ -593,6 +603,11 @@ class _Apply:
         old = self.db.execute(
             "SELECT name, source, acl_mode, acl_complete FROM containers WHERE id = ?", (c.id,)
         ).fetchone()
+        if old is None:
+            self.db.execute(
+                "INSERT INTO incarnations VALUES (?, 1) ON CONFLICT DO UPDATE SET number = number + 1",
+                (c.id,),
+            )
         if old and old[0] != c.name:
             self.renamed_containers.add(c.id)
         if old is None or old[1:] != (c.source, c.acl.mode, c.acl.complete):
