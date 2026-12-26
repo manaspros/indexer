@@ -513,3 +513,14 @@ def test_ten_short_results_stay_small(tools, store):
                                               title="x: needle", author_id=None)
     answer = tools.search_context(BEN, ["needle"])
     assert len(json.dumps(answer["results"])) / 10 < 260
+
+
+def test_an_exact_count_that_stopped_early_is_a_minimum(tools):
+    searcher = tools.searcher
+    assert "message" not in tools.search_context(BEN, ["retry"], exact=["retry"])
+    searcher.exact_complete = False
+    answer = tools.search_context(BEN, ["retry"], exact=["retry"])
+    count = answer["matches"]["exact_at_least"]
+    assert "exact" not in answer["matches"] and f"At least {count} passages" in answer["message"]
+    assert "add a word or a filter" in answer["message"]
+    assert "message" not in tools.search_context(BEN, ["retry"])

@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -20,10 +21,12 @@ from typing import Any
 from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
-from .models import Grant
+from .models import AccessHealth, Grant
 from .sync import Scheduler, database_problem, describe_error, forget_jobs
 
 AGENT_ID = re.compile(r"agent_[0-9a-f]+")
+NO_CONTAINERS = AccessHealth(0, 0, 0)
+OUT_OF_DATE = "their reader lists were not confirmed within the limit"
 
 
 def make_connector(config: Config, source: str, secret: Secret) -> Any:
@@ -173,16 +176,41 @@ def cmd_sync(args: argparse.Namespace) -> int:
         for job in scheduler.status():
             if job.last_error:
                 print(f"{job.source} {job.kind} failed: {job.last_error}")
-    print("Up to date." if done else "Some work failed or is already running in another process. "
-          "See `indexer status`.")
+        unfinished = _unfinished(app, args.source)
+    for line in unfinished:
+        print(line)
+    if not done:
+        print("Some work failed or is already running in another process. See `indexer status`.")
+    elif unfinished:
+        print("Everything else is up to date. Run this again to go on, or leave `indexer serve` running.")
+    else:
+        print("Up to date.")
     return 0 if done else 1
 
 
-def _status(config: Config, scheduler: Scheduler) -> dict[str, Any]:
+def _importing(app: App, source: str) -> int | None:
+    """How many channels still miss old messages. None if unknown, or if the source has no slow import."""
+    if source != "slack":
+        return None
+    from .connectors.slack import channels_importing
+    return channels_importing(app.store.cursor(source))
+
+
+def _unfinished(app: App, only: str | None = None) -> list[str]:
+    return [f"{source}: older messages of {count} channels are still being imported."
+            for source in app.config.enabled_sources() if only in (None, source)
+            if (count := _importing(app, source))]
+
+
+def _status(app: App, scheduler: Scheduler) -> dict[str, Any]:
+    config, health = app.config, app.store.access_health()
+
     def when(at: datetime | None) -> str | None:
         return at.isoformat(timespec="seconds") if at else None
     sources: dict[str, Any] = {
-        source: {"hidden": scheduler.hidden(source), "jobs": {}} for source in config.enabled_sources()}
+        source: {"hidden": scheduler.hidden(source), "containers": asdict(health.get(source, NO_CONTAINERS)),
+                 "channels_importing": _importing(app, source), "jobs": {}}
+        for source in config.enabled_sources()}
     for job in scheduler.status():
         sources.setdefault(job.source, {"jobs": {}})["jobs"][job.kind] = {
             "last_success": when(job.last_success), "last_attempt": when(job.last_attempt),
@@ -227,7 +255,8 @@ def cmd_reset_vectors(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     with closing(build(config)) as app:
-        status = _status(config, make_scheduler(app))
+        status = _status(app, make_scheduler(app))
+        unfinished = _unfinished(app)
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
@@ -245,7 +274,25 @@ def cmd_status(args: argparse.Namespace) -> int:
                 line += (f"   {job['failures']} failures, last: {job['last_error']}, "
                          f"next try {job['next_due']}")
             print(line)
+        counts = state.get("containers", {})
+        if counts.get("incomplete"):
+            print(f"  {counts['incomplete']} of {counts['containers']} hidden from everyone: "
+                  f"{_cause(source)}. `indexer containers` shows which")
+        if counts.get("out_of_date"):
+            print(f"  {counts['out_of_date']} of {counts['containers']} hidden from everyone: "
+                  f"{OUT_OF_DATE}. `indexer containers` shows which")
+    if unfinished:
+        print("\n" + "\n".join(unfinished))
     return 0
+
+
+def _cause(source: str) -> str:
+    """Why a reader list is probably incomplete."""
+    if source == "github":
+        return ("GitHub did not give the full list of collaborators. The token probably lacks write access, "
+                "which GitHub asks for to list them")
+    return f"{source.capitalize()} did not give the full list of members. The app or key may lack access "
+    "to it"
 
 
 def cmd_containers(args: argparse.Namespace) -> int:
@@ -253,11 +300,26 @@ def cmd_containers(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     build(config).close()       # makes sure the table exists
     with closing(sqlite3.connect(config.db_path)) as db:
-        rows = db.execute("SELECT id, kind, name, acl_mode FROM containers ORDER BY id").fetchall()
-    for id, kind, name, mode in rows:
+        rows = db.execute("SELECT id, kind, name, acl_mode, source, acl_complete, observed_at"
+                          " FROM containers ORDER BY id").fetchall()
+    now = utc_now()
+    oldest = {"members": now - config.max_age_members, "restricted": now - config.max_age_restricted}
+    causes: set[str] = set()
+    for id, kind, name, mode, source, complete, observed_at in rows:
         excluded = "  EXCLUDED" if (id in config.excluded_containers
                                     or id.partition(":")[0] in config.excluded_sources) else ""
-        print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}{excluded}")
+        hidden = ""
+        if not complete:
+            hidden = "  HIDDEN: reader list incomplete"
+            causes.add(f"{source}, incomplete: {_cause(source)}.")
+        elif observed_at < oldest[mode].timestamp():
+            hidden = "  HIDDEN: reader list out of date"
+            causes.add(f"Out of date: {OUT_OF_DATE}. See `indexer status`.")
+        print(f"{id}  {kind}  {name}  {'private' if mode == 'restricted' else 'open to members'}"
+              f"{excluded}{hidden}")
+    if causes:
+        print("\nHidden from everyone until the reader list is good again.")
+        print("\n".join(sorted(causes)))
     return 0
 
 
@@ -429,7 +491,9 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
         except ConfigError as error:        # such as a token file that others can read
             yield "FAIL", str(error)
             return
-        people = app.store.people()
+        people, health = app.store.people(), app.store.access_health()
+        for line in _unfinished(app):
+            yield "warn", line
         if not config.enabled_sources():
             yield "FAIL", "no source is connected: run `indexer connect github`"
         for source in config.enabled_sources():
@@ -446,6 +510,14 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
                                f"{', '.join(hidden)}. Run `indexer sync`")
             else:
                 yield "ok", f"{source}: access lists are fresh"
+            counts = health.get(source, NO_CONTAINERS)
+            if counts.incomplete:
+                yield ("FAIL" if counts.incomplete == counts.containers else "warn",
+                       f"{source}: {counts.incomplete} of {counts.containers} hidden from everyone: "
+                       f"{_cause(source)}. `indexer containers` shows which")
+            if counts.out_of_date and not hidden:
+                yield "warn", (f"{source}: {counts.out_of_date} of {counts.containers} "
+                               f"hidden from everyone: {OUT_OF_DATE}. `indexer containers` shows which")
             if not any(p.startswith(f"{source}:") for person in people for p in person.principals):
                 yield "warn", f"{source}: no person has an account here, so nobody can read it"
     if not any(a.state(datetime.now(UTC)) == "active"

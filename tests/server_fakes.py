@@ -111,6 +111,7 @@ class FakeSearcher:
         self.store = store
         self.requests = []
         self.degraded = ()
+        self.exact_complete = True
 
     def search(self, scope, request):
         self.requests.append(request)
@@ -121,7 +122,8 @@ class FakeSearcher:
                  and (request.within is None or c.item_id in request.within)]
         cut = found[request.offset:request.offset + request.limit]
         return SearchPage([Hit(c.id, c.item_id, 1.0) for c in cut], len(found),
-                          len(found) if request.exact else None, self.degraded)
+                          len(found) if request.exact else None, degraded=self.degraded,
+                          exact_complete=self.exact_complete)
 
 
 def link(src, rel, dst, basis="recorded"):

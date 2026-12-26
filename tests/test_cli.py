@@ -2,7 +2,7 @@ import io
 import json
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from server_fakes import FakeSearcher, FakeStore, item
@@ -11,7 +11,9 @@ from indexer import cli, config
 from indexer.app import App
 from indexer.auth import AgentTokens
 from indexer.config import Config
-from indexer.models import Person, SyncBatch
+from indexer.connectors import slack
+from indexer.models import AccessHealth, Acl, Container, Person, SyncBatch
+from indexer.store import SqliteStore
 
 SECRET = "ghp_verysecret"
 
@@ -54,6 +56,11 @@ class AdminStore(FakeStore):
 
     def record_sync(self, source, at):
         pass
+
+    health = {}
+
+    def access_health(self):
+        return self.health
 
     def forget_source(self, source):
         self.forgotten = source
@@ -371,3 +378,53 @@ def test_a_busy_index_is_explained(ready, monkeypatch, capsys):
         assert ready("status") == 1
     err = capsys.readouterr().err
     assert "index is busy" in err and "OperationalError" not in err
+
+
+def test_containers_hidden_for_want_of_readers_are_counted(ready, capsys):
+    ready("connect", "github", stdin=SECRET)
+    ready("sync")
+    ready.store.health = {"github": AccessHealth(5, 2, 1)}
+    capsys.readouterr()
+    ready("status", "--json")
+    counts = json.loads(capsys.readouterr().out)["sources"]["github"]["containers"]
+    assert counts == {"containers": 5, "incomplete": 2, "out_of_date": 1}
+    for command in ("status", "doctor"):
+        ready(command)
+        out = capsys.readouterr().out
+        assert "2 of 5 hidden from everyone" in out and "write access" in out
+        assert "1 of 5 hidden from everyone" in out
+
+
+def test_containers_names_the_hidden_ones_and_why(ready, capsys, monkeypatch):
+    now = datetime.now(UTC)
+
+    def repo(n, acl):
+        return Container(f"github:repo:{n}", "github", "repo", f"acme/{n}", acl)
+    with closing(SqliteStore(ready.home / "index.db")) as store:
+        store.apply(SyncBatch("github", now, containers=[
+            repo(1, Acl("restricted", frozenset(), now)),
+            repo(2, Acl("restricted", frozenset(), now, complete=False)),
+            repo(3, Acl("restricted", frozenset(), now - timedelta(minutes=61))),
+            repo(4, Acl("members", frozenset(), now - timedelta(minutes=61)))]))
+    capsys.readouterr()
+    assert ready("containers") == 0
+    out = capsys.readouterr().out
+    lines = {line.split("  ")[0]: line for line in out.splitlines() if line.startswith("github:repo")}
+    assert "incomplete" in lines["github:repo:2"] and "out of date" in lines["github:repo:3"]
+    assert "HIDDEN" not in lines["github:repo:1"] + lines["github:repo:4"]
+    assert "write access" in out
+
+
+def test_an_unfinished_slack_import_is_not_up_to_date(ready, capsys, monkeypatch):
+    ready("connect", "slack", stdin=SECRET)
+    left = [3]
+    monkeypatch.setattr(slack, "channels_importing", lambda cursor: left[0], raising=False)
+    capsys.readouterr()
+    assert ready("sync") == 0
+    out = capsys.readouterr().out
+    assert "3 channels are still being imported" in out and "Up to date." not in out
+    ready("status")
+    assert "3 channels are still being imported" in capsys.readouterr().out
+    left[0] = 0
+    ready("sync")
+    assert "Up to date." in capsys.readouterr().out

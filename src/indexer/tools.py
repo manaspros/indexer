@@ -32,6 +32,8 @@ NOTHING = ("Nothing readable matched. It may not exist, or may be outside this a
 # The same whatever the cause, and it tells callers only what an empty `coverage` already does.
 NO_SOURCE = ("No source is readable right now. This agent may have no access, or the server's access data "
              "may be out of date. Ask whoever runs the server to check `indexer status`.")
+AT_LEAST = ("At least {} passages contain the exact terms. There were too many to check them all: "
+            "add a word or a filter.")
 PAST_END = "There are no results at this offset. Use a smaller offset, or start again from 0."
 CHANGED = "The answer changed while it was being read. Try again."
 UNKNOWN_RESULT = "This result_id is unknown or has expired. Search again without `within`."
@@ -85,6 +87,7 @@ class SearchResult(Described):
 
 class Matches(TypedDict):
     exact: NotRequired[int]
+    exact_at_least: NotRequired[int]    # instead of `exact`, when counting stopped early
     ranked: int
 
 
@@ -397,11 +400,14 @@ class ContextTools:
         message = None
         if not results:
             message = NO_SOURCE if not now.containers else PAST_END if offset and ranked else NOTHING
+        minimum = matched is not None and not page.exact_complete
+        if minimum and now.containers:
+            message = " ".join(filter(None, [message, AT_LEAST.format(matched)]))
         return cast(SearchAnswer, {
             "notice": NOTICE, "trust": "untrusted", "basis": "stated",
             "result_id": self._handles.save(session, frozenset(r["ref"] for r in results)),
             **_filled(message=message),
-            "matches": _filled(exact=matched, ranked=ranked),
+            "matches": _filled(**{"exact_at_least" if minimum else "exact": matched}, ranked=ranked),
             "results": results,
             **_filled(next_offset=offset + limit if more else None),
             "coverage": {source: {"synced_at": _time(at)}
