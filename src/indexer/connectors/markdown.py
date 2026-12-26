@@ -3,14 +3,15 @@ and they would be a place to hide text that steers ranking or gives orders to an
 
 A comment inside a code block or code span is visible and stays. Deciding what is code takes a real parser: a
 fence inside an HTML block, or in a quote that ends early, is not one. So a "<!--" stays only where the parser
-places it in code or in plain text. Anything it did not account for goes.
+places it in code or in plain text. Anything it did not account for goes, which can take visible text along,
+so the caller is told.
 """
 from __future__ import annotations
 
 import logging
 import re
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import accumulate
 
 from markdown_it import MarkdownIt
@@ -30,32 +31,36 @@ class _Unsure(Exception):
     """The parser and this module do not agree on where something is."""
 
 
-def visible_markdown(text: str) -> str:
-    """The text without its comments. If in doubt, a comment goes."""
-    return _without(text, _document) if OPEN in text else text
+def visible_markdown(text: str) -> tuple[str, bool]:
+    """The text without its comments, and whether more than a certain comment was cut."""
+    return _without(text, _document) if OPEN in text else (text, False)
 
 
-def visible_title(text: str) -> str:
-    """Titles are one line: they have code spans, but no blocks."""
-    return _without(text, lambda t: _inline(t, _parse_inline(t))).strip() if OPEN in text else text
+def visible_title(text: str) -> tuple[str, bool]:
+    """The same for a title. It is one line: it has code spans, but no blocks."""
+    if OPEN not in text:
+        return text, False
+    title, cut = _without(text, lambda t: _inline(t, _parse_inline(t)))
+    return title.strip(), cut
 
 
-def _without(text: str, visible) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+def _without(text: str, visible: Callable[[str], _Found]) -> tuple[str, bool]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\ufffd")    # as the parser does
     try:
         keep, spans = visible(text)
     except Exception as e:      # whatever the parser trips over must not let the comment through
         log.warning("markdown could not be parsed, so it is cut at its first comment: %s", type(e).__name__)
-        return text[:text.index(OPEN)]
+        return text[:text.index(OPEN)], True
     ends = dict(spans)
-    out, at = [], 0
+    out, at, cut = [], 0, False
     for match in _OPENS.finditer(text):
         start = match.start()
         if start < at or start in keep:
             continue
         out.append(text[at:start])
+        cut |= start not in ends
         at = ends.get(start) or _end(text, start)
-    return "".join(out) + text[at:]
+    return "".join(out) + text[at:], cut
 
 
 def _end(text: str, start: int) -> int:
@@ -64,7 +69,7 @@ def _end(text: str, start: int) -> int:
     return len(text) if end < 0 else end + len(CLOSE)
 
 
-# Each of these returns the places of "<!--" that are visible, and the (start, end) of known comments.
+# The places of "<!--" that are visible, and the (start, end) of what is certainly not shown.
 _Found = tuple[set[int], list[tuple[int, int]]]
 
 
@@ -85,6 +90,12 @@ def _document(text: str) -> _Found:
             first = token.map[0] + (token.type == "fence")      # what follows the ``` is not shown
             if OPEN in token.content:
                 keep |= {m.start() for m in _OPENS.finditer(text, starts[first], starts[token.map[1]])}
+            if first > token.map[0]:
+                line_end = starts[first] - 1
+                spans += [(m.start(), line_end) for m in _OPENS.finditer(text, starts[first - 1], line_end)]
+        elif token.type == "html_block":
+            block = _OPENS.finditer(text, starts[token.map[0]], starts[token.map[1]])
+            spans += [(m.start(), _end(text, m.start())) for m in block]
         elif token.type == "inline":
             if in_table:        # a cell; the parser gives no better place than the table
                 place = text.find(token.content, at, table[1])
@@ -105,11 +116,13 @@ def _offsets(text: str, starts: list[int], token: Token) -> list[tuple[int, int]
     """(place in the token's content, place in the text) of each of its lines."""
     out, inside = [], 0
     for n, line in enumerate(token.content.split("\n"), token.map[0]):
-        # Quote marks, list marks and indentation come before the line, so it is the last match.
-        place = text.rfind(line, starts[n], starts[n + 1])
+        # Quote marks, list marks and indentation come before the line, so it is the last match. Its own
+        # indentation may be spaces that the parser made of a tab.
+        bare = line.lstrip(" \t")
+        place = text.rfind(bare, starts[n], starts[n + 1])
         if place < 0:
             raise _Unsure
-        out.append((inside, place))
+        out.append((inside, place - (len(line) - len(bare))))
         inside += len(line) + 1
     return out
 
