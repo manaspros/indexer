@@ -137,7 +137,7 @@ class Index:
             saved = json.loads(done.read_text("utf-8"))
             complete = saved.pop("complete")
             if differs := sorted(k for k in contents if saved.get(k) != contents[k]):
-                what = "index of other code" if differs == ["code"] else "different corpus"
+                what = "corpus indexed by other code" if differs == ["code"] else "different corpus"
                 raise DatasetError(f"{home} holds a {what} ({', '.join(differs)}). Use another folder.")
             if complete:
                 return False
