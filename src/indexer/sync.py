@@ -26,6 +26,8 @@ log = logging.getLogger("indexer.sync")
 FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
 LEASE = timedelta(minutes=2)
+# Linear only: an issue moved out of the key's sight stays readable until a sweep misses it.
+SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
 HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
 EMBED_BATCH = 256
 
@@ -92,9 +94,9 @@ class Scheduler:
         with self._db() as db:
             db.execute(SCHEMA)
             # Everything is due at once except the sweep: a first import has no lost deletions to repair.
-            first_sweep = (clock() + sweep_every).timestamp()
             db.executemany("INSERT OR IGNORE INTO sync_jobs (source, kind, next_due) VALUES (?, ?, ?)",
-                           [(*job, first_sweep if job[1] == "sweep" else 0) for job in self._jobs])
+                           [(*job, (clock() + self._interval(*job)).timestamp() if job[1] == "sweep" else 0)
+                            for job in self._jobs])
 
     # Running
 
@@ -137,7 +139,7 @@ class Scheduler:
 
     def _run(self, source: str, kind: str, force: bool = False) -> bool | None:
         """None if the job was not due or another process holds it, otherwise whether it succeeded."""
-        slot = self._slot(kind)
+        slot = self._slot(source, kind)
         if not self._claim(source, kind, force):
             return None
         try:
@@ -159,10 +161,14 @@ class Scheduler:
         self._record_success(source, kind, slot)
         return True
 
-    def _slot(self, kind: str) -> datetime:
+    def _interval(self, source: str, kind: str) -> timedelta:
+        every = self._every[kind]
+        return min(every, SWEEP_AT_LEAST_EVERY.get(source, every)) if kind == "sweep" else every
+
+    def _slot(self, source: str, kind: str) -> datetime:
         """The fixed time this run was due. Callers see it, so it leaves out how late or long the run was:
         both depend on activity in channels they cannot open. When it changes can still hint at that."""
-        every = self._every[kind].total_seconds() or 1.0
+        every = self._interval(source, kind).total_seconds() or 1.0
         return datetime.fromtimestamp(self._clock().timestamp() // every * every, UTC)
 
     def _sync(self, source: str, kind: str) -> None:
@@ -223,7 +229,10 @@ class Scheduler:
             yield db
 
     def _claim(self, source: str, kind: str, force: bool) -> bool:
-        """Take the job if it is due and free. The lease stops two processes doing the same work."""
+        """Take the job if it is due and free. The lease stops two processes doing the same work.
+
+        The rest waits for one access check to end, so that readers come first. It need not succeed: one list
+        a plan or token cannot read would stop every import. The store hides what has no confirmed readers."""
         now = self._clock().timestamp()
         with self._db() as db:
             taken = db.execute(
@@ -232,7 +241,7 @@ class Scheduler:
                      AND (:force OR next_due <= :now)
                      AND (kind IN ('access', 'embed') OR EXISTS (
                            SELECT 1 FROM sync_jobs a WHERE a.source = :source AND a.kind = 'access'
-                           AND a.last_success IS NOT NULL))""",
+                           AND (a.last_success IS NOT NULL OR a.failures > 0)))""",
                 {"owner": self._owner, "until": now + LEASE.total_seconds(), "now": now,
                  "source": source, "kind": kind, "force": force})
             return taken.rowcount == 1
@@ -277,7 +286,7 @@ class Scheduler:
                 """UPDATE sync_jobs SET last_success = ?, failures = 0, last_error = NULL,
                    next_due = max(?, ?), lease_owner = NULL, lease_until = 0
                    WHERE source = ? AND kind = ? AND lease_owner = ?""",
-                (now.timestamp(), now.timestamp(), (slot + self._every[kind]).timestamp(),
+                (now.timestamp(), now.timestamp(), (slot + self._interval(source, kind)).timestamp(),
                  source, kind, self._owner))
 
     def _record_failure(self, source: str, kind: str, error: Exception) -> timedelta:

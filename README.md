@@ -112,7 +112,7 @@ The full rule is in [docs/research/10-access-scopes.md](docs/research/10-access-
 | `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
-| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date. `sweep` is the daily search for missed deletions |
+| `indexer status [--json]` | Last syncs, failures, and what is hidden for being out of date. `sweep` is the search for missed deletions: hourly for Linear, daily for the rest |
 | `indexer containers` | Lists every channel, team and repository with its id, for the administrator |
 | `indexer people list\|add\|link\|unlink` | People and their accounts |
 | `indexer agent add\|list\|revoke` | Agents and what they may use |
