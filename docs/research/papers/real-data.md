@@ -32,7 +32,7 @@ I searched for an existing benchmark built on real, linked chat, tracker and doc
 
 ## The slice
 
-Location: `C:\Users\manas\AppData\Local\Temp\claude\s\218274979183\scratchpad\real-data` (temporary; copy it somewhere durable to keep it). Scripts are beside it in `real-data-scripts`: `fetch.py`, `build.py`, `mine.py`, `graph.py`. The slice was fetched one request at a time per job, with at least 2 seconds between requests.
+The slice is kept locally and is not in this repository. Its scripts were: `fetch.py`, `build.py`, `mine.py`, `graph.py`. The slice was fetched one request at a time per job, with at least 2 seconds between requests.
 
 | Source | Records | Containers | Containers with a cross-source link | Links that resolve inside the slice |
 |---|---:|---:|---:|---:|

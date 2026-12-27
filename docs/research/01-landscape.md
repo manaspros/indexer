@@ -173,19 +173,6 @@ Two uses for us. BM25 beat plain vector search, so lexical search is not optiona
 
 Sarvam reports 84.2% of rubric criteria met against 55.1% for agentic RAG on Harvey's LAB benchmark, at lower cost. On a second benchmark, accuracy was about equal with 64% fewer tokens. [vendor] It says experts must review each domain ontology, which is a real adoption cost.
 
-### Who is "Servan"?
-
-I found no product with that exact name. Candidates:
-
-| Candidate | Fit | Confidence |
-|---|---|---|
-| **Sarvam AI** | Very close in sound. Its [October 2026 post](https://sarvam.ai/blogs/knowledge-fabric-enterprise-agents) describes a knowledge layer for enterprise agents over MCP | Medium, about 55% |
-| **[Savant](https://www.ycombinator.com/companies/savant)** | YC "company brain" serving employees and agents. Best product match, weaker sound match | Low to medium, about 20% |
-| **[Serval](https://www.serval.com/)** | Very close in sound, but it automates IT service requests | Low to medium, about 15% |
-| Something else | | About 10% |
-
-These percentages are judgement, not measurement. Ask the user; a link would settle it.
-
 ## 5. Where to differentiate, and what to reuse
 
 ### Worth building

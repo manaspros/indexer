@@ -358,7 +358,7 @@ BM25 (Tantivy) indexed all 809,170 Saga files in 41 seconds, with a 228 MB index
 
 ## 10. Reproducing this
 
-Root: `C:\Users\manas\AppData\Local\Temp\claude\s\218274979183\scratchpad`. **This is a temporary folder that a reboot or cleanup can clear.** Move it if the work continues. Data and environment use about 6.2 GB, including the model files.
+The data and scripts are not in this repository. They were kept in one local folder, laid out as below. Data and environment use about 6.2 GB, including the model files.
 
 | Item | Path under the root |
 |---|---|

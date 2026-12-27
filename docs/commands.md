@@ -1,0 +1,19 @@
+# Commands
+
+| Command | Does |
+|---|---|
+| `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`). Refuses a folder that other users of the machine can open |
+| `indexer connect SOURCE` | Adds a source, after trying its token |
+| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |
+| `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
+| `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
+| `indexer status [--json]` | Last syncs, failures, unfinished imports, and what is hidden and why. `sweep` is the search for missed deletions: hourly for Linear, daily for the rest |
+| `indexer containers` | Lists every channel, team and repository with its id, and which are hidden from everyone and why. For the administrator |
+| `indexer people list\|add\|link\|unlink` | People and their accounts |
+| `indexer agent add\|list\|revoke` | Agents and what they may use |
+| `indexer serve [--stdio]` | Runs the MCP server and the syncing |
+| `indexer reset-vectors` | Embeds everything again after changing the embedding model |
+| `indexer estimate [PROFILE] [--people N]` | Estimated costs per profile. Quality is shown only where a recorded benchmark run measured it |
+| `indexer doctor` | Checks the local setup, without contacting any source |
+
+Tokens are never accepted as command-line arguments, where other programs could see them. You can type them, pipe them in, or set `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN` or `INDEXER_SLACK_TOKEN`. All settings are explained in [docs/setup/settings.md](setup/settings.md).
