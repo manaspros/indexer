@@ -301,6 +301,10 @@ class Scheduler:
         longest = self._every["access"] if kind == "access" else LONGEST_RETRY
         wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
         wait = min(wait * (1 + 0.2 * self._jitter()), longest)
+        # Nor does a source's own wait hold back a check of readers: its other lists may still answer, and
+        # they can remove somebody. The connector sends no request that the source asked it to wait with.
+        if kind in ("access", "sweep"):
+            return wait
         asked = getattr(error, "retry_after", None)
         if isinstance(retry_at := getattr(error, "retry_at", None), int | float):
             asked = retry_at - self._clock().timestamp()

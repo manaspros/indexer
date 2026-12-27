@@ -165,6 +165,19 @@ def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack
     assert row(scheduler, "slack", "content").next_due == clock() + timedelta(seconds=900)
 
 
+@pytest.mark.parametrize("kind, longest", [("access", timedelta(minutes=15)), ("sweep", timedelta(hours=1))])
+@pytest.mark.parametrize("name", ["retry_after", "retry_at"])
+def test_a_named_wait_never_holds_back_the_reader_checks(tmp_path, store, clock, slack, kind, longest, name):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    slack.fail = {"access"}     # the fake's sweep reads access too
+    wait = 4 * 3600
+    setattr(slack.error, name, wait if name == "retry_after" else (clock() + timedelta(days=1)).timestamp())
+    scheduler.run_once(sweep=True)
+    assert row(scheduler, "slack", kind).failures == 1
+    assert row(scheduler, "slack", kind).next_due - clock() <= longest
+
+
 def test_failed_content_keeps_the_batches_that_arrived(tmp_path, store, clock, slack):
     slack.fail = {"content"}
     make(tmp_path, store, clock, slack).run_due()
