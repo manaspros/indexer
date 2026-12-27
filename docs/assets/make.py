@@ -279,6 +279,24 @@ def proof(fonts: Fonts, theme: str) -> None:
     p.save(f"proof-{theme}.svg")
 
 
+def answers(fonts: Fonts, theme: str) -> None:
+    p = Picture(fonts, theme, 880, 330, "Showing agents 20 results instead of 10 raised the answer score from 62.1 to "
+                "71.6 out of 100, on 150 questions. The 95% range for the gain is 2.9 to 16.1 points.")
+    p.text(38, 58, "Better answers, same cost", "display", 27)
+    p.lines(40, 90, 800, "Answer score out of 100. The same 150 questions, agent and judge for every row.",
+            fill="soft")
+    rows = (("First version", 62.1, False), ("After our reviews", 62.1, False), ("With 20 results", 71.6, True))
+    for y, (name, score, best) in zip((122, 164, 206), rows, strict=True):
+        p.text(40, y + 20, name, "strong" if best else "body", 17.5)
+        p.box(216, y, 540, 28, "inset", None, 5)
+        p.box(216, y, round(5.4 * score, 1), 28, "key" if best else "line", None, 5)
+        p.text(840, y + 21, str(score), "display", 21, "key" if best else "ink", anchor="end")
+    p.text(40, 276, "+9.4 points, and likely between 3 and 16", "strong", 18.5)
+    p.text(40, 302, "We tuned on these questions, so 430 unopened ones must still confirm it.", size=16.5,
+           fill="soft")
+    p.save(f"answers-{theme}.svg")
+
+
 def social(fonts: Fonts) -> None:
     """1280 x 640, GitHub's size for a social preview. Upload it as PNG in the repository settings."""
     p = Picture(
@@ -318,6 +336,7 @@ def main() -> None:
         hero(fonts, theme)
         flow(fonts, theme)
         proof(fonts, theme)
+        answers(fonts, theme)
     social(fonts)
 
 

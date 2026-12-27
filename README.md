@@ -4,6 +4,7 @@
   <a href="#try-it-in-one-line"><b>Try it</b></a> &nbsp;·&nbsp;
   <a href="docs/setup/getting-started.md">Connect your sources</a> &nbsp;·&nbsp;
   <a href="#why-you-can-check-the-claim">Tests</a> &nbsp;·&nbsp;
+  <a href="#does-it-give-better-answers">Benchmark</a> &nbsp;·&nbsp;
   <a href="#compared-with">Compare</a> &nbsp;·&nbsp;
   <a href="docs/STATUS.md">Status</a>
 </p>
@@ -98,24 +99,31 @@ The full rule, with its reasons, is in [Access scopes](docs/research/10-access-s
 
 </details>
 
+## Does it give better answers?
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/answers-dark.svg"><img src="docs/assets/answers-light.svg" width="100%" alt="Answer score out of 100 on the same 150 questions: first version 62.1, after our reviews 62.1, with 20 results per search 71.6. The gain is 9.4 points, likely between 3 and 16. We tuned on these questions, so 430 unopened ones must still confirm it."></picture>
+
+We read all 62 answers that lost points. Two thirds of the loss came from documents that no search had shown, so searches now return 20 results with shorter passages, instead of 10. An answer still costs about 1 cent with Claude Haiku 5.5 at list prices.
+
 <details>
-<summary><b>Does it improve answers? What our benchmark says so far</b></summary>
+<summary><b>The numbers, what didn't work, and the limits</b></summary>
 
 <br>
-
-Claude Haiku 5.5 answered 150 questions about a company with 14,818 documents, from [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Everyone in this run could read everything.
 
 | Version | Answer score | Needed documents shown to the agent |
 |---|---:|---:|
 | Before our reviews | 62.1 | 80.7% |
 | After them (`bench-candidate-2`) | 62.1 | 80.5% |
 | The same, with the optional local reranker | 65.3 | 84.5% |
+| **20 results per search (`bench-candidate-3`)** | **71.6** | **88.3%** |
 
-**No clear difference has been shown between these versions.** After the reviews the score changed by 0.0 (95% interval -7.0 to +7.2). The reranker changed it by +3.2 (-4.0 to +10.4) and added about 10 seconds per question on a laptop, so it's off by default. Answering cost about 1 cent per question at list prices.
+- **20 results:** +9.4 points against `bench-candidate-2` (95% interval +2.9 to +16.1). It tests the longer list, the shorter passages and new wording for the agent together.
+- **Reranker:** +3.2 (-4.0 to +10.4), so no clear gain, and about 10 seconds more per question on a laptop. It's off by default.
+- **Our reviews:** no change in answers. They fixed access and reliability problems.
 
-About two thirds of the lost points come from documents that no search showed. Searches now return 20 results instead of 10 because of that, and we haven't measured the effect on answers yet.
+Claude Haiku 5.5 answered questions about a company with 14,818 documents, a small part of [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Everyone could read everything. We chose settings on these same questions, so the gain may be flattered. **Don't compare the score with published ones.** The dataset states no licence, so only our measurements are here, not its text.
 
-The dataset states no licence, so only our measurements are here, not its text. We also used these questions to choose settings, on a small part of the dataset. **Don't compare the score with published ones.** [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md), [how to run it](docs/benchmarks/README.md).
+[Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md), [how to run it](docs/benchmarks/README.md).
 
 </details>
 
@@ -156,8 +164,8 @@ All three of these connect to many more sources and are further along. Checked o
 ## What's next
 
 - [ ] Run each connector against a real test workspace
-- [ ] Measure 20 results per search, and answers for people who can read only part of the content
-- [ ] Confirm any gain once, on 430 questions we haven't opened
+- [ ] Measure answers for people who can read only part of the content
+- [ ] Confirm the gain once, on 430 questions we haven't opened
 - [ ] More sources
 
 ## Contribute
