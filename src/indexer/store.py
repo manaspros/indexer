@@ -228,6 +228,7 @@ class SqliteStore:
                 index.create(db)
         with self._lock:
             self._empty_log_later()  # a crash may have left deleted text in it
+        self._finish_renames()
 
     def close(self) -> None:
         while self._idle_readers:
@@ -262,7 +263,7 @@ class SqliteStore:
         self._finish_renames()
 
     def _finish_renames(self) -> None:
-        """In small transactions, so others can write in between. The next batch resumes after a crash."""
+        """In small transactions, so others can write in between. After a crash, opening the store resumes."""
         with self._snapshot() as db:
             unfinished = db.execute("SELECT 1 FROM unfinished_renames").fetchone()
         while unfinished:
@@ -366,11 +367,16 @@ class SqliteStore:
         """From current state. With `among`, leaves out every other container."""
         [(version,)] = db.execute("SELECT version FROM acl_version")
         oldest = self._oldest_allowed()
-        # An old account record cannot show that someone is still a member of the workspace.
+        # An old record cannot show that an account is still active, so it counts for nothing, even where a
+        # recent reader list names it. No source lists the accounts the administrator added.
         accounts = db.execute(
-            "SELECT id, source, is_member AND observed_at >= ? FROM principals"
-            f" WHERE kind = 'user' AND active AND id {_IN}",
-            (oldest["members"], _json(identity.principals_of(db, caller.person_id))),
+            "SELECT id, source, is_member FROM principals WHERE kind = 'user' AND active"
+            f" AND (observed_at >= ? OR source = ?) AND id {_IN}",
+            (
+                oldest["members"],
+                identity.LOCAL_SOURCE,
+                _json(identity.principals_of(db, caller.person_id)),
+            ),
         ).fetchall()
         readable = rows_at_once(
             db,

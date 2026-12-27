@@ -190,6 +190,10 @@ def add_number(ranges: list[list[int]], n: int) -> bool:
     return True
 
 
+class Closed(HttpError):
+    """The repository's own list refused us. Only this, and never a failed detail, empties what we have."""
+
+
 @dataclass
 class _Checked:
     """What the last complete access check found, and the store has been given. Syncs build on it."""
@@ -298,12 +302,21 @@ class _Run:
             rows += page.json()[key] if key else page.json()
         return rows
 
+    def _get_list(self, path: str, params: dict | None = None, *, cached: bool = False) -> httpx.Response:
+        """A request for the content list itself, whose refusal is an answer about that list."""
+        try:
+            return self._api.get(path, params, cached=cached)
+        except HttpError as e:
+            if e.status in UNAVAILABLE and not isinstance(e, RateLimited):
+                raise Closed(str(e), e.status) from e
+            raise
+
     def _updated_since(self, path: str, since: datetime | None, **params: str) -> Iterator[list[dict]]:
         """Pages in order of update. Each page starts from the last time seen, not from a page number, because
         an item updated while we read moves to the end and would push its neighbours past a page border."""
         def read(number: int, cached: bool = False) -> httpx.Response:
-            return self._api.get(path, {"sort": "updated", "direction": "asc", "per_page": PAGE,
-                                        "page": number, "since": _stamp(since), **params}, cached=cached)
+            return self._get_list(path, {"sort": "updated", "direction": "asc", "per_page": PAGE,
+                                         "page": number, "since": _stamp(since), **params}, cached=cached)
 
         page, restarts, before, first = 1, 0, [], True
         while True:
@@ -494,7 +507,7 @@ class _Run:
                 except Gone:
                     break
                 except HttpError as e:
-                    if e.status not in EXPECTED:
+                    if not (isinstance(e, Closed) and e.status in EXPECTED):
                         self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
                     continue
                 yield SyncBatch(self.source, observed, scans=[_scan(guard.repo["id"], prefix, ids)])
@@ -585,13 +598,13 @@ class _Run:
             try:
                 yield from stream(guard, progress)
             except HttpError as e:      # the cursor has not passed the page that failed
-                closed = e.status in UNAVAILABLE and prefix != "retry"
-                if closed and (update := guard.confirm()):
+                if not isinstance(e, Closed):
+                    self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
+                    continue
+                if update := guard.confirm():
                     yield update
                 if e.status not in EXPECTED:
                     self._fail(f"{what} of github:repo:{guard.repo['id']}", e)
-                if not closed:
-                    continue
                 # The repository is there but this list is closed to us. We can not learn any more what is
                 # deleted from it, so drop what we have, and read it all if it reopens.
                 for name in {"issue": ("issues", "numbers", "gap"), "comment": ("comments",),
@@ -751,8 +764,11 @@ class _Run:
         assignees = [u for u in row.get("assignees") or [row.get("assignee")] if u]
         batch.principals += self._principals([row["user"], *assignees])
         reviews = [r for r in self._all_reviews(more) if _shown(r)]
+        title, title_cut = visible_title(row["title"])
+        body, cut = visible_markdown(row.get("body") or "")
         properties = _present(
-            key=key, assignee=_user(assignees[0]["id"]) if assignees else None,
+            key=key, truncated=cut or title_cut or None,
+            assignee=_user(assignees[0]["id"]) if assignees else None,
             assignees=[_user(u["id"]) for u in assignees] if len(assignees) > 1 else None,
             labels=[x if isinstance(x, str) else x["name"] for x in row.get("labels") or ()],
             milestone=(row.get("milestone") or {}).get("title"), draft=row.get("draft"),
@@ -761,8 +777,7 @@ class _Run:
             reviews=[_present(by=_author(r), state=r["state"].lower(), at=r["submittedAt"]) for r in reviews])
         batch.items.append(Item(
             iid, self.source, f"github:repo:{rid}", "pull_request" if pull else "issue",
-            visible_title(row["title"]), visible_markdown(row.get("body") or ""),
-            _time(row["created_at"]), _time(row["updated_at"]),
+            title, body, _time(row["created_at"]), _time(row["updated_at"]),
             _user(row["user"]["id"]) if row["user"] else None, row["html_url"], iid,
             "merged" if pull and pull.get("merged_at") else row["state"], properties))
 
@@ -791,11 +806,11 @@ class _Run:
             batch.principals += self._principals([{"id": author.get("databaseId"),
                                                    "login": author.get("login")}])
             if r["body"]:       # an approval without text is a property of the pull request, not an item
+                body, cut = visible_markdown(r["body"])
                 batch.items.append(Item(
                     _review_id(r["url"]), self.source, f"github:repo:{rid}", "comment", f"Review of {key}",
-                    visible_markdown(r["body"]), _time(r["submittedAt"]), _time(r["updatedAt"]), _author(r),
-                    r["url"], iid,
-                    r["state"].lower(), {"type": "review"}))
+                    body, _time(r["submittedAt"]), _time(r["updatedAt"]), _author(r), r["url"], iid,
+                    r["state"].lower(), _present(type="review", truncated=cut or None)))
 
     def _all_reviews(self, pull: dict) -> list[dict]:
         page = pull.get("reviews")
@@ -838,11 +853,13 @@ class _Run:
                      properties: dict) -> None:
         number, author = parent_url.rsplit("/", 1)[-1], row["user"]
         batch.principals += self._principals([author])
+        body, cut = visible_markdown(row.get("body") or "")
         batch.items.append(Item(
             cid, self.source, f"github:repo:{repo['id']}", "comment",
-            f"{prefix} {repo['full_name']}#{number}", visible_markdown(row.get("body") or ""),
+            f"{prefix} {repo['full_name']}#{number}", body,
             _time(row["created_at"]), _time(row["updated_at"]), _user(author["id"]) if author else None,
-            row["html_url"], _issue(repo["id"], number), None, properties))
+            row["html_url"], _issue(repo["id"], number), None,
+            properties | _present(truncated=cut or None)))
 
     # Files
 
@@ -850,10 +867,11 @@ class _Run:
         """The hash of every document by path, and the tree's own id."""
         def read(ref: str, folder: str) -> tuple[list[dict], str]:
             path = f"repos/{repo['full_name']}/git/trees/{ref}"
-            tree = self._api.get(path, {"recursive": 1}, cached=True).json()
+            get = self._api.get if folder else self._get_list
+            tree = get(path, {"recursive": 1}, cached=True).json()
             if not tree["truncated"]:
                 return [e | {"path": folder + e["path"]} for e in tree["tree"]], tree["sha"]
-            tree = self._api.get(path).json()       # too large in one piece: go folder by folder
+            tree = get(path).json()     # too large in one piece: go folder by folder
             if tree["truncated"]:
                 raise HttpError("a folder is too large for GitHub to list")
             entries = []
@@ -957,10 +975,13 @@ class _Run:
         """Returns the paths that could not be read."""
         found, bad = self._api.split(
             list(files), lambda part: self._read_files(repo, {p: files[p] for p in part}), self._alive)
+        bad += [path for path, (blob, _) in found.items() if not blob]      # in the tree, but not given to us
         if bad:
             self._fail(f"{len(bad)} documents of github:repo:{repo['id']}", GraphQLError("no content", 200))
         for path, (blob, commit) in found.items():
-            if not blob or blob["text"] is None:      # binary
+            if not blob:
+                continue
+            if blob["text"] is None:        # binary
                 batch.deleted_items.append(_doc(repo["id"], path))
                 continue
             changed = _time(commit["committedDate"]) if commit else _time(repo["created_at"])
@@ -970,16 +991,15 @@ class _Run:
                 batch.principals += self._principals([author])
             did, title = _doc(repo["id"], path), f"{path} in {repo['full_name']}"
             properties = _present(path=path, last_changed_by=_user(author["id"]) if author else None)
-            if blob["isTruncated"]:
+            body, cut = visible_markdown(blob["text"]) if is_markdown(path) else (blob["text"], False)
+            if cut or blob["isTruncated"]:
                 properties["truncated"] = True
             if path in CODEOWNERS:
                 properties |= self._code_owners(batch, repo, did, blob["text"])
                 title = f"Code owners of {repo['full_name']}"
             # GitHub gives a file's last commit cheaply, not its first, so both dates are the last change.
             batch.items.append(Item(
-                did, self.source, f"github:repo:{repo['id']}", "document", title,
-                visible_markdown(blob["text"]) if is_markdown(path) else blob["text"],
-                changed, changed,
+                did, self.source, f"github:repo:{repo['id']}", "document", title, body, changed, changed,
                 None, f"{repo['html_url']}/blob/{repo['default_branch']}/{path}", None, None, properties))
         return bad
 

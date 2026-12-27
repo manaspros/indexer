@@ -1209,3 +1209,93 @@ def test_the_operator_hears_of_a_check_that_takes_too_long(hub, caplog):
     with pytest.raises(Unfinished, match="reader lists in time"):
         store.run(c.access(sweep=False))
     assert "2 of 2 repositories were checked" in caplog.text and store.can_open(ASHA, API_REPO)
+
+
+# Only a list's own answer closes it
+
+@pytest.mark.parametrize("status", [403, 404, 410])
+def test_a_refused_graphql_query_deletes_nothing(hub, status):
+    store, c = synced(hub)
+    before = set(store.items)
+    hub.tick(600)
+    hub.issue(10, 3, "New one")
+    hub.repos[10]["files"]["docs/new.md"] = "text"
+    hub.replies.append(("graphql", lambda r: httpx.Response(status, json={})))
+    for _ in range(2):
+        with pytest.raises(Unfinished):
+            store.run(c.sync(store.cursor, store.incarnation))
+        with pytest.raises(Unfinished):
+            store.run(c.access())
+        assert before <= set(store.items)
+        hub.tick(600)
+    hub.replies.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert before | {"github:issue:10/3", "github:doc:10/docs/new.md"} <= set(store.items)
+
+
+@pytest.mark.parametrize("path, prefix", [
+    ("api/issues$", "github:issue:10/"), ("api/issues/comments", "github:comment:"),
+    ("api/pulls/comments", "github:review_comment:"), ("api/git/trees/", "github:doc:10/")])
+def test_a_refused_list_drops_only_what_it_held(hub, path, prefix):
+    store, c = synced(hub)
+    mine = {i for i in store.items if ":20/" not in i}
+    held = {i for i in mine if i.startswith(prefix)}
+    if prefix.startswith("github:issue"):
+        held |= {i for i in mine if i.startswith("github:review:")}
+    hub.tick(600)
+    hub.repos[10]["files"]["docs/new.md"] = "text"
+    hub.replies.append((path, lambda r: httpx.Response(403, json={})))
+    with pytest.raises(Unfinished):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert held and mine & set(store.items) == mine - held
+
+
+def test_a_refused_folder_of_a_large_tree_deletes_no_documents(hub):
+    store, c = synced(hub)
+    before = {i for i in store.items if i.startswith("github:doc:10/")}
+    hub.tick(600)
+    hub.repos[10]["files"]["docs/new.md"] = "text"
+
+    def tree(request):
+        if request.url.path.endswith("/folder"):
+            return httpx.Response(404, json={})
+        return httpx.Response(200, json={"truncated": "recursive" in request.url.params, "sha": "s", "tree": [
+            {"path": "docs", "type": "tree", "mode": "040000", "sha": "folder"}]})
+
+    hub.replies.append(("api/git/trees/", tree))
+    with pytest.raises(Unfinished, match="documents of github:repo:10"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert before and before <= set(store.items)
+
+
+def test_a_document_that_comes_back_empty_handed_is_kept_and_tried_again(hub):
+    store, c = synced(hub)
+    hub.tick(600)
+    hub.repos[10]["files"]["README.md"] = "# API v2"
+
+    def no_blob(request):
+        if b"query Files" not in request.content or b"README.md" not in request.content:
+            return None
+        n = len([k for k in json.loads(request.content)["variables"] if k[0] == "o" and k[1:].isdigit()])
+        return httpx.Response(200, json={"data": {"repository": {
+            "ref": None, **{f"b{i}": None for i in range(n)}}}})
+
+    hub.replies.append(("graphql", no_blob))
+    with pytest.raises(Unfinished, match="1 documents"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert "github:doc:10/README.md" in store.items
+    hub.replies.clear()
+    hub.tick(600)
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert "v2" in store.items["github:doc:10/README.md"].body
+
+
+def test_text_cut_on_doubt_says_so(hub):
+    text = '`<!--` and [x](u "<!--")\n\nrest'
+    hub.issue(10, 3, "New one")
+    hub.repos[10]["issues"][3]["body"] = text
+    hub.repos[10]["files"]["docs/cut.md"] = text
+    store, _ = synced(hub)
+    for id in "github:issue:10/3", "github:doc:10/docs/cut.md":
+        assert store.items[id].properties["truncated"] is True and "rest" not in store.items[id].body
+    assert "truncated" not in store.items["github:issue:10/1"].properties

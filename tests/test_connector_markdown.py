@@ -11,6 +11,14 @@ H = "<!-- HIDDEN -->"
 FENCE = "```"
 
 
+def visible(text: str) -> str:
+    return visible_markdown(text)[0]
+
+
+def title(text: str) -> str:
+    return visible_title(text)[0]
+
+
 @pytest.mark.parametrize("text", [
     f"Typo fix.\n{H}\nmore",
     f"one {H} two",
@@ -40,7 +48,7 @@ FENCE = "```"
     f"`a` {H} `b`",
 ])
 def test_what_the_source_does_not_show_is_removed(text):
-    assert "HIDDEN" not in visible_markdown(text)
+    assert "HIDDEN" not in visible(text)
 
 
 @pytest.mark.parametrize("text", [
@@ -51,25 +59,25 @@ def test_what_the_source_does_not_show_is_removed(text):
     "no comment at all\r\n",
 ])
 def test_code_and_plain_text_stay_as_they_are(text):
-    assert visible_markdown(text) == text
+    assert visible(text) == text
 
 
 def test_the_text_around_a_comment_stays():
-    assert visible_markdown(f"one {H} two `{H}` {H}three") == f"one  two `{H}` three"
-    assert visible_markdown(f"# A {H}\n\n> quote {H} end\n- item <!-- a\n  b --> end") == (
+    assert visible(f"one {H} two `{H}` {H}three") == f"one  two `{H}` three"
+    assert visible(f"# A {H}\n\n> quote {H} end\n- item <!-- a\n  b --> end") == (
         "# A \n\n> quote  end\n- item  end")
-    assert visible_markdown(f"{H} rest of the line") == " rest of the line"
+    assert visible(f"{H} rest of the line") == " rest of the line"
 
 
 def test_titles():
-    assert visible_title(f"Fix login {H}") == "Fix login"
-    assert visible_title("    <!-- HIDDEN --> x") == "x"
-    assert visible_title("Support `<!-- x -->` in docs") == "Support `<!-- x -->` in docs"
+    assert title(f"Fix login {H}") == "Fix login"
+    assert title("    <!-- HIDDEN --> x") == "x"
+    assert title("Support `<!-- x -->` in docs") == "Support `<!-- x -->` in docs"
 
 
 def test_a_parser_that_fails_lets_nothing_through(monkeypatch):
     monkeypatch.setattr(markdown, "_BLOCKS", None)
-    assert visible_markdown(f"shown {H} `{H}`") == "shown "
+    assert visible(f"shown {H} `{H}`") == "shown "
 
 
 HOSTILE = [
@@ -84,10 +92,43 @@ def test_hostile_text_of_a_megabyte_takes_seconds_not_minutes(unit, paragraphs):
     size = 1_000_000 // paragraphs - 100
     text = (unit * (size // len(unit)) + f" x\n{H}\n\n") * paragraphs
     start = time.process_time()
-    assert "HIDDEN" not in visible_markdown(text)
+    assert "HIDDEN" not in visible(text)
     assert time.process_time() - start < 10
 
 
 def test_a_text_with_too_many_lines_loses_its_comments_even_in_code():
     text = "a\n" * 30_000 + f"`{H}` b"
-    assert visible_markdown(text).endswith("a\n`` b")
+    assert visible(text).endswith("a\n`` b")
+
+
+@pytest.mark.parametrize("text", [
+    "- Comments\n\tstart with `<!--` in HTML", "1. Step\n\n\t`<!--` opens one",
+    "- a\n\n\t`x`\n\tand `<!--` b",
+    ">\tuse `<!--`\n>\tto open", f"- a\n\n\t{FENCE}html\n\t<!-- x -->\n\t{FENCE}", "nul \0 and `<!--`"])
+def test_a_document_goes_on_after_code_that_names_a_comment(text):
+    text += "\n\n# Rest\nImportant"
+    assert visible_markdown(text) == (text.replace("\0", "\ufffd"), False)
+
+
+def test_a_comment_after_an_opening_fence_hides_that_line_only():
+    text = f"{FENCE}js <!-- HIDDEN\ncode\n{FENCE}\nafter"
+    assert visible_markdown(text) == (f"{FENCE}js \ncode\n{FENCE}\nafter", False)
+
+
+@pytest.mark.parametrize("text", [
+    "| a | b |\n|-|-|\n| `a \\| <!--` | open |", 'Use `<!--` and [x](u "<!--")',
+    "a " + "word " * 4100 + "`<!--` opens", "a\n" * 30_000 + "`<!--` opens"])
+def test_text_cut_on_doubt_is_marked(text):
+    out, cut = visible_markdown(text + "\n\n# Rest\nImportant")
+    assert cut and "Important" not in out
+
+
+@pytest.mark.parametrize("text", [f"one {H} two", f"{H}\n\nb",
+                                  "a\n\n<!-- never closed\n\nb", f"<div>\n{H}\n</div>"])
+def test_removing_a_real_comment_is_no_cut(text):
+    assert visible_markdown(text)[1] is False
+
+
+def test_a_parser_that_fails_marks_the_text_as_cut(monkeypatch):
+    monkeypatch.setattr(markdown, "_BLOCKS", None)
+    assert visible_markdown(f"a {H}")[1] is True
