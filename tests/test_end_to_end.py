@@ -357,3 +357,31 @@ def test_no_reply_field_tells_a_hidden_item_from_a_missing_one(tmp_path):
     assert first["superseded_by"] == ["linear:issue:2"] and first["assignees"] == ["Ben"]
     assert first["key"] == "PAY-1" and first["in_thread"] is True
     assert "duplicate_of" not in str(replies[6].structured_content)
+
+
+def test_a_guessed_channel_id_does_not_move_a_short_passage(tmp_path):
+    """If it did, the passage would tell which hidden channel a message names."""
+    now, channel, ben = datetime.now(UTC), "slack:channel:CPAY", "slack:user:UBEN"
+    filler = "Nothing of interest is written here. " * 15
+
+    async def ask(server):
+        async with Client(server) as client:
+            reply = await client.call_tool("search_context", {"queries": ["ledger CSECRET", "<#CSECRET>"]})
+            return [r["text"] for r in reply.structured_content["results"]]
+    shown = []
+    for named in ("CSECRET", "COTHERS"):
+        home = tmp_path / named
+        home.mkdir()
+        config = Config(home, server_id="server-a", long_passages=0, short_passage_chars=150)
+        app = build(config)
+        app.store.apply(SyncBatch(
+            "slack", now, principals=[Principal(ben, "slack", "user", "Ben", "ben@example.com", True)],
+            containers=[Container(channel, "slack", "private_channel", "#pay",
+                                  Acl("restricted", frozenset({ben}), now))],
+            items=[Item("slack:msg:CPAY/1", "slack", channel, "message", "Ben",
+                        f"The ledger. {filler} See <#{named}> now. {filler}", now, now, ben)]))
+        tokens = AgentTokens(config.db_path, "server-a")
+        _, token = tokens.issue(app.store.person_for_email("ben@example.com"), "agent", ALL)
+        shown.append(anyio.run(ask, app.server(token_session(tokens, lambda token=token: token))))
+        app.close()
+    assert shown[0] == shown[1] and "ledger" in shown[0][0] and len(shown[0][0]) <= 200

@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -524,3 +525,43 @@ def test_an_exact_count_that_stopped_early_is_a_minimum(tools):
     assert "exact" not in answer["matches"] and f"At least {count} passages" in answer["message"]
     assert "add a word or a filter" in answer["message"]
     assert "message" not in tools.search_context(BEN, ["retry"])
+
+
+LONG = "Nothing of interest is written here. " * 12
+
+
+def lengths(answer):
+    return [len(r["text"]) for r in answer["results"]]
+
+
+def test_only_the_first_results_are_shown_in_full(store):
+    for n in range(6):
+        store.all[f"slack:msg:L/{n}"] = item(
+            f"slack:msg:L/{n}", PAY, f"{LONG}\nneedle {n}.\n{LONG}", title="")
+    tools = ContextTools(store, FakeSearcher(store), long_passages=2, short_passage_chars=100)
+    answer = tools.search_context(BEN, ["needle"], limit=4)
+    assert min(lengths(answer)[:2]) > 800 and max(lengths(answer)[2:]) <= 100
+    for n, result in enumerate(answer["results"]):
+        assert f"needle {n}" in result["text"]
+        assert ("complete" in result) == (n >= 2)
+    short = answer["results"][3]
+    page = tools.read_source(BEN, short["ref"], offset=short.get("line", 1))
+    assert short["text"].split("\n")[0] in page["parts"][0]["text"]
+    # Position counts from the start of the ranking, not of the page.
+    assert max(lengths(tools.search_context(BEN, ["needle"], limit=4, offset=2))) <= 100
+
+
+def test_a_guessed_channel_id_does_not_move_the_passage(store):
+    def shown(channel, query):
+        body = f"needle {LONG} see <#{channel}> {LONG}"
+        store.all["slack:msg:L"] = item("slack:msg:L", PAY, body, title="")
+        tools = ContextTools(store, FakeSearcher(store), long_passages=0, short_passage_chars=100,
+                             show_text={"slack": lambda text, can_open: re.sub("<#[^>]*>", "[hidden]", text)})
+        return tools.search_context(BEN, [f"needle {query}"])["results"][0]
+    assert shown("CSECRET", "CSECRET") == shown("COTHERS", "CSECRET")
+
+
+def test_a_reply_has_twenty_results_unless_asked_otherwise(tools, store):
+    for n in range(30):
+        store.all[f"slack:msg:N/{n}"] = item(f"slack:msg:N/{n}", PAY, "needle")
+    assert len(tools.search_context(BEN, ["needle"])["results"]) == 20
