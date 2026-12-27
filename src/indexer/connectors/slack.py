@@ -450,8 +450,8 @@ class SlackConnector:
                     raise
             untried.append(scope)
         if untried and self.api.scopes is None:
-            notes.append(f"slack: {', '.join(untried)} not checked, because there was no such channel to "
-                         "read. Invite the app to one and connect again to check.")
+            notes.append(f"slack: {', '.join(untried)} not checked: there was no such channel, or it could "
+                         "not be read. Invite the app to one and connect again to check.")
         return notes
 
     # Reading current state

@@ -773,6 +773,12 @@ def test_the_setup_check_says_when_history_could_not_be_tried(slack):
     assert "channels:history" in note and "groups:history" in note and "not checked" in note
 
 
+def test_a_history_read_that_fails_is_not_reported_as_a_missing_channel(slack):
+    slack.fail["conversations.history", "CPRIV"] = "fatal_error"
+    [note] = slack.connector().check()
+    assert "groups:history not checked" in note and "could not be read" in note
+
+
 def test_only_scope_names_are_taken_from_slacks_answer(slack):
     slack.fail["users.list"] = missing("xoxb-123-secret")
     with pytest.raises(SlackError) as error:
