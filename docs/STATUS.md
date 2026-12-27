@@ -22,6 +22,8 @@ Say "no leak found", not "leak-free": the sources were fakes, one kind of reques
 | Agent on `bench-candidate-2` | Score 62.1, change 0.0 [-7.0, +7.2]: no difference shown, no leaks |
 | Agent on `bench-candidate-2` with ettin | Score 65.3, change +3.2 [-4.0, +10.4]: no difference shown, about 10 s slower per question |
 | Agent on `bench-candidate-3`, 20 results per search | Score 71.6, change +9.4 [+2.9, +16.1] against `bench-candidate-2`, no leaks |
+| The same, Sonnet 5.6 answering | Score 91.3, change +19.7 [+13.2, +26.5], about $0.154 per answer instead of $0.012, no leaks |
+| Access on `bench-candidate-3` | No leak in 148 of 148 cases. With a needed document hidden, 25 of 28 answers say something is missing; so do 58 of 120 with nothing hidden |
 | Keyword search, recall@20, quote marks removed from the questions | 53.0% |
 | The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 

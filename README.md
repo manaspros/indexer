@@ -118,12 +118,15 @@ We read all 62 answers that lost points. Two thirds of the loss came from docume
 | After them (`bench-candidate-2`) | 62.1 | 80.5% |
 | The same, with the optional local reranker | 65.3 | 84.5% |
 | **20 results per search (`bench-candidate-3`)** | **71.6** | **88.3%** |
+| The same, with Claude Sonnet 5.6 answering | 91.3 | 97.7% |
 
 - **20 results:** +9.4 points against `bench-candidate-2` (95% interval +2.9 to +16.1). It tests the longer list, the shorter passages and new wording for the agent together.
+- **A stronger agent:** Claude Sonnet 5.6 scored 19.7 points more than Haiku 5.5 with the same search (+13.2 to +26.5), at about 15 cents per answer instead of 1. That is the model's gain, not ours. Sonnet was also the judge. Opus 5.6 checked 30 of its verdicts and agreed on 29.
+- **Access:** no leak in 148 cases with people who could open 1% to 100% of the documents. When a needed document was hidden, 25 of 28 answers said something was missing, but so did 58 of 120 answers with nothing hidden.
 - **Reranker:** +3.2 (-4.0 to +10.4), so no clear gain, and about 10 seconds more per question on a laptop. It's off by default.
 - **Our reviews:** no change in answers. They fixed access and reliability problems.
 
-Claude Haiku 5.5 answered questions about a company with 14,818 documents, a small part of [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Everyone could read everything. We chose settings on these same questions, so the gain may be flattered. **Don't compare the score with published ones.** The dataset states no licence, so only our measurements are here, not its text.
+Except where the table says otherwise, Claude Haiku 5.5 answered. The questions are about a company with 14,818 documents, a small part of [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Outside the access test, everyone could read everything. We chose settings on these same questions, so the gain may be flattered. **Don't compare the score with published ones.** The dataset states no licence, so only our measurements are here, not its text.
 
 [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md), [how to run it](docs/benchmarks/README.md).
 
