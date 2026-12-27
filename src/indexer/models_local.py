@@ -23,6 +23,10 @@ log = logging.getLogger(__name__)
 
 QUERY_TASK = "Given a question about a company's work, retrieve passages that answer it"
 
+# From the model card, for queries only. FastEmbed does not add it.
+_ARCTIC_QUERY = "Represent this sentence for searching relevant passages: "
+_ARCTIC = tuple(f"snowflake/snowflake-arctic-embed-{size}" for size in ("xs", "s", "m", "m-long", "l"))
+
 # Chat format from the Qwen3-Reranker model card.
 _RERANK_BEFORE = (
     "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the "
@@ -55,7 +59,7 @@ class FastEmbedEmbedder:
                  cache_dir: str | None = None, threads: int | None = None, batch_size: int = 16) -> None:
         fastembed = _load("fastembed", "indexer[local-models]")
         self._model = fastembed.TextEmbedding(model, cache_dir=cache_dir, threads=threads)
-        self._query_prefix = query_prefix
+        self._query_prefix = _ARCTIC_QUERY if query_prefix is None and model in _ARCTIC else query_prefix
         self._batch_size = batch_size
         self.dim = int(self._model.embedding_size)
         self.name = f"fastembed:{model}"

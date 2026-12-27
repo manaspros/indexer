@@ -270,6 +270,13 @@ def test_fastembed_adapters(monkeypatch):
     assert model.query("abc") == [3.0, 1.0]
     assert FastEmbedEmbedder("m", query_prefix="query: ").query("x") == [0.0, 2.0]
     assert calls[-1] == ["query: x"]
+    calls.clear()
+    arctic = FastEmbedEmbedder()            # FastEmbed leaves out the text that this model expects
+    arctic.query("x")
+    assert calls[-1] == ["Represent this sentence for searching relevant passages: x"]
+    assert arctic.documents(["abc"]) == [[3.0, 0.0]]        # passages get none
+    FastEmbedEmbedder(query_prefix="").query("x")
+    assert calls[-1] == ["x"]
     assert FastEmbedReranker("m").scores("q", ["a", "bb"]) == [1.0, 2.0]
 
 
