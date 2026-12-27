@@ -141,7 +141,7 @@ def test_runs_a_real_process_and_keeps_the_token_off_the_command_line(tmp_path):
         command.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
         command.chmod(0o755)
     reply = ClaudeCode(str(command), timeout=60).ask("question", "system", {"type": "object"}, "m", SERVER)
-    assert reply.output == {"answer": "a"} and reply.seconds > 0
+    assert reply.output == {"answer": "a"} and reply.seconds >= 0     # rounded
 
 
 def test_machine_load_is_a_share():

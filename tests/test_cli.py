@@ -98,6 +98,7 @@ def world(tmp_path, monkeypatch):
         monkeypatch.delenv(Config.secret_variable(source), raising=False)
     monkeypatch.setattr(config, "restrict", lambda path: None)
     monkeypatch.setattr(config, "readable_by_others", lambda path: False)
+    monkeypatch.setattr(cli, "readable_by_others", lambda path: False)     # nothing restricts the folder here
     monkeypatch.setattr(cli, "build", lambda c: App(c, store, FakeSearcher(store), None, None))
     monkeypatch.setattr(cli, "make_connector", lambda c, source, secret: Connector(source, source in broken))
 

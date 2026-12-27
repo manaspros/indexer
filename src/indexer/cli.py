@@ -588,7 +588,13 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
 
 def cmd_demo(args: argparse.Namespace) -> int:
     from .demo import main  # loading MCP takes seconds
-    main()
+    calls = logging.getLogger("indexer")
+    level = calls.level
+    calls.setLevel(logging.WARNING)     # the log line of each call is noise here
+    try:
+        main()
+    finally:
+        calls.setLevel(level)
     return 0
 
 
