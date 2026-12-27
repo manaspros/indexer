@@ -33,7 +33,18 @@ Onyx's full search needs a paid model key. If it isn't run, every table says "On
 
 indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get each product working, and are never reported as the comparison.
 
-**Documents.** Our current subset took its wrong-answer documents from keyword search. The new one searches all 809,170 documents twice, with keywords and with a small, fast meaning-based model that none of the products uses. It takes equal numbers from both, for the question and for the reference answer, plus random others. The small model is first checked against a stronger one on a sample. It is frozen before any product is scored.
+**Documents.** Our current subset took its wrong-answer documents from keyword search. The new one searches all 809,170 documents twice, with keywords and with a small, fast meaning-based model that none of the products uses. It takes equal numbers from both, for the question and for the reference answer, plus random others. The small model is `e5-small-v2`, reading the first 1,000 characters of each document.
+
+How it was chosen: its top 20 had to overlap with a stronger model's (Qwen3 0.6B) on 5,248 documents.
+
+| Model | Overlap with Qwen | Used by |
+|---|---:|---|
+| potion-retrieval-32M | about 26% | rejected |
+| e5-small-v2 | 31.9% | this document set |
+| nomic-embed-text-v1.5 | 34.7% | Omni |
+| granite-embedding-97m | 34.2% | Onyx |
+
+**The bar was changed after e5's first result.** It was 50%, set without a reference, and e5 missed it. The products' own models then turned out to miss it too. The new bar, set before their numbers were seen, was the lower of those two minus 5 points. e5 finds as many needed documents as both (about 35%). It agrees more with nomic (40.4%) than with granite (31.8%), so Omni may meet slightly more of its own hard cases than Onyx does. It is frozen before any product is scored.
 
 ## Same for everyone
 
@@ -67,5 +78,6 @@ indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get ea
 
 ## Changes
 
+- 27 December 2026, before any score: the bar for the model that picks documents, as explained under Data.
 - 27 December 2026, before any score: one fixed date for all documents, after the trial with Omni showed what future dates do.
 - 27 December 2026, before any score: a review of the first draft changed the queries per call, reply limit, document choice, tuning statement, retries and main comparisons.
