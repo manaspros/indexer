@@ -55,7 +55,7 @@ from websockets.sync.client import connect as websocket_connect
 
 from ..models import Acl, Container, Item, Principal, Scan, SyncBatch
 from ..ports import Unfinished
-from .http import Api, HttpError, RateLimited
+from .http import Api, HttpError, Outlasted, RateLimited
 
 Json = dict[str, Any]
 
@@ -340,6 +340,7 @@ class SlackApi:
             except RateLimited as e:
                 limited = SlackError(method, "ratelimited")
                 limited.retry_at = e.retry_at
+                limited.stops = not isinstance(e, Outlasted)    # else only this request: go on with others
                 raise limited from e
             except HttpError as e:
                 raise SlackError(method, f"http_{e.status}" if e.status else "network") from e
@@ -470,7 +471,7 @@ class SlackConnector:
         if isinstance(error, SlackError):
             if error.stops:
                 raise error
-            if error.temporary:
+            if error.temporary and error.code != "ratelimited":
                 self.api.call("auth.test")      # raises if Slack is down for every channel
         problems[what] = _reason(error)
 

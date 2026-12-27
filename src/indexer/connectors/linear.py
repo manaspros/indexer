@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError, RateLimited, code, unfinished
+from .http import Api, HttpError, Outlasted, RateLimited, code, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -465,7 +465,7 @@ class _Run:
 
     def _failed(self, failures: list[tuple[str, HttpError]], what: str, error: HttpError) -> None:
         """Note it and carry on, unless every other request would fail as well."""
-        if isinstance(error, RateLimited) or error.status == 401:
+        if error.status == 401 or isinstance(error, RateLimited) and not isinstance(error, Outlasted):
             raise error
         if error.status is None or error.status >= 500:
             self._alive(error)

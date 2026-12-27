@@ -497,16 +497,44 @@ def test_rate_limits_are_respected(slack):
     assert slack.waited >= 60       # 50 a minute, plus Slack's own 30 seconds
 
 
-def test_a_rate_limit_that_stays_ends_the_run_and_is_called_one(slack):
+def test_a_limit_that_outlasts_the_tries_is_called_one_and_the_others_are_still_read(slack):
     slack.post("CPUB", "a")
     slack.post("CPRIV", "b")
-    slack.limit_always = {"conversations.history"}
-    with pytest.raises(SlackError) as error:
-        list(slack.connector().sync(None, lambda container: 1))
-    assert error.value.code == "ratelimited" and error.value.stops
-    assert error.value.retry_at >= slack.now.timestamp() + 30
-    assert slack.calls["conversations.history"] == 5        # one request's tries, for one channel
-    assert slack.calls["auth.test"] == 1                    # nothing asks whether Slack is down
+    slack.limit_always = {("conversations.history", "CPRIV")}
+    mirror = Mirror()
+    failure = mirror.try_run(mirror.sync(slack.connector()))
+    assert "CPRIV (ratelimited)" in failure and "network" not in failure
+    assert mirror.bodies() == ["a"]
+    assert slack.calls["conversations.history"] == 5 + 1        # one request's tries, and the other channel
+    assert slack.calls["auth.test"] == 1                        # nothing asks whether Slack is down
+
+
+def test_one_limited_member_list_does_not_hold_up_the_next_channels(slack):
+    slack.channel("CTWO", "two", ["UBOT", "UASHA"], private=True)
+    connector, mirror = synced(slack)
+    slack.members["CTWO"].remove("UASHA")
+    slack.limit_always = {("conversations.members", "CPRIV")}
+    slack.now += timedelta(minutes=16)
+    failure = mirror.try_run(connector.access(sweep=False))
+    assert "the members of CPRIV (ratelimited)" in failure
+    assert mirror.readers("CTWO") == set() and mirror.readers("CPRIV") == set()
+
+
+def test_a_long_wait_ends_the_run_but_the_next_one_still_reads_the_accounts(slack, tmp_path):
+    slack.post("CPUB", "public text")
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", clock=lambda: slack.now)) as store:
+        scheduler = Scheduler(tmp_path / "s.db", store, {"slack": lambda: connector},
+                              clock=lambda: slack.now, jitter=lambda: 0)
+        scheduler.run_due(("access", "content"))
+        person = store.person_of("slack:user:UASHA")
+        slack.now += timedelta(minutes=16)
+        slack.retry_after, slack.limit_always = 14400, {"conversations.members"}
+        scheduler.run_due(("access",))
+        slack.users["UASHA"] |= {"deleted": True, "updated": 9}
+        slack.now += timedelta(minutes=15)
+        scheduler.run_due(("access",))
+        assert "slack:channel:CPUB" not in store.resolve_scope(Caller(person, Grant(private=True))).containers
 
 
 def test_waiting_for_our_own_pace_does_not_block_other_threads(slack):

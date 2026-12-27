@@ -594,6 +594,22 @@ def test_a_partial_reader_list_gives_nobody_access(hub):
     assert store.can_open(ASHA, API_REPO) and store.can_open("github:user:1149", API_REPO)
 
 
+def limited(request):
+    return httpx.Response(429, headers={"retry-after": "30"}, json={})
+
+
+def test_one_limited_reader_list_does_not_hold_up_the_next_repository(hub):
+    hub.repos[20]["json"] |= {"private": True, "visibility": "private"}
+    hub.repos[20]["readers"] = ["asha", "cleo"]
+    store, c = synced(hub)
+    hub.repos[20]["readers"] = ["asha"]
+    hub.replies.append(("api/collaborators", limited))
+    with pytest.raises(Unfinished, match="readers of github:repo:10"):
+        store.run(c.access(sweep=False))
+    assert not store.can_open(CLEO, SITE) and store.can_open(ASHA, SITE)
+    assert not store.can_open(ASHA, API_REPO)       # its own readers can not be confirmed
+
+
 def test_unreadable_readers_hide_a_public_repository_too(hub):
     hub.replies.append(("site/collaborators", lambda r: httpx.Response(403, json={})))
     store, _ = synced(hub)

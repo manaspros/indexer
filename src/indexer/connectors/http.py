@@ -28,12 +28,16 @@ class HttpError(Exception):
 
 
 class RateLimited(HttpError):
-    """The wait is longer than this caller allows, or the limit outlasted the tries. Resume after retry_at,
-    in epoch seconds."""
+    """The wait is longer than this caller allows. Resume after retry_at, in epoch seconds."""
 
     def __init__(self, message: str, retry_at: float, status: int | None = None) -> None:
         super().__init__(message, status)
         self.retry_at = retry_at
+
+
+class Outlasted(RateLimited):
+    """The limit outlasted the tries. Unlike a long wait it fails this request only: the next may pass, so a
+    caller that keeps readers current goes on with the other lists."""
 
 
 def code(error: HttpError) -> str:
@@ -250,7 +254,7 @@ class Api:
                 return response
             raise HttpError(f"{what}: HTTP {response.status_code}", response.status_code, response.text)
         if refused is not None:
-            raise RateLimited(f"{what}: rate limited, gave up after {self.tries} tries",
+            raise Outlasted(f"{what}: rate limited, gave up after {self.tries} tries",
                               max(self._not_before, self.now()), refused)
         raise HttpError(f"{what}: gave up after {self.tries} tries")
 

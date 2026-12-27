@@ -1267,3 +1267,20 @@ def test_text_cut_on_doubt_says_so(ws, linear):
     s = full(linear)
     assert s.items[iid("i3")].properties["truncated"] is True
     assert "truncated" not in s.items[iid("i1")].properties
+
+
+def test_a_limited_list_of_people_does_not_hold_up_the_projects_check(mixed, linear, clock):
+    store = MiniStore().run(linear.sync(None, lambda container: None))
+    assert "linear:project:p1" in store.containers
+    del mixed.projects["p1"]
+    clock.later(30)
+
+    def server(request):
+        if json.loads(request.content)["query"].startswith("query Users("):
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return mixed(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    limited = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    with pytest.raises(Unfinished, match="people"):
+        store.run(limited.access(sweep=False))
+    assert "linear:project:p1" not in store.containers
