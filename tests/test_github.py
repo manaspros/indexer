@@ -609,6 +609,19 @@ def limited(request):
     return httpx.Response(429, headers={"retry-after": "30"}, json={})
 
 
+def test_a_limit_while_the_old_tree_is_read_is_not_taken_for_a_missing_tree(hub):
+    store, c = synced(hub)
+    old = json.loads(store.cursor)["repos"]["10"]["tree"]
+    hub.tick(600)
+    hub.repos[10]["files"]["docs/new.md"] = "x"
+    hub.replies.append((f"git/trees/{old}", lambda request: httpx.Response(
+        403, json={"message": "You have exceeded a secondary rate limit."})))
+    hub.log.clear()
+    with pytest.raises(Unfinished, match=r"documents of github:repo:10 \(rate limited\)"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert json.loads(store.cursor)["repos"]["10"]["tree"] == old
+
+
 def test_one_limited_reader_list_does_not_hold_up_the_next_repository(hub):
     hub.repos[20]["json"] |= {"private": True, "visibility": "private"}
     hub.repos[20]["readers"] = ["asha", "cleo"]

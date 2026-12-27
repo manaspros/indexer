@@ -920,7 +920,7 @@ class _Run:
         try:
             return self._tree(repo, sha)[0] if sha else None
         except HttpError as e:
-            if e.status not in UNAVAILABLE | {422}:
+            if isinstance(e, RateLimited) or e.status not in UNAVAILABLE | {422}:
                 raise
             return None
 
