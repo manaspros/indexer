@@ -587,3 +587,16 @@ def test_connecting_slack_names_the_permission_the_app_lacks(ready, capsys, monk
     fake.members["CPRIV"] = []
     assert ready("connect", "slack", stdin=SECRET) == 0
     assert "not checked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("method", ["users.list", "conversations.history"])
+@pytest.mark.parametrize("wait", [30, 14400])
+def test_connecting_while_slack_limits_us_does_not_blame_the_token(ready, capsys, monkeypatch, method, wait):
+    fake = FakeSlack()
+    fake.channel("CPRIV", "leads", ["UBOT"], private=True)
+    fake.limit_always, fake.retry_after = {method}, wait
+    monkeypatch.setattr(cli, "make_connector", lambda config, source, secret: fake.connector())
+    assert ready("connect", "slack", stdin=SECRET) == 1
+    printed = capsys.readouterr()
+    assert "limiting requests" in printed.err and "UTC" in printed.err
+    assert "did not accept" not in printed.err and SECRET not in printed.out + printed.err

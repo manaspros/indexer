@@ -346,12 +346,25 @@ def database_problem(error: sqlite3.Error) -> str | None:
     }.get(getattr(error, "sqlite_errorcode", 0) & 0xFF)
 
 
+def rate_limit(error: Exception) -> str | None:
+    """A source's refusal to answer for now, in plain words. None if the error is something else."""
+    retry_at = getattr(error, "retry_at", None)
+    if retry_at is None and getattr(error, "code", None) != "ratelimited":
+        return None
+    if retry_at is None:
+        return "rate limited"
+    again = datetime.fromtimestamp(retry_at, UTC)
+    return f"rate limited; requests are allowed again from {again:%H:%M:%S} UTC"
+
+
 def describe_error(error: Exception) -> str:
     """Messages can hold tokens, URLs and private names, so keep only the type and status."""
     if isinstance(error, Unfinished):       # its message is made to be shown
         return str(error)
     if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
         return reason
+    if limited := rate_limit(error):
+        return limited
     if needed := getattr(error, "needed", ""):     # names of permissions, and nothing else
         return f"{type(error).__name__}: missing permission {needed}"
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)

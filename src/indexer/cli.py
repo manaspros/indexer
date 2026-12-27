@@ -25,7 +25,7 @@ from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home
 from .models import AccessHealth, Grant
 from .ports import Unfinished
 from .profiles import describe, estimate, profile_names
-from .sync import Scheduler, database_problem, describe_error, forget_jobs
+from .sync import Scheduler, database_problem, describe_error, forget_jobs, rate_limit
 
 # Results of our own benchmark runs. They come with the source code, not with an installed package.
 RUNS = Path(__file__).parents[2] / "docs" / "benchmarks" / "results"
@@ -107,6 +107,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             if needed := getattr(error, "needed", ""):
                 why = (f"{source}: the app lacks these permissions: {needed}. Add them under OAuth & "
                        "Permissions, reinstall the app and connect again.")
+            elif limited := rate_limit(error):
+                why = f"{source} is limiting requests, so the token could not be checked: {limited}."
             else:
                 why = f"{source} did not accept this token: {describe_error(error)}."
             print(f"{why} Nothing was saved.", file=sys.stderr)

@@ -42,6 +42,8 @@ class Outlasted(RateLimited):
 
 def code(error: HttpError) -> str:
     """What may be shown of an error: its status. Its message can hold the names of private things."""
+    if isinstance(error, RateLimited):
+        return " (rate limited)"
     return f" ({error.status})" if error.status and error.status != 200 else ""
 
 

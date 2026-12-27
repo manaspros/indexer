@@ -503,7 +503,7 @@ def test_a_limit_that_outlasts_the_tries_is_called_one_and_the_others_are_still_
     slack.limit_always = {("conversations.history", "CPRIV")}
     mirror = Mirror()
     failure = mirror.try_run(mirror.sync(slack.connector()))
-    assert "CPRIV (ratelimited)" in failure and "network" not in failure
+    assert "CPRIV (rate limited)" in failure and "network" not in failure
     assert mirror.bodies() == ["a"]
     assert slack.calls["conversations.history"] == 5 + 1        # one request's tries, and the other channel
     assert slack.calls["auth.test"] == 1                        # nothing asks whether Slack is down
@@ -516,7 +516,7 @@ def test_one_limited_member_list_does_not_hold_up_the_next_channels(slack):
     slack.limit_always = {("conversations.members", "CPRIV")}
     slack.now += timedelta(minutes=16)
     failure = mirror.try_run(connector.access(sweep=False))
-    assert "the members of CPRIV (ratelimited)" in failure
+    assert "the members of CPRIV (rate limited)" in failure
     assert mirror.readers("CTWO") == set() and mirror.readers("CPRIV") == set()
 
 

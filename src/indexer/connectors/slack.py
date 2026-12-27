@@ -306,6 +306,8 @@ FAILURES = (SlackError, *UNREADABLE)
 def _reason(error: Exception) -> str:
     if not isinstance(error, SlackError):
         return f"unexpected data, {type(error).__name__}"
+    if error.code == "ratelimited":
+        return "rate limited"
     return f"{error.code}, needs {error.needed}" if error.needed else error.code
 
 
@@ -438,7 +440,7 @@ class SlackConnector:
                     self.api.call("conversations.history", channel=first[kind], limit=1)
                     continue
             except SlackError as e:
-                if e.needed or e.stops or e.code == "missing_scope":
+                if e.needed or e.stops or e.code in ("missing_scope", "ratelimited"):
                     raise
             untried.append(scope)
         if not untried or self.api.scopes is not None:

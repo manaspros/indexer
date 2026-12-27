@@ -4,10 +4,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from indexer.connectors.http import RateLimited
+from indexer.connectors.slack import SlackError
 from indexer.dense import EmbedReport
 from indexer.models import SyncBatch
 from indexer.ports import Unfinished
-from indexer.sync import Scheduler, forget_jobs
+from indexer.sync import Scheduler, describe_error, forget_jobs
 
 START = datetime(2026, 12, 26, 9, tzinfo=UTC)
 SECRET = "xoxb-secret"
@@ -524,3 +526,18 @@ def test_an_unfinished_sweep_is_tried_again_within_the_hour(tmp_path, store, clo
     slack.access = access
     scheduler.run_once("slack", sweep=True)
     assert row(scheduler, "slack", "sweep").next_due - clock() == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("error", [RateLimited("GET /private", START.timestamp() + 1200, 429), None])
+def test_a_rate_limit_is_called_one_with_the_time_requests_are_allowed_again(error):
+    if error is None:
+        error = SlackError("conversations.history", "ratelimited")
+        error.retry_at = START.timestamp() + 1200
+    until = START + timedelta(minutes=20)
+    assert describe_error(error) == f"rate limited; requests are allowed again from {until:%H:%M:%S} UTC"
+
+
+def test_a_rate_limit_without_a_time_and_a_missing_permission_are_named():
+    assert describe_error(SlackError("auth.test", "ratelimited")) == "rate limited"
+    denied = SlackError("users.list", "missing_scope", "users:read")
+    assert describe_error(denied) == "SlackError: missing permission users:read"

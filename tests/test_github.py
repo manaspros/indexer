@@ -604,7 +604,7 @@ def test_one_limited_reader_list_does_not_hold_up_the_next_repository(hub):
     store, c = synced(hub)
     hub.repos[20]["readers"] = ["asha"]
     hub.replies.append(("api/collaborators", limited))
-    with pytest.raises(Unfinished, match="readers of github:repo:10"):
+    with pytest.raises(Unfinished, match=r"readers of github:repo:10 \(rate limited\)"):
         store.run(c.access(sweep=False))
     assert not store.can_open(CLEO, SITE) and store.can_open(ASHA, SITE)
     assert not store.can_open(ASHA, API_REPO)       # its own readers can not be confirmed
