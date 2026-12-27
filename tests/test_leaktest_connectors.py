@@ -449,6 +449,7 @@ SAMPLE = [
     ("slack", "excluded busy channel gets a new id", None, "", False),
     ("slack", "excluded channel vanishes, then has a new id", None, "", False),
     ("linear", "issue deleted", "ProjectTeams", "refused", False),
+    ("linear", "account with a shared issue deactivated", "Users", "refused", False),
     ("slack", "removed from a private channel", "users.conversations", "missing_scope", False),
     ("slack", "only reply deleted", "users.list", "internal_error", True),
     ("linear", "removed from a private team", "TeamMembers", "refused", True),
@@ -458,16 +459,9 @@ SAMPLE = [
     ("github", "repository made private", "/user/repos", "500", False),
     ("github", "issue deleted", "query Emails", "403", True),
 ]
-# Open findings in docs/STATUS.md. Strict: the test fails once a fix arrives, and the mark goes.
-OPEN_FINDINGS = [
-    ("linear", "account with a shared issue deactivated", "Users", "refused", False),
-]
 
 
-@pytest.mark.parametrize(
-    "scenario", [*SAMPLE, *(pytest.param(s, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                                    reason="docs/STATUS.md, finding 2"))
-                            for s in OPEN_FINDINGS)], ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
+@pytest.mark.parametrize("scenario", SAMPLE, ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
 def test_nobody_reads_more_than_the_source_allows(scenario, tmp_path):
     assert leaks(*scenario, tmp_path) == []
 
