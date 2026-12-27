@@ -20,7 +20,7 @@ Say "no leak found", not "leak-free": the sources were fakes, one kind of reques
 |---|---|
 | Agent on `bench-before-review`, Haiku 5.5, judged by Sonnet 5.6, access rules on | Score 62.1 ± 7.6, no leaks |
 | Agent on `bench-candidate-2` | Score 62.1, change 0.0 [-7.0, +7.2]: no difference shown, no leaks |
-| Agent on `bench-candidate-2` with ettin | Not finished: 147 of 150 questions answered |
+| Agent on `bench-candidate-2` with ettin | Score 65.3, change +3.2 [-4.0, +10.4]: no difference shown, about 10 s slower per question |
 | Keyword search, recall@20, quote marks removed from the questions | 53.0% |
 | The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 
@@ -30,7 +30,7 @@ An early prototype without access rules, over all 809,170 documents: one search 
 
 ## Next
 
-1. Finish the ettin run and the access run (askers who can read 1, 10, 50 and 100%), then test 20 results per search: most lost points come from documents no search showed (`docs/benchmarks/results/2026-12-27-saga-failures.md`).
+1. Test 20 results per search, then do the access run (askers who can read 1, 10, 50 and 100%): most lost points come from documents no search showed (`docs/benchmarks/results/2026-12-27-saga-failures.md`).
 2. Test the other optional parts one at a time: a stronger answering model, entity tools, dense. Ontology and terms were skipped for now, not measured: no failure pointed to them.
 3. EnterpriseRAG-Bench as the second check, then the sealed questions.
 4. Try real, empty test accounts for Slack, GitHub and Linear.

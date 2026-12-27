@@ -106,8 +106,9 @@ An agent (Claude Haiku 5.5) answered 150 questions about an invented company wit
 |---|---:|---:|
 | Before our reviews | 62.1 | 80.7% |
 | After them (`bench-candidate-2`) | 62.1 | 80.5% |
+| The same, with the optional local reranker | 65.3 | 84.5% |
 
-**The fixes made it safer, but answers didn't measurably improve.** The change is 0.0, with a 95% interval of -7.0 to +7.2.
+**No clear difference has been shown between these versions.** The reviews fixed access and reliability problems, and the score changed by 0.0 (95% interval -7.0 to +7.2). The reranker changed it by +3.2 (-4.0 to +10.4) and added about 10 seconds per question on a laptop, so it's off by default.
 
 About two thirds of the lost points come from documents that no search showed. Searches now return 20 results instead of 10 because of that, and we haven't yet measured whether answers get better.
 
@@ -133,7 +134,7 @@ Checked on 27 December 2026 from their documentation, not by running them. Choos
 ## Next
 
 - Run each connector against a real test workspace.
-- Measure 20 results per search, the optional local reranker, and answers for people who can read only part of the content.
+- Measure 20 results per search, and answers for people who can read only part of the content.
 - Confirm any gain once, on 430 questions we haven't opened.
 
 ## Development

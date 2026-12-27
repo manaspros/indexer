@@ -37,7 +37,8 @@ def company() -> SyncBatch:
         principals=[Principal(ASHA, "slack", "user", "Asha", "asha@example.com", email_verified=True),
                     Principal(BEN, "slack", "user", "Ben", "ben@example.com", email_verified=True)],
         containers=[Container(OPEN, "slack", "channel", "billing", Acl("members", frozenset(), now)),
-                    Container(PRIVATE, "slack", "channel", "leads", Acl("restricted", frozenset({ASHA}), now))],
+                    Container(PRIVATE, "slack", "channel", "leads",
+                              Acl("restricted", frozenset({ASHA}), now))],
         items=[Item(id, "slack", channel, "message", text[:40], text, then, then, author)
                for id, (channel, author, text) in MESSAGES.items()])
 
