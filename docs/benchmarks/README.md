@@ -107,3 +107,21 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 - For citations, the judge sees the start of a long source and the passages that share most words with the claim. On 22 saved answers with 88 claims, 82 verdicts matched a check against whole sources. That check gave 18 of the 22 answers the same share when it was repeated.
 - `agent+terms-as-text` gets the first 200 terms the asker can read, while the tools can look up all of them.
 - Some forbidden documents have no words of their own to look for. For those, only refs are checked, and the report says how many.
+
+## Reranker
+
+`ettin-reranker-150m-v1` over the product's keyword candidates, without embeddings. EnterpriseSaga subset M (14,818 documents), the 150 development questions, version `bench-before-review`, quote marks removed from the questions. Each asker could read everything. Changes are paired, with 95% intervals.
+
+| Chunks reranked | Recall@10 | Recall@20 | nDCG@10 | Change in recall@10 | Change in recall@20 | Seconds, median |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 39.9 | 53.0 | 33.0 | | | |
+| 20 | 47.5 | 53.0 | 43.3 | +7.6 ± 2.9 | 0 | 2.0 |
+| 30 | 49.5 | 55.8 | 44.8 | +9.5 ± 3.3 | +2.8 ± 1.7 | 3.1 |
+| 50 | 50.4 | 57.6 | 45.4 | +10.4 ± 3.5 | +4.5 ± 2.4 | 5.2 |
+| 100 | 51.7 | 61.3 | 46.1 | +11.7 ± 3.8 | +8.3 ± 3.1 | 11.7 |
+
+The seconds are high, because other jobs kept the CPU at 100%.
+
+**Decided on 27 December 2026, before any sealed question was opened:** the first agent run with this reranker uses 30 chunks. That gives most of the gain at 10 results for about a quarter of the time of 100. The choice was made on the development questions, so these numbers may flatter it. Only the sealed questions can confirm it.
+
+The model was checked against the original PyTorch version on five texts for one question: same order, scores at most 0.7 apart. The difference comes from its smaller 8-bit weights.

@@ -61,6 +61,8 @@ class Config:
     excluded_sources: frozenset[str] = frozenset()
     excluded_containers: frozenset[str] = frozenset()
     semantic_search: bool = False               # needs the local-models extra
+    rerank: bool = False                        # needs that extra and `indexer download-reranker`
+    rerank_depth: int = 30                      # chunks put in a better order for each search
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
     github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
@@ -73,6 +75,10 @@ class Config:
     @property
     def db_path(self) -> Path:
         return self.home / "index.db"
+
+    @property
+    def reranker_folder(self) -> Path:
+        return self.home / "models" / "ettin"
 
     @property
     def admin_rules(self) -> AdminRules:
@@ -127,7 +133,7 @@ class Config:
 
     def _validate(self) -> None:
         for name in ("port", "calls_per_minute", "content_minutes", "access_minutes",
-                     "max_age_restricted_minutes", "max_age_members_minutes"):
+                     "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth"):
             if getattr(self, name) < 1:
                 raise ConfigError(f"{name} must be at least 1")
         # Two missed runs must fit inside the limit, or one slow sync would hide everything.
