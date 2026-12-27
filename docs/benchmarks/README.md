@@ -125,3 +125,14 @@ The seconds are high, because other jobs kept the CPU at 100%.
 **Decided on 27 December 2026, before any sealed question was opened:** the first agent run with this reranker uses 30 chunks. That gives most of the gain at 10 results for about a quarter of the time of 100. The choice was made on the development questions, so these numbers may flatter it. Only the sealed questions can confirm it.
 
 The model was checked against the original PyTorch version on five texts for one question: same order, scores at most 0.7 apart. The difference comes from its smaller 8-bit weights.
+
+## Plan for the comparison of 27 December 2026
+
+Written before the first question was asked of the newer version.
+
+- **Compared:** `bench-before-review` and `bench-candidate-2`, on the same 150 EnterpriseSaga development questions (subset M), with the same models, judge and benchmark code.
+- **Main measure:** the judged score. **Second:** how much of the needed evidence the agent was shown (`recall_shown`).
+- Everything else (facts, tokens, tool calls, seconds, cost) describes the result and decides nothing.
+- Differences are paired by question, with 95% intervals and the smallest difference the run could detect. If the interval includes zero, the report says "no difference shown".
+- `agent` with the ettin reranker, at 30 chunks, is compared with `agent` on the same newer version.
+- The quote fix and the depth of 30 were chosen on these same questions, so gains from them may be flattered. Only the sealed questions can confirm them.
