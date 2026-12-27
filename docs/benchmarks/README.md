@@ -145,3 +145,12 @@ Written on 27 December 2026, before the first question was asked of `bench-candi
 - **Main measure:** the judged score. **Second:** evidence shown. The limits sent, tool calls, tokens and cost are reported and decide nothing.
 - **First 10 questions:** they show which limits agents send. If most searches still ask for 10 or fewer, the run stops there and the product changes first. The 10 count in the result only if nothing changes after them.
 - The settings (20 results, 5 whole passages, about 600 characters for the rest) were chosen on these same questions, so a gain may be flattered. Only the sealed questions can confirm it.
+
+### Sonnet 5.6 answering
+
+Written on 27 December 2026, before the first question was answered by Sonnet 5.6.
+
+- **Compared:** `bench-candidate-3` with `claude-sonnet-5-6` answering and with `claude-haiku-5-5` answering. Same 150 questions, index, tools, judge and benchmark code, no reranker.
+- **Main measure:** the judged score. **Second:** evidence shown. Cost, tokens, tool calls and seconds are reported, because this arm shows what the best answers cost.
+- **Judge and answerer are then the same model,** `claude-sonnet-5-6`, which may favour its own answers. `claude-opus-5-6` judges 30 of the 150 Sonnet answers again with the same prompts. They are drawn at random with seed 7, whatever their score. The report gives how often the two judges agree on correct and on facts, and in which direction they differ.
+- 30 verdicts can show a large bias only. A small one would stay unseen.
