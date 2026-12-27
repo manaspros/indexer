@@ -273,6 +273,89 @@ def test_interrupted_backfill_resumes_without_starting_over(slack):
     assert slack.calls["conversations.history"] <= 5
 
 
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_sync_that_dies_after_the_first_history_page_leaves_no_gap(slack, applied):
+    slack.page = 4
+    posted = {f"m{n:02}" for n in range(12)}
+    for n in range(12):
+        slack.post("CPUB", f"m{n:02}", ago=timedelta(hours=n + 1))
+    mirror = Mirror()
+    for batch in mirror.sync(slack.connector()):
+        if batch.items:     # the process dies before or after the first page is stored
+            if applied:
+                mirror.apply(batch)
+            break
+        mirror.apply(batch)
+    assert len(mirror.items) == (4 if applied else 0)
+    slack.now += timedelta(minutes=20)
+    slack.post("CPUB", "while it was down", ago=timedelta(minutes=1))
+    mirror.run(mirror.sync(slack.connector()))
+    assert set(mirror.bodies()) == posted | {"while it was down"}
+
+
+@pytest.mark.parametrize("answered_before", [False, True])
+def test_a_new_reply_to_a_thread_a_month_old_arrives_within_a_day(slack, answered_before):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    if answered_before:
+        slack.post("CPUB", "early", thread=root, ago=29 * DAY)
+    for n in range(6):
+        slack.post("CPUB", f"later {n}", ago=(n + 3) * DAY)
+    slack.page = 3
+    _, mirror = synced(slack)
+    slack.now += timedelta(hours=1)
+    slack.post("CPUB", "a month later", thread=root, ago=timedelta(minutes=1))
+    resync(slack, mirror, after=timedelta(hours=24))
+    assert "a month later" in mirror.bodies()
+
+
+def test_a_reply_event_for_a_thread_a_month_old_is_stored_at_once(slack):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    connector, mirror = synced(slack)
+    reply = slack.post("CPUB", "a month later", thread=root, ago=timedelta(0))
+    mirror.run(connector.on_event(event({"channel": "CPUB"} | slack.messages["CPUB"][reply], at=reply)))
+    item = mirror.items[f"slack:msg:CPUB/{reply}"]
+    assert item.thread_id == f"slack:msg:CPUB/{root}"
+
+
+def long_thread(slack, replies=7):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    for n in range(replies):
+        slack.post("CPUB", f"r{n}", thread=root, ago=(29 - n) * DAY)
+    return root
+
+
+def test_every_page_of_thread_replies_is_read_again_after_an_interruption(slack):
+    long_thread(slack)
+    slack.page = 2
+    mirror = Mirror()
+    for batch in mirror.sync(slack.connector()):
+        if batch.items:
+            break
+        mirror.apply(batch)
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == sorted(["root", *(f"r{n}" for n in range(7))])
+    slack.post("CPUB", "new", thread=next(iter(slack.messages["CPUB"])), ago=timedelta(minutes=1))
+    resync(slack, mirror)
+    assert "new" in mirror.bodies() and len(mirror.items) == 9
+
+
+def test_a_thread_whose_second_page_fails_loses_nothing_and_is_retried(slack):
+    root = long_thread(slack)
+    slack.page = 2
+    _, mirror = synced(slack)
+    before, whole = mirror.bodies(), slack.conversations_replies
+    slack.post("CPUB", "new", thread=root, ago=timedelta(minutes=1))
+    slack.conversations_replies = lambda p: ({"ok": False, "error": "fatal_error"} if p.get("cursor")
+                                             else whole(p))
+    slack.now += timedelta(hours=25)
+    assert "CPUB" in mirror.try_run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == before
+    slack.conversations_replies = whole
+    slack.now += timedelta(hours=1)
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == sorted([*before, "new"])
+
+
 def test_a_budget_ends_a_long_backfill_and_the_next_call_continues(slack):
     slack.page = 1
     for n in range(150):
