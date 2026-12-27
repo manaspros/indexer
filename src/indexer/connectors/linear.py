@@ -278,9 +278,9 @@ class _Run:
             try:
                 page = self._readable_page(job, state)
             except HttpError as e:
-                if isinstance(e, RateLimited):      # Linear sends it as 400. The job and its page stay.
-                    raise
-                if job["after"] and not restarted and (isinstance(e, GraphQLError) or e.status == 400):
+                refused = isinstance(e, GraphQLError) or e.status == 400
+                # Linear sends a rate limit as 400 too, and that says nothing about the page cursor.
+                if job["after"] and not restarted and refused and not isinstance(e, RateLimited):
                     log.warning("linear: page cursor for %s refused, reading the list again", job["stream"])
                     job["after"], restarted = None, True
                     continue

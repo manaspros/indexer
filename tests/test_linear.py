@@ -11,7 +11,7 @@ import httpx
 import pytest
 from connector_store import MiniStore
 
-from indexer.connectors.http import HttpError, RateLimited
+from indexer.connectors.http import HttpError
 from indexer.connectors.linear import LinearConnector
 from indexer.models import AdminRules, Caller, Grant, Item
 from indexer.ports import Unfinished
@@ -1304,10 +1304,12 @@ def test_a_limit_in_the_middle_of_an_import_does_not_start_the_list_again(ws, cl
     saved = json.loads(store.cursor)["jobs"][0]["after"]
     assert saved
     refuse[0] = True
-    with pytest.raises(RateLimited):
+    with pytest.raises(Unfinished, match=r"issues \(rate limited\)"):
         for batch in batches:
             store.apply(batch)
-    assert json.loads(store.cursor)["jobs"][0]["after"] == saved
+    # The list waits at its page, and the lists behind it were read.
+    assert [job["after"] for job in json.loads(store.cursor)["failed"]] == [saved]
+    assert {"Updates", "Documents"} <= {name for name, _ in ws.calls}
     refuse[0] = False
     ws.calls.clear()
     store.run(linear.sync(store.cursor, store.incarnation))
