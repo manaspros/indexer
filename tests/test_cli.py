@@ -2,12 +2,13 @@ import io
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from server_fakes import FakeSearcher, FakeStore, item
 
-from indexer import cli, config
+from indexer import cli, config, models_local
 from indexer.app import App
 from indexer.auth import AgentTokens
 from indexer.config import Config
@@ -510,3 +511,33 @@ def test_containers_marks_everything_an_exclusion_covers_and_says_why(ready, cap
     assert "EXCLUDED: by its earlier id" in lines["linear:team:moved"]
     assert "EXCLUDED: everything it comes from is" in lines["linear:team:part"]
     assert "EXCLUDED" not in lines["linear:team:open"] + lines["linear:team:mixed"]
+
+
+def test_the_reranker_is_downloaded_only_by_its_command(ready, monkeypatch, capsys, tmp_path):
+    folders = []
+    monkeypatch.setattr(models_local, "download_ettin", folders.append)
+    assert ready("download-reranker") == 0
+    assert folders and folders[0].parts[-2:] == ("models", "ettin")
+    assert "rerank = true" in capsys.readouterr().out
+
+    def fail(folder):
+        raise models_local.LocalModelUnavailable("could not download tokenizer.json: ConnectError")
+    monkeypatch.setattr(models_local, "download_ettin", fail)
+    assert ready("download-reranker") == 1
+    assert "ConnectError" in capsys.readouterr().err
+
+
+def test_doctor_says_why_the_reranker_is_not_used(ready, monkeypatch, capsys):
+    assert "reranker" not in (ready("doctor"), capsys.readouterr().out)[1]
+    load = Config.load
+    monkeypatch.setattr(Config, "load", classmethod(lambda cls, home: replace(load(home), rerank=True)))
+    ready("doctor")
+    assert "search runs without the reranker" in capsys.readouterr().out
+
+
+def test_doctor_warns_when_the_reranker_would_run_on_the_cpu(ready, monkeypatch, capsys):
+    monkeypatch.setattr(models_local.EttinReranker, "load", lambda self: setattr(self, "device", "CPU"))
+    load = Config.load
+    monkeypatch.setattr(Config, "load", classmethod(lambda cls, home: replace(load(home), rerank=True)))
+    ready("doctor")
+    assert "runs on the CPU" in capsys.readouterr().out

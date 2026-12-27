@@ -48,3 +48,9 @@ Measured against a fake GitHub with very small repositories, never the real one:
 Busy repositories cost more, and so does the first sync after a restart. Near 1,000 repositories GitHub may
 also slow you down through its separate limit per minute, so set `content_minutes` to 15 or more, or index fewer
 repositories with `--include`.
+
+## When GitHub partly fails
+
+A repository that can't be read is skipped, retried and named by `indexer status`. If GitHub keeps refusing the
+details of one repository while everything else works, things deleted there stay readable until it answers again,
+but only to people who can still open that repository. Anyone removed from it still loses access on time.

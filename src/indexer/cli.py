@@ -16,6 +16,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from .app import App, build
@@ -267,6 +268,39 @@ def cmd_reset_vectors(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_download_reranker(args: argparse.Namespace) -> int:
+    from .models_local import LocalModelUnavailable, download_ettin
+    config = Config.load(args.home)
+    print("Downloading the reranker from Hugging Face, about 150 MB.")
+    try:
+        download_ettin(config.reranker_folder)
+    except LocalModelUnavailable as error:
+        raise ConfigError(f"Nothing changed: {error}.") from None
+    print(f"Saved in {config.reranker_folder}." + (
+        " Restart the server to use it." if config.rerank
+        else f" Set rerank = true in {config.path} and restart the server to use it."))
+    return 0
+
+
+def _reranker_problem(config: Config) -> str | None:
+    from .models_local import EttinReranker, LocalModelUnavailable
+    model = EttinReranker(config.reranker_folder)
+    try:
+        model.load()
+    except LocalModelUnavailable as error:
+        return f"search runs without the reranker: {error}"
+    return None if model.device == "GPU" else (
+        "the reranker runs on the CPU, which can add most of a minute to each search")
+
+
+def _warm_reranker(reranker: Any) -> None:
+    """Loading takes seconds, so it starts with the server and not with the first search."""
+    try:
+        reranker.load()
+    except Exception as error:
+        logging.getLogger(__name__).warning("search runs without the reranker: %s", error)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     config = Config.load(args.home)
     with closing(build(config)) as app:
@@ -447,6 +481,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ConfigError("--only and --agent are for --stdio. Over HTTP the token decides.")
 
     with closing(build(config)) as app:
+        if config.rerank:
+            Thread(target=_warm_reranker, args=(app.searcher.reranker,), daemon=True).start()
         if session is not None:
             serve = partial(run_stdio, app.server(session))
         else:
@@ -503,6 +539,9 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
     yield "warn", ("the index is not encrypted: make sure full-disk encryption is on for this drive "
                    "(BitLocker, FileVault or LUKS). This command cannot check that")
     yield ("ok", "index file is intact") if healthy else ("FAIL", "index file is damaged")
+
+    if config.rerank and (problem := _reranker_problem(config)):
+        yield "warn", problem
 
     with closing(build(config)) as app:
         try:
@@ -589,6 +628,9 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--full", action="store_true", help="also look for deletions that were missed")
 
     add("reset-vectors", cmd_reset_vectors, "Embed everything again, after the embedding model changed")
+
+    add("download-reranker", cmd_download_reranker, "Fetch the optional local model that orders results "
+        "better, for the rerank setting")
 
     status = add("status", cmd_status, "Show each source's last sync and whether its content is hidden")
     status.add_argument("--json", action="store_true")

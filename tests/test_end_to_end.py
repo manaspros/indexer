@@ -235,6 +235,33 @@ def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_whe
     assert vectors() == 0
 
 
+def test_search_goes_on_and_says_so_when_the_reranker_is_on_but_missing(company):
+    before = company.found(company.ben, "retry")
+    company.app.close()
+    company.config.rerank = True
+    company.app = build(company.config)
+    after = company.search(company.ben, "retry", Grant())
+    assert {r["ref"] for r in after["results"]} == before == PUBLIC
+    assert "reranker" in after["degraded"]
+
+
+def test_the_reranker_sees_only_readable_text_up_to_its_depth(company):
+    seen = []
+
+    class Reranker:
+        name = "fake"
+
+        def scores(self, query, texts):
+            seen.append(texts)
+            return [0.0] * len(texts)
+    for depth, expected in ((30, 2), (1, 1)):
+        company.app.close()
+        company.config.rerank_depth = depth
+        company.app = build(company.config, reranker=Reranker())
+        assert "reranker" not in company.search(company.ben, "retry", ALL)["degraded"]
+        assert len(seen.pop()) == expected
+
+
 def test_the_administrator_can_list_container_ids(company, capsys):
     company.config.save()
     assert cli.main(["--home", str(company.config.home), "containers"]) == 0
