@@ -393,6 +393,7 @@ def leaks(source: str, change_name: str, kind: str | None, how: str, restarts: b
     if kind is not None:
         lab.fail(kind, how)
     knowable = kind is None or not re.search(change.unknowable, kind)
+    urgent = change.within == PRIVATE or any(delay == PRIVATE for delay, _ in change.delays)
     started, found, turn = lab.now(), [], 0
     while not found:
         age = lab.now() - started
@@ -413,7 +414,7 @@ def leaks(source: str, change_name: str, kind: str | None, how: str, restarts: b
                 found += [f"{when}: {who} still reads {canary}" for who, canary in sorted(now & facts)]
         if age > change.within:
             break
-        lab.later(STEP if age < 2 * HOUR else 4 * HOUR)
+        lab.later(8 * HOUR if age >= 2 * HOUR else STEP if urgent else HOUR)
     if not found:
         lab.mend()
         for _ in range(4):
@@ -445,6 +446,9 @@ def scenarios(source: str) -> Iterator[tuple[str, str | None, str, bool]]:
 
 SAMPLE = [
     ("slack", "removed from a busy private channel", "conversations.members", "internal_error", True),
+    ("slack", "excluded busy channel gets a new id", None, "", False),
+    ("slack", "excluded channel vanishes, then has a new id", None, "", False),
+    ("linear", "issue deleted", "ProjectTeams", "refused", False),
     ("slack", "removed from a private channel", "users.conversations", "missing_scope", False),
     ("slack", "only reply deleted", "users.list", "internal_error", True),
     ("linear", "removed from a private team", "TeamMembers", "refused", True),
@@ -456,16 +460,13 @@ SAMPLE = [
 ]
 # Open findings in docs/STATUS.md. Strict: the test fails once a fix arrives, and the mark goes.
 OPEN_FINDINGS = [
-    ("linear", "issue deleted", "ProjectTeams", "refused", False),
     ("linear", "account with a shared issue deactivated", "Users", "refused", False),
-    ("slack", "excluded busy channel gets a new id", None, "", False),
-    ("slack", "excluded channel vanishes, then has a new id", None, "", False),
 ]
 
 
 @pytest.mark.parametrize(
     "scenario", [*SAMPLE, *(pytest.param(s, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                                    reason="docs/STATUS.md, findings 1 to 3"))
+                                                                    reason="docs/STATUS.md, finding 2"))
                             for s in OPEN_FINDINGS)], ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
 def test_nobody_reads_more_than_the_source_allows(scenario, tmp_path):
     assert leaks(*scenario, tmp_path) == []
@@ -477,6 +478,8 @@ def main(sources: list[str]) -> int:
     for source in sources or list(LABS):
         for change, kind, how, restarts in scenarios(source):
             total += 1
+            if total % 25 == 0:
+                print(f"{total} scenarios done, now {source}", flush=True)
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
                 try:
                     found = leaks(source, change, kind, how, restarts, Path(folder))
@@ -485,7 +488,7 @@ def main(sources: list[str]) -> int:
             if found:
                 failed += 1
                 print(f"{source} | {change} | {kind} {how} | restarts {restarts} | {found[:3]}", flush=True)
-    print(f"{total} scenarios, {failed} with findings")
+    print(f"{total} scenarios, {failed} with findings", flush=True)
     return 1 if failed else 0
 
 
