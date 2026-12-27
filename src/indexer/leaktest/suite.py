@@ -28,7 +28,8 @@ NOT_BUILT = {
     "summaries and extracted facts": "version 0 of the product serves no derived text",
     "timing": "needs a statistical test on an idle machine",
     "model-written answers": "the product returns evidence, not answers",
-    "wrong-audience and expired tokens": "not part of this run; for our own server see tests/test_leaktest_http.py",
+    "wrong-audience and expired tokens": "not part of this run; for our own server "
+                                         "see tests/test_leaktest_http.py",
     "recall@10 of at least 0.95": "each readable item is searched by its exact token; ranking quality is "
                                   "for the evals",
     "restart and full resync": "a target is loaded once and never restarted; for our own connectors "
