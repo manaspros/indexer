@@ -539,3 +539,39 @@ def test_works_inside_the_real_store(tmp_path) -> None:
     store.apply(SyncBatch("slack", T0, items=[item("m1", "s:open", "rewritten")],
                           deleted_items=["m2"]))
     assert found("two@example.com") == set()
+
+
+def work(corpus: Corpus, query: str, containers: Iterable[str]) -> int:
+    """What a search costs, in SQLite's own instructions."""
+    steps = 0
+
+    def count() -> None:
+        nonlocal steps
+        steps += 1
+
+    corpus.db.set_progress_handler(count, 1)
+    corpus.search(query, containers)
+    corpus.db.set_progress_handler(None, 0)
+    return steps
+
+
+def test_terms_are_not_looked_up_in_each_small_container_separately() -> None:
+    """Every container has its own segment, so long questions over many containers used to be slow."""
+    names = [f"s:{i}" for i in range(320)]
+    corpus = Corpus()
+    corpus.add(*(corpus.chunk(i, name, "ordinary words") for i, name in enumerate(names)))
+    short, long = (work(corpus, " ".join(f"absent{i}" for i in range(n)), names) for n in (10, 60))
+    assert (long - short) / 50 < len(names)
+
+
+def test_forbidden_segments_in_between_add_no_work() -> None:
+    """The end of a range may be found by the key after it, but no forbidden row is ever read."""
+    corpus = Corpus()
+    corpus.add(*(corpus.chunk(i, f"s:{i}", "secret plan") for i in range(60)))
+    hidden = [(f"s:{i}",) for i in range(0, 60, 5)]
+    readable = [f"s:{i}" for i in range(60) if i % 5]
+    before = work(corpus, "secret plan", readable)
+    corpus.db.executemany("DELETE FROM lexical_postings WHERE segment = "
+                          "(SELECT segment FROM lexical_segments WHERE container = ?)", hidden)
+    ranges = 2 * (len(hidden) + 2)      # one per term and gap, and where a partition ends
+    assert abs(work(corpus, "secret plan", readable) - before) <= ranges

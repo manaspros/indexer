@@ -26,6 +26,7 @@ from itertools import chain, groupby, pairwise, repeat
 import numpy as np
 
 from .models import Chunk, Filters, Hit, Hits, Scope
+from .sql import joined, rows_at_once
 
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
 PARTITION_BITS = 5          # 32 segments to a partition
@@ -506,43 +507,59 @@ class _ScopeView:
 
     def __init__(self, db: sqlite3.Connection, scope: Scope) -> None:
         self.db = db
-        rows = db.execute("SELECT segment, source, docs, live, tokens FROM lexical_segments "
-                          f"WHERE container {_IN} ORDER BY segment",
-                          (json.dumps(list(scope.containers)),)).fetchall()
+        rows = sorted(rows_at_once(db, "segment, source, docs, live, tokens", "FROM lexical_segments "
+                                   f"WHERE container {_IN}", (json.dumps(list(scope.containers)),)))
         self.sources = [row[1] for row in rows]
         self.sizes = np.array([row[2] for row in rows], np.int64)
         self.live = sum(row[3] for row in rows)
         self.tokens = sum(row[4] for row in rows)
         self.docs = int(self.sizes.sum())
-        starts = np.cumsum(self.sizes) - self.sizes
-        self.start = dict(zip((row[0] for row in rows), starts.tolist(), strict=True))
+        self.starts = np.cumsum(self.sizes) - self.sizes
         self.segments = np.array([row[0] for row in rows], np.int64)
         self.lengths = np.full(self.docs, DEAD, np.int32)
         self.matched: list[int] = []
 
     def postings(self, terms: Iterable[int]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         """Live documents and term counts for each term that occurs. Also loads the lengths they need."""
-        parts: dict[int, tuple[list[int], list[bytes]]] = defaultdict(lambda: ([], []))
-        for term, segment, data in self.db.execute(
-                "SELECT p.term, p.segment, p.data FROM json_each(?) AS t CROSS JOIN json_each(?) AS s "
-                "CROSS JOIN lexical_postings AS p "
-                f"ON p.partition = s.value >> {PARTITION_BITS} AND p.term = t.value AND p.segment = s.value",
-                (json.dumps(list(terms)), json.dumps(list(self.start)))):
-            segments, blobs = parts[term]
-            segments.append(segment)
-            blobs.append(data)
-        self.matched = sorted({s for segments, _ in parts.values() for s in segments})
+        runs = json.dumps(self._runs())
+        parts = {}
+        for term in terms:
+            segments, sizes, data = self.db.execute(
+                "WITH runs AS MATERIALIZED "
+                "(SELECT value ->> 0 AS first, value ->> 1 AS last FROM json_each(?)) "
+                f"SELECT json_group_array(p.segment), json_group_array(length(p.data)), {joined('p.data')} "
+                f"FROM runs CROSS JOIN lexical_postings AS p ON p.partition = runs.first >> {PARTITION_BITS} "
+                "AND p.term = ? AND p.segment BETWEEN runs.first AND runs.last", (runs, term)).fetchone()
+            if data:
+                parts[term] = self._at(json.loads(segments)), np.array(json.loads(sizes)), data
+        if not parts:
+            return {}
+        self.matched = self.segments[np.unique(np.concatenate([at for at, *_ in parts.values()]))].tolist()
         self._load("lexical_lengths", "lengths", self.matched, self.lengths)
 
         found = {}
-        for term, (segments, blobs) in parts.items():
-            postings = np.frombuffer(b"".join(blobs), POSTING)
-            counts = [len(b) // POSTING.itemsize for b in blobs]
-            docs = np.repeat([self.start[s] for s in segments], counts) + postings["doc"]
+        for term, (at, sizes, data) in parts.items():
+            postings = np.frombuffer(data, POSTING)
+            docs = np.repeat(self.starts[at], sizes // POSTING.itemsize) + postings["doc"]
             alive = self.lengths[docs] != DEAD
             if alive.any():
                 found[term] = docs[alive], postings["tf"][alive].astype(np.float64)
         return found
+
+    def _at(self, segments: list[int]) -> np.ndarray:
+        """Positions of these segments among the readable ones."""
+        return np.searchsorted(self.segments, segments)
+
+    def _runs(self) -> list[tuple[int, int]]:
+        """First and last of each unbroken run of readable segments in one partition.
+
+        One lookup covers a run, and it never reads a hidden segment's row, because a gap ends the run."""
+        if not len(self.segments):
+            return []
+        breaks = np.flatnonzero((np.diff(self.segments) != 1)
+                                | (np.diff(self.segments >> PARTITION_BITS) != 0)) + 1
+        first, last = np.append(0, breaks), np.append(breaks, len(self.segments)) - 1
+        return list(zip(self.segments[first].tolist(), self.segments[last].tolist(), strict=True))
 
     def apply_filters(self, filters: Filters, allowed: np.ndarray) -> None:
         if filters.sources is not None:
@@ -559,18 +576,21 @@ class _ScopeView:
 
     def ranked(self, docs: np.ndarray, scores: np.ndarray) -> list[tuple[int, float]]:
         """(chunk id, score), best first; equal scores in chunk id order."""
-        starts = np.fromiter(self.start.values(), np.int64)
-        needed = np.unique(np.searchsorted(starts, docs, side="right") - 1)
+        needed = np.unique(np.searchsorted(self.starts, docs, side="right") - 1)
         ids = self._load("lexical_segment_data", "ids", self.segments[needed].tolist(),
                          np.zeros(self.docs, np.int64))[docs]
         order = np.lexsort((ids, -scores))
         return list(zip(ids[order].tolist(), scores[order].tolist(), strict=True))
 
     def _load(self, table: str, column: str, segments: list[int], into: np.ndarray) -> np.ndarray:
-        for segment, blob in self.db.execute(f"SELECT segment, {column} FROM {table} WHERE segment {_IN}",
-                                             (json.dumps(segments),)):
-            values = np.frombuffer(blob, into.dtype)
-            into[self.start[segment]:self.start[segment] + len(values)] = values
+        found, data = self.db.execute(f"SELECT json_group_array(segment), {joined(column)} FROM {table} "
+                                      f"WHERE segment {_IN}", (json.dumps(segments),)).fetchone()
+        if data:
+            at = self._at(json.loads(found))
+            values, done = np.frombuffer(data, into.dtype), 0
+            for start, size in zip(self.starts[at].tolist(), self.sizes[at].tolist(), strict=True):
+                into[start:start + size] = values[done:done + size]
+                done += size
         return into
 
 
