@@ -419,11 +419,17 @@ class SlackConnector:
 
     def check(self) -> list[str]:
         """For setup: try what the connector reads. Raises SlackError, which names a missing permission, and
-        returns what could not be tried."""
+        returns warnings: what will not work, and what could not be tried."""
         direct = "im" in self._types.split(",")
         self.api.call("auth.test")
+        notes = []
         if self.api.scopes is not None:
             wanted = SCOPES + (DIRECT_SCOPES if direct else ())
+            if "users:read.email" not in self.api.scopes:     # syncing works without it
+                notes.append("slack: without users:read.email, Slack gives no email addresses, so nobody is "
+                             "matched to their account by email. Add it to the app, or link people with "
+                             "`indexer people link`.")
+                wanted = tuple(scope for scope in wanted if scope != "users:read.email")
             if lacking := [scope for scope in wanted if scope not in self.api.scopes]:
                 raise SlackError("setup check", "missing_scope", ",".join(lacking))
         self.api.call("users.list", limit=1)
@@ -443,10 +449,10 @@ class SlackConnector:
                 if e.needed or e.stops or e.code in ("missing_scope", "ratelimited"):
                     raise
             untried.append(scope)
-        if not untried or self.api.scopes is not None:
-            return []
-        return [f"slack: {', '.join(untried)} not checked, because there was no such channel to read. Invite "
-                "the app to one and connect again to check."]
+        if untried and self.api.scopes is None:
+            notes.append(f"slack: {', '.join(untried)} not checked, because there was no such channel to "
+                         "read. Invite the app to one and connect again to check.")
+        return notes
 
     # Reading current state
 

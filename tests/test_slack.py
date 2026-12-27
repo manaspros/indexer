@@ -752,11 +752,17 @@ def test_the_setup_check_compares_the_tokens_scopes_before_the_app_is_in_any_cha
     slack.scopes = [s for s in SCOPES if s not in ("groups:history", "users:read.email")]
     with pytest.raises(SlackError) as error:
         slack.connector().check()
-    assert error.value.needed == "groups:history,users:read.email"
+    assert error.value.needed == "groups:history"
     slack.scopes = SCOPES
     assert slack.connector().check() == []
     with pytest.raises(SlackError, match="im:history"):
         slack.connector(direct_messages=True).check()
+
+
+def test_without_the_email_scope_setup_warns_of_what_will_not_work(slack):
+    slack.scopes = [s for s in SCOPES if s != "users:read.email"]
+    [note] = slack.connector().check()
+    assert "users:read.email" in note and "indexer people link" in note
 
 
 def test_the_setup_check_says_when_history_could_not_be_tried(slack):
