@@ -71,8 +71,13 @@ SLOW_CHECK = timedelta(minutes=40)          # the store hides private content an
 RETRIES_PER_SYNC = 50
 
 DOC_FOLDERS = {"doc", "docs", "documentation"}
-VENDORED = {"node_modules", "vendor", "third_party"}
+# Folders of other people's code and of build output
+VENDORED = {"node_modules", "bower_components", "vendor", "third_party", "third-party", "site-packages",
+            ".venv", "venv", "dist", "build", "target"}
 DOC_SUFFIXES = {"md", "mdx", "markdown", "rst", "txt", "adoc"}
+# Text files that configure a build, unless they are in a documentation folder
+BUILD_FILES = re.compile(r"(requirements|constraints)([-_.].*)?\.txt|cmakelists\.txt")
+DOC_RULES = 2       # raise when is_document() takes more files, so that unchanged trees are read again
 EMPTY = "empty"         # stands for the tree of a repository without commits, or without files
 NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"    # git's tree with nothing in it
 CODEOWNERS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")    # GitHub uses the first that exists
@@ -150,7 +155,7 @@ def is_document(path: str) -> bool:
     stem, _, suffix = name.rpartition(".")
     if stem == "readme" or name == "readme":
         return suffix in DOC_SUFFIXES or name == "readme"
-    return bool(DOC_FOLDERS & set(folders)) and suffix in DOC_SUFFIXES
+    return suffix in DOC_SUFFIXES and bool(DOC_FOLDERS & set(folders) or not BUILD_FILES.fullmatch(name))
 
 
 def is_markdown(path: str) -> bool:
@@ -919,6 +924,10 @@ class _Run:
 
     def _documents(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
         repo = guard.repo
+        if progress.get("rules") != DOC_RULES:
+            for name in ("tree", "docs", "pushed"):
+                progress.pop(name, None)
+            progress["rules"] = DOC_RULES
         pushed = [repo.get("pushed_at"), repo["default_branch"]]
         if pushed == progress.get("pushed") and "docs" not in progress and not progress.get("bad_docs"):
             return

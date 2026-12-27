@@ -14,6 +14,7 @@ import httpx
 import pytest
 from connector_store import MiniStore
 
+from indexer.connectors import github
 from indexer.connectors.github import (
     GitHubConnector,
     add_number,
@@ -434,9 +435,9 @@ def test_codeowners_and_document_rules():
     assert parse_codeowners("# note\n\n*.js  @a  b@c.test # why\n/x\\ y/ @b\n/none\n") == [
         {"path": "*.js", "owners": ["@a", "b@c.test"]}, {"path": "/x y/", "owners": ["@b"]},
         {"path": "/none", "owners": []}]
-    for path in ("README", "readme.rst", "pkg/README.md", "docs/a/b.md", "web/doc/x.txt"):
+    for path in ("src/a.md", "README", "readme.rst", "pkg/README.md", "docs/a/b.md", "web/doc/x.txt"):
         assert is_document(path), path
-    for path in ("src/a.md", "docs/logo.png", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
+    for path in ("docs/logo.png", "dist/readme.md", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
         assert not is_document(path), path
 
 
@@ -506,6 +507,30 @@ def test_enterprise_server_has_graphql_beside_its_rest_api(hub, base):
     store.run(c.sync(None, store.incarnation))
     assert "/api/graphql" in asked and "/api/v3/graphql" not in asked
     assert "README.md" in documents(store)
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_documents_are_found_anywhere_but_not_in_other_peoples_or_generated_folders(hub, truncate):
+    kept = {"CONTRIBUTING.md", "src/pay/notes.mdx", "src/pay/design.adoc", "a/b/c/runbook.txt", "x.rst"}
+    left_out = {f"{folder}/a.md" for folder in ("node_modules", "vendor", "third_party", "dist", "build",
+                                                "web/Build", "target", "site-packages", ".venv")}
+    hub.repos[10]["files"] = {p: p for p in kept | left_out | {"src/main.py", "requirements.txt",
+                                                              "api/requirements-dev.txt", "CMakeLists.txt"}}
+    hub.truncate = truncate
+    assert documents(synced(hub)[0]) == kept
+
+
+def test_documents_an_older_version_passed_over_are_read_on_the_next_sync(hub, monkeypatch):
+    hub.repos[10]["files"] = {"README.md": "# API", "src/notes.md": "Retry twice"}
+    with monkeypatch.context() as older:
+        older.setattr(github, "is_document", lambda path: path == "README.md")
+        store, c = synced(hub)
+    assert documents(store) == {"README.md"}
+    cursor = json.loads(store.cursor)
+    for progress in cursor["repos"].values():
+        progress.pop("rules", None)
+    store.run(c.sync(json.dumps(cursor), store.incarnation))
+    assert documents(store) == {"README.md", "src/notes.md"}
 
 
 def test_comments_nobody_sees_at_github_are_not_stored(hub):

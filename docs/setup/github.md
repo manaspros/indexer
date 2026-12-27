@@ -21,6 +21,12 @@ uv run indexer connect github --include your-org/your-repo
 
 Repeat `--include` for more repositories, or give only `your-org` for all of them. Without it, everything the token can see is indexed.
 
+## What gets indexed
+
+Issues, pull requests, reviews and comments, `CODEOWNERS`, and documentation files anywhere in the repository: `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.adoc` and READMEs, up to 1 MB each. No code.
+
+Left out: folders of other people's code or of build output (`node_modules`, `bower_components`, `vendor`, `third_party`, `third-party`, `site-packages`, `.venv`, `venv`, `dist`, `build`, `target`), and outside documentation folders also `requirements*.txt`, `constraints*.txt` and `CMakeLists.txt`.
+
 ## Who can read what
 
 - **Private and internal repositories:** the people in GitHub's collaborator list, which includes teams and organisation owners. GitHub may let more people open an internal repository than it lists. They get nothing here.
