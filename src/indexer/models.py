@@ -247,7 +247,7 @@ class SearchPage:
     hits: list[Hit]                             # already cut to offset and limit
     candidates: int                             # readable chunks ranked
     exact_matches: int | None = None            # readable chunks with every exact term; None if none asked
-    degraded: tuple[str, ...] = ()              # optional parts that were unavailable, such as "reranker"
+    degraded: tuple[str, ...] = ()              # parts that are on but failed, such as "reranker"
     exact_complete: bool = True                 # False: exact_matches is a minimum, some were not checked
 
 

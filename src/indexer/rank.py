@@ -69,8 +69,9 @@ class SearchPipeline:
     """Implements ports.Searcher.
 
     Everything returned depends only on what the scope can read. Hit.score is 1 / position in the
-    ranking, not a model's score. Dense search and reranking are optional: when one is missing or
-    fails, the rest still runs and SearchPage.degraded names it. Keyword search is not optional.
+    ranking, not a model's score. Dense search and reranking are optional: when one that is
+    switched on fails, the rest still runs and SearchPage.degraded names it. One that is off is
+    not named, because results are then complete. Keyword search is not optional.
     """
 
     def __init__(self, store: Store, lexical: ChunkIndex, dense: ExactDense | None = None,
@@ -188,10 +189,7 @@ class SearchPipeline:
     def _query_vectors(self, scope: Scope, request: SearchRequest, queries: list[str],
                        degraded: list[str]) -> list[Sequence[float]]:
         """Runs before the snapshot opens, because a hosted model can be slow."""
-        if self.dense is None:
-            degraded.append(DENSE)
-            return []
-        if not scope.containers:
+        if self.dense is None or not scope.containers:
             return []
         try:
             return [self.embedder.query(f"{query}\n{request.reason}" if request.reason else query)
@@ -224,7 +222,6 @@ class SearchPipeline:
 
     def _rerank(self, query: str, ranked: list[Chunk], degraded: list[str]) -> list[Chunk]:
         if self.reranker is None:
-            degraded.append(RERANKER)
             return ranked
         top, rest = ranked[:self.config.rerank_depth], ranked[self.config.rerank_depth:]
         if not top:

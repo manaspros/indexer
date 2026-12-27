@@ -237,6 +237,7 @@ def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_whe
 
 def test_search_goes_on_and_says_so_when_the_reranker_is_on_but_missing(company):
     before = company.found(company.ben, "retry")
+    assert "degraded" not in company.search(company.ben, "retry", Grant())
     company.app.close()
     company.config.rerank = True
     company.app = build(company.config)
@@ -258,7 +259,7 @@ def test_the_reranker_sees_only_readable_text_up_to_its_depth(company):
         company.app.close()
         company.config.rerank_depth = depth
         company.app = build(company.config, reranker=Reranker())
-        assert "reranker" not in company.search(company.ben, "retry", ALL)["degraded"]
+        assert "degraded" not in company.search(company.ben, "retry", ALL)
         assert len(seen.pop()) == expected
 
 

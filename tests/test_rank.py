@@ -186,13 +186,13 @@ def test_bad_config_is_rejected(bad):
 
 # Pipeline
 
-def test_lexical_only_names_the_missing_parts():
+def test_parts_that_are_off_are_not_called_degraded():
     store = make_store()
     page = SearchPipeline(store, FakeIndex(store, {2: 5.0, 1: 3.0})).search(scope("a"), ask())
     assert page.hits == [Hit(2, "i2", 1.0), Hit(1, "i1", 0.5)]
     assert page.candidates == 2
     assert page.exact_matches is None
-    assert page.degraded == ("dense", "reranker")
+    assert page.degraded == ()
 
 
 def test_dense_results_are_fused():
@@ -277,7 +277,7 @@ def test_partly_embedded_scope_is_named():
     store = make_store()
     dense = FakeDense(store, {1: 0.9}, waiting=True)
     page = SearchPipeline(store, FakeIndex(store, {1: 5.0}), dense).search(scope("a"), ask())
-    assert page.degraded == ("dense_incomplete", "reranker")
+    assert page.degraded == ("dense_incomplete",)
 
 
 def test_reranker_orders_the_top_and_leaves_the_rest_behind():

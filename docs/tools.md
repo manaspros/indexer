@@ -8,6 +8,6 @@
 
 Each result gives its author, assignees, dates and link, and names a newer item if a recorded or written link says it replaces this one. A replacement the agent can't read isn't mentioned. Fields with nothing to say are left out. An empty answer reads the same whether the thing is hidden or doesn't exist.
 
-A search result lists `dense` and `reranker` under `degraded` when those optional parts aren't in use. By default they are both off, and that isn't a fault.
+If semantic search or the reranker is switched on but fails, the search still answers and names the part under `degraded`. Parts that are switched off, as both are by default, aren't mentioned.
 
 All of them only read. There is no tool that writes to a source.
