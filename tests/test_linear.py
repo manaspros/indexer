@@ -11,7 +11,7 @@ import httpx
 import pytest
 from connector_store import MiniStore
 
-from indexer.connectors.http import HttpError
+from indexer.connectors.http import HttpError, RateLimited
 from indexer.connectors.linear import LinearConnector
 from indexer.models import AdminRules, Caller, Grant, Item
 from indexer.ports import Unfinished
@@ -1284,3 +1284,32 @@ def test_a_limited_list_of_people_does_not_hold_up_the_projects_check(mixed, lin
     with pytest.raises(Unfinished, match="people"):
         store.run(limited.access(sweep=False))
     assert "linear:project:p1" not in store.containers
+
+
+def test_a_limit_in_the_middle_of_an_import_does_not_start_the_list_again(ws, clock):
+    for n in range(10, 260):
+        ws.issue(f"i{n}", "eng")
+    refuse = [False]
+
+    def server(request):
+        body = json.loads(request.content)
+        if refuse[0] and body["query"].startswith("query Issues("):      # Linear sends limits as 400
+            return httpx.Response(400, json={"errors": [{"extensions": {"code": "RATELIMITED"}}]})
+        return ws(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    linear = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    store, batches = MiniStore(), linear.sync(None, lambda container: None)
+    while not any(i.startswith("linear:issue:") for i in store.items):
+        store.apply(next(batches))
+    saved = json.loads(store.cursor)["jobs"][0]["after"]
+    assert saved
+    refuse[0] = True
+    with pytest.raises(RateLimited):
+        for batch in batches:
+            store.apply(batch)
+    assert json.loads(store.cursor)["jobs"][0]["after"] == saved
+    refuse[0] = False
+    ws.calls.clear()
+    store.run(linear.sync(store.cursor, store.incarnation))
+    assert [v["after"] for name, v in ws.calls if name == "Issues"][0] == saved
+    assert len([i for i in store.items if i.startswith("linear:issue:")]) >= 250
