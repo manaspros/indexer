@@ -57,6 +57,6 @@ repositories with `--include`.
 
 ## When GitHub partly fails
 
-A repository that can't be read is skipped, retried and named by `indexer status`. If GitHub keeps refusing the
+A repository that can't be read is skipped, retried and named by `indexer status`. If GitHub limits three lists of readers in a row, the round stops there, and the next one starts with the repositories it left out. If GitHub keeps refusing the
 details of one repository while everything else works, things deleted there stay readable until it answers again,
 but only to people who can still open that repository. Anyone removed from it still loses access on time.

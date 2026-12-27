@@ -646,6 +646,58 @@ def test_one_limited_reader_list_does_not_hold_up_the_next_repository(hub):
     assert not store.can_open(ASHA, API_REPO)       # its own readers can not be confirmed
 
 
+def reader_lists_asked(hub):
+    """The repositories whose reader list was asked for, in the order first asked."""
+    return list(dict.fromkeys(p.split("/")[3] for p in hub.log if p.endswith("/collaborators")))
+
+
+def test_three_limited_reader_lists_in_a_row_end_the_round_and_the_next_starts_after_them(hub):
+    names = [f"r{n}" for n in range(1, 7)]
+    for n, name in enumerate(names, 1):
+        hub.repo(100 + n, name, True, ["asha", "cleo"])
+    store, c = synced(hub)
+    for n in range(1, 7):
+        hub.repos[100 + n]["readers"] = ["asha"]
+    hub.replies.append((r"/(api|site|r1)/collaborators", limited))      # the first three repositories
+    hub.log.clear()
+    with pytest.raises(Unfinished, match=r"5 repositories not checked.*rate limited"):
+        store.run(c.access(sweep=False))
+    assert reader_lists_asked(hub) == ["api", "site", "r1"]
+    assert store.can_open(CLEO, "github:repo:102")      # left as it was, not recorded as checked
+    for _ in range(2):      # the limited ones come last from now on, so no round passes the others by
+        hub.log.clear()
+        with pytest.raises(Unfinished, match="readers of github:repo:10"):
+            store.run(c.access(sweep=False))
+        assert reader_lists_asked(hub) == [*names[1:], "api", "site", "r1"]
+        assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(2, 7))
+
+
+def test_a_skipped_repository_that_disappears_during_the_round_is_still_removed(hub):
+    for n in range(1, 4):
+        hub.repo(100 + n, f"r{n}", True, ["asha"])
+    store, c = synced(hub)
+
+    def gone_meanwhile(request):
+        hub.repos.pop(103, None)
+        return limited(request)
+
+    hub.replies.append(("/collaborators", gone_meanwhile))
+    with pytest.raises(Unfinished):
+        store.run(c.access(sweep=False))
+    assert "github:repo:103" not in store.containers
+
+
+def test_a_source_that_refuses_everything_is_not_asked_about_every_repository(hub):
+    for n in range(1, 9):
+        hub.repo(100 + n, f"r{n}", True, ["asha"])
+    store, c = synced(hub)
+    hub.replies.append(("/collaborators", limited))
+    hub.log.clear()
+    with pytest.raises(Unfinished, match="not checked"):
+        store.run(c.access(sweep=False))
+    assert len(reader_lists_asked(hub)) == 3
+
+
 def test_unreadable_readers_hide_a_public_repository_too(hub):
     hub.replies.append(("site/collaborators", lambda r: httpx.Response(403, json={})))
     store, _ = synced(hub)

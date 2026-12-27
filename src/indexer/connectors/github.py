@@ -69,6 +69,7 @@ EXPECTED = {409, 410}   # 409: empty repository, 410: issues switched off. Nothi
 READERS_LAST = timedelta(hours=1)           # how old an access check may be for a sync to build on it
 SLOW_CHECK = timedelta(minutes=40)          # the store hides private content an hour after its check
 RETRIES_PER_SYNC = 50
+LIMITED_LISTS = 3       # this many refused reader lists in a row end a round: GitHub is refusing too much
 
 DOC_FOLDERS = {"doc", "docs", "documentation"}
 VENDORED = {"node_modules", "vendor", "third_party"}      # nothing in them is a document
@@ -216,6 +217,7 @@ class _Checked:
 @dataclass
 class _Shared:
     checked: _Checked | None = None
+    start: str | None = None    # the repository a round starts with: the first one an earlier round left out
 
 
 class GitHubConnector:
@@ -267,6 +269,8 @@ class _Run:
         self._api, self._now, self._include, self._installation = api, now, include, installation
         self._shared, self._graphql_url = shared, graphql_url
         self._failed: list[tuple[str, HttpError]] = []      # what could not be read, for the end of the run
+        self._limited = 0                   # reader lists refused by a rate limit, in a row
+        self._left_out: list[tuple[str, HttpError]] = []    # repositories a round did not get to
         self._counts: dict[str, tuple[int, datetime]] = {}  # issues and pull requests, and when we asked
         self._org_groups: dict[str, str] = {}       # organisation login to the group of its members
         self._people: dict[int, Principal] = {}     # already sent
@@ -427,8 +431,9 @@ class _Run:
         on whether the repository was public then, and another check may have seen it change since."""
         try:
             users = self._list(f"repos/{repo['full_name']}/collaborators", {"affiliation": "all"})
-            complete = True
+            complete, self._limited = True, 0
         except HttpError as e:
+            self._limited = self._limited + 1 if isinstance(e, Outlasted) else 0
             self._fail(f"readers of github:repo:{repo['id']}", e)
             users, complete = [], False
         readers = {_user(u["id"]) for u in users if (u.get("permissions") or {}).get("pull") is True}
@@ -455,8 +460,21 @@ class _Run:
             return SyncBatch(self.source, read_at, containers=[container])
 
         warned = False
-        for n, (rid, repo) in enumerate(listed.items(), 1):
-            yield settle(rid, repo)
+        order = list(listed)
+        if self._shared.start in listed:
+            first = order.index(self._shared.start)
+            order = order[first:] + order[:first]
+        self._limited = 0
+        for n, rid in enumerate(order, 1):
+            yield settle(rid, listed[rid])
+            if self._limited >= LIMITED_LISTS and n < len(order):
+                # The others keep the readers they have, and are not recorded as checked. They go first next
+                # time, so that lists which stay refused can not keep the same ones out for good.
+                self._shared.start = order[n]
+                self._left_out = [(f"{len(order) - n} repositories not checked",
+                                   RateLimited("GitHub keeps limiting requests", self._now()))]
+                self._failed += self._left_out
+                break
             if not warned and self._clock() - checked.at > SLOW_CHECK:
                 warned = True
                 log.warning("GitHub: only %d of %d repositories were checked in %s. The store hides private "
@@ -465,7 +483,8 @@ class _Run:
         read_at = self._clock()
         again = {str(r["id"]): r for r in self._repositories()}
         for rid in listed.keys() - again.keys():
-            del repos[rid], checked.readers[rid]
+            repos.pop(rid, None)
+            checked.readers.pop(rid, None)
             yield SyncBatch(self.source, read_at, deleted_containers=[f"github:repo:{rid}"])
         for rid, repo in again.items():
             if rid not in listed or _identity(repo) != _identity(listed[rid]):
@@ -563,7 +582,7 @@ class _Run:
             yield reused
         else:
             yield from self._access(repos, state)
-            self._failed.clear()        # reader lists are for access() to report
+            self._failed[:] = self._left_out    # access() reports lists; unread content is ours
         self._count(repos)
         for rid, guard in repos.items():
             progress = state["repos"].setdefault(rid, {})
