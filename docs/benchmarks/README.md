@@ -118,3 +118,12 @@ Written before the first question was asked of the newer version.
 - Differences are paired by question, with 95% intervals and the smallest difference the run could detect. If the interval includes zero, the report says "no difference shown".
 - `agent` with the ettin reranker, at 30 chunks, is compared with `agent` on the same newer version.
 - The quote fix and the depth of 30 were chosen on these same questions, so gains from them may be flattered. Only the sealed questions can confirm them.
+
+### 20 results per search
+
+Written on 27 December 2026, before the first question was asked of `bench-candidate-3`.
+
+- **Compared:** `bench-candidate-3` with the run of `bench-candidate-2`, both without a reranker. Same questions, models, judge, benchmark code and index.
+- **Main measure:** the judged score. **Second:** evidence shown. The limits sent, tool calls, tokens and cost are reported and decide nothing.
+- **First 10 questions:** they show which limits agents send. If most searches still ask for 10 or fewer, the run stops there and the product changes first. The 10 count in the result only if nothing changes after them.
+- The settings (20 results, 5 whole passages, about 600 characters for the rest) were chosen on these same questions, so a gain may be flattered. Only the sealed questions can confirm it.
