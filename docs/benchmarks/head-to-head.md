@@ -21,7 +21,7 @@ Given the same documents, questions and AI agent, whose search leads to the best
 
 Onyx's full search needs a paid model key. If it isn't run, every table says "Onyx without its language-model steps", because that version may understate Onyx.
 
-**Settings changed for the others, always in their favour:** Omni's limit on meaning-based search goes from 1 to 10 seconds, its processor and memory limits go up, and searches ask for hybrid mode. If the log shows a fallback to keyword-only search, the question is run again, up to three times. If it still happens, the answer counts as Omni's result on this laptop, and is marked.
+**Settings changed for the others, always in their favour:** Omni's limit on meaning-based search goes from 1 to 10 seconds, its processor and memory limits go up, and searches ask for hybrid mode. Its embedding service uses the processor build, because the default build needs an NVIDIA card. Its suggested model is pinned to the last version that this service can load (`e5cf08a`), because a later change to the model's settings file [stops it from starting](https://github.com/huggingface/text-embeddings-inference/issues/927). If the log shows a fallback to keyword-only search, the question is run again, up to three times. If it still happens, the answer counts as Omni's result on this laptop, and is marked.
 
 ## Data
 
