@@ -348,6 +348,8 @@ def describe_error(error: Exception) -> str:
         return str(error)
     if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
         return reason
+    if needed := getattr(error, "needed", ""):     # names of permissions, and nothing else
+        return f"{type(error).__name__}: missing permission {needed}"
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
 

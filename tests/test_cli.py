@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fixtures.slack.fake import FakeSlack
 from server_fakes import FakeSearcher, FakeStore, item
 
 from indexer import cli, config, models_local
@@ -571,3 +572,18 @@ def test_a_connection_survives_the_pause_between_two_calls():
         client.request("GET", "/")
         assert client.getresponse().read() == b""
         time.sleep(pause)
+
+
+def test_connecting_slack_names_the_permission_the_app_lacks(ready, capsys, monkeypatch):
+    fake = FakeSlack()
+    fake.channel("CPRIV", "leads", ["UBOT"], private=True)
+    fake.fail["conversations.history"] = {"error": "missing_scope", "needed": "groups:history"}
+    monkeypatch.setattr(cli, "make_connector", lambda config, source, secret: fake.connector())
+    assert ready("connect", "slack", stdin=SECRET) == 1
+    printed = capsys.readouterr()
+    assert "groups:history" in printed.err and "Nothing was saved" in printed.err
+    assert SECRET not in printed.out + printed.err
+    fake.fail.clear()
+    fake.members["CPRIV"] = []
+    assert ready("connect", "slack", stdin=SECRET) == 0
+    assert "not checked" in capsys.readouterr().out

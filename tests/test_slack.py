@@ -598,6 +598,65 @@ def test_errors_and_manifest_reveal_and_request_no_more_than_needed(slack):
     assert manifest["settings"]["socket_mode_enabled"]
 
 
+# The setup check
+
+SCOPES = ["channels:history", "channels:read", "groups:history", "groups:read", "users:read",
+          "users:read.email"]
+
+
+def missing(scope):
+    return {"error": "missing_scope", "needed": scope, "provided": "users:read"}
+
+
+@pytest.mark.parametrize("method, scope", [
+    ("users.list", "users:read"), ("users.conversations", "groups:read"),
+    ("conversations.history", "channels:history")])
+def test_the_setup_check_names_the_missing_permission(slack, method, scope):
+    slack.fail[method] = missing(scope)
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert error.value.needed == scope and scope in str(error.value) and "xoxb" not in str(error.value)
+
+
+def test_the_setup_check_reads_history_of_each_kind_of_channel_the_app_is_in(slack):
+    slack.fail["conversations.history", "CPRIV"] = missing("groups:history")
+    with pytest.raises(SlackError, match="groups:history"):
+        slack.connector().check()
+
+
+def test_the_setup_check_compares_the_tokens_scopes_before_the_app_is_in_any_channel(slack):
+    slack.members = {cid: [] for cid in slack.channels}
+    slack.scopes = [s for s in SCOPES if s not in ("groups:history", "users:read.email")]
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert error.value.needed == "groups:history,users:read.email"
+    slack.scopes = SCOPES
+    assert slack.connector().check() == []
+    with pytest.raises(SlackError, match="im:history"):
+        slack.connector(direct_messages=True).check()
+
+
+def test_the_setup_check_says_when_history_could_not_be_tried(slack):
+    assert slack.connector().check() == []
+    assert slack.calls["conversations.history"] == 2
+    slack.members = {cid: [] for cid in slack.channels}
+    [note] = slack.connector().check()
+    assert "channels:history" in note and "groups:history" in note and "not checked" in note
+
+
+def test_only_scope_names_are_taken_from_slacks_answer(slack):
+    slack.fail["users.list"] = missing("xoxb-123-secret")
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert "secret" not in str(error.value) and not error.value.needed
+
+
+def test_a_sync_reports_the_missing_permission_of_a_channel(slack):
+    slack.fail["conversations.history", "CPRIV"] = missing("groups:history")
+    mirror = Mirror()
+    assert "needs groups:history" in mirror.try_run(mirror.sync(slack.connector()))
+
+
 # An admin's exclusion follows a channel whose id changes
 
 def id_change(new="CNEW"):

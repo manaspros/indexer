@@ -27,6 +27,8 @@ uv run indexer connect slack --app-token     # asks for both tokens
 
 Leave out `--app-token` if you skipped step 5.
 
+`connect` checks the bot token's permissions and names any that are missing. If Slack doesn't list the token's permissions and the app isn't in a channel yet, it can't check reading history and says so. Invite the app, then run `connect` again. The app-level token isn't checked.
+
 ## Choose the channels
 
 The app reads only channels it's invited to. In each one, type `/invite @Context Indexer`.

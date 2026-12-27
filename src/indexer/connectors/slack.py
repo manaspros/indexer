@@ -73,6 +73,11 @@ RELIST_AFTER = timedelta(minutes=5)
 # Requests a minute, from each method's reference page. Slack's terms forbid exceeding them on purpose.
 LIMITS = {"users.list": 20, "conversations.members": 100, "users.info": 100, "conversations.history": 50,
           "conversations.replies": 50, "conversations.info": 50, "users.conversations": 50}
+# The bot's scopes, as in slack_manifest.json, and those that direct messages need on top
+SCOPES = ("channels:history", "channels:read", "groups:history", "groups:read", "users:read",
+          "users:read.email")
+DIRECT_SCOPES = ("im:history", "im:read", "mpim:history", "mpim:read")
+_SCOPE_NAMES = re.compile(r"[a-z_.]+(:[a-z_.]+)+(,[a-z_.]+(:[a-z_.]+)+)*")
 TEMPORARY = {"internal_error", "fatal_error", "service_unavailable", "request_timeout", "ratelimited",
              "fetch_members_failed", "team_added_to_org", "external_channel_migrating"}
 # These concern the whole connection, so they end a run. Any other error is about one channel or thread.
@@ -283,8 +288,10 @@ def _headline(body: str) -> str:
 # --- Web API ------------------------------------------------------------------------------------------
 
 class SlackError(RuntimeError):
-    def __init__(self, method: str, code: str):
-        super().__init__(f"Slack {method} failed: {code}")
+    def __init__(self, method: str, code: str, needed: object = ""):
+        # Only what looks like scope names: this is shown to people and written to logs.
+        self.needed = needed if isinstance(needed, str) and _SCOPE_NAMES.fullmatch(needed) else ""
+        super().__init__(f"Slack {method} failed: {code}" + (f" (needs {self.needed})" if self.needed else ""))
         self.code = code
         self.temporary = code in TEMPORARY or code.startswith(("http_5", "network"))
         self.stops = code in STOPS
@@ -295,7 +302,9 @@ FAILURES = (SlackError, *UNREADABLE)
 
 
 def _reason(error: Exception) -> str:
-    return error.code if isinstance(error, SlackError) else f"unexpected data, {type(error).__name__}"
+    if not isinstance(error, SlackError):
+        return f"unexpected data, {type(error).__name__}"
+    return f"{error.code}, needs {error.needed}" if error.needed else error.code
 
 
 def channels_importing(cursor: str | None) -> int | None:
@@ -314,6 +323,7 @@ class SlackApi:
         self._clock, self._sleep = clock, sleep
         self._lock = threading.Lock()
         self._sent: dict[str, deque[float]] = defaultdict(deque)
+        self.scopes: set[str] | None = None     # what the token may do, if Slack's answers say so
         # One Api per method, because a method that is limited must not hold up the others.
         self._apis: dict[str, Api] = defaultdict(lambda: Api(
             "https://slack.com/api/", lambda: {"Authorization": f"Bearer {token}"}, client=client,
@@ -323,14 +333,17 @@ class SlackApi:
         for attempt in range(5):
             self._wait_turn(method)
             try:
-                data = self._apis[method].post(method, data=params).json()
+                response = self._apis[method].post(method, data=params)
+                data = response.json()
             except RateLimited as e:
                 raise SlackError(method, "ratelimited") from e
             except HttpError as e:
                 raise SlackError(method, f"http_{e.status}" if e.status else "network") from e
+            if scopes := response.headers.get("x-oauth-scopes"):
+                self.scopes = {scope.strip() for scope in scopes.split(",")}
             if data.get("ok"):
                 return data
-            error = SlackError(method, data.get("error", "unknown_error"))
+            error = SlackError(method, data.get("error", "unknown_error"), data.get("needed"))
             if not error.temporary:
                 break
             if attempt < 4:
@@ -396,6 +409,37 @@ class SlackConnector:
         self._events_done: OrderedDict[str, None] = OrderedDict()
         # Channels the current sweep has yet to check -> how far down it got. Used by the sweep only.
         self._sweep: dict[str, str | None] = {}
+
+    def check(self) -> list[str]:
+        """For setup: try what the connector reads. Raises SlackError, which names a missing permission, and
+        returns what could not be tried."""
+        direct = "im" in self._types.split(",")
+        self.api.call("auth.test")
+        if self.api.scopes is not None:
+            wanted = SCOPES + (DIRECT_SCOPES if direct else ())
+            if lacking := [scope for scope in wanted if scope not in self.api.scopes]:
+                raise SlackError("setup check", "missing_scope", ",".join(lacking))
+        self.api.call("users.list", limit=1)
+        first: dict[str, str] = {}
+        for cid, channel in self._list_channels().items():
+            first.setdefault(channel_kind(channel), cid)
+        history = {"public_channel": "channels:history", "private_channel": "groups:history"}
+        if direct:
+            history |= {"direct_message": "im:history", "group_message": "mpim:history"}
+        untried = []
+        for kind, scope in history.items():
+            try:
+                if kind in first:
+                    self.api.call("conversations.history", channel=first[kind], limit=1)
+                    continue
+            except SlackError as e:
+                if e.needed or e.stops or e.code == "missing_scope":
+                    raise
+            untried.append(scope)
+        if not untried or self.api.scopes is not None:
+            return []
+        return [f"slack: {', '.join(untried)} not checked, because there was no such channel to read. Invite "
+                "the app to one and connect again to check."]
 
     # Reading current state
 
