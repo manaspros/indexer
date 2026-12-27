@@ -105,6 +105,37 @@ def test_items_carry_thread_author_time_and_canonical_url(slack):
     assert first.created_at.microsecond == 100
 
 
+def test_a_link_to_a_reply_opens_it_in_its_thread(slack):
+    root = slack.post("CPUB", "Ship on Friday?", ago=2 * DAY)
+    reply = slack.post("CPUB", "Yes", thread=root, ago=DAY)
+    shared = slack.post("CPUB", "Also seen here", thread=root, ago=DAY, subtype="thread_broadcast")
+    _, mirror = synced(slack)
+
+    def url(stamp):
+        return mirror.items[f"slack:msg:CPUB/{stamp}"].url
+
+    def plain(stamp):
+        return f"https://acme.slack.com/archives/CPUB/p{stamp.replace('.', '')}"
+    assert url(root) == plain(root)
+    assert url(reply) == f"{plain(reply)}?thread_ts={root}&cid=CPUB"
+    assert url(shared) == f"{plain(shared)}?thread_ts={root}&cid=CPUB"
+
+
+def test_a_pasted_link_to_a_reply_still_finds_it_in_the_real_store(slack, tmp_path):
+    root = slack.post("CPUB", "Ship on Friday?", ago=2 * DAY)
+    reply = slack.post("CPUB", "Yes", thread=root, ago=DAY)
+    path = f"https://acme.slack.com/archives/CPUB/p{reply.replace('.', '')}"
+    pasted = slack.post("CPUB", f"As agreed: <{path}?thread_ts={root}&amp;cid=CPUB>")
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", extract_refs=extract_refs, clock=lambda: slack.now)) as store:
+        for batch in connector.sync(None, store.incarnation, store.reply_threads):
+            store.apply(batch)
+        scope = store.resolve_scope(Caller(store.person_of("slack:user:UASHA"), Grant()))
+        found = f"slack:msg:CPUB/{reply}"
+        assert store.find(scope, [path]) == {path: [found]}
+        assert found in {link.dst for link in store.links(scope, f"slack:msg:CPUB/{pasted}")}
+
+
 def test_join_messages_and_deletion_markers_are_not_items(slack):
     slack.post("CPUB", "<@UBEN> has joined the channel", subtype="channel_join")
     root = slack.post("CPUB", "This message was deleted.", subtype="tombstone")
@@ -240,6 +271,89 @@ def test_interrupted_backfill_resumes_without_starting_over(slack):
     mirror.run(mirror.sync(slack.connector()))
     assert len(mirror.items) == 40
     assert slack.calls["conversations.history"] <= 5
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_sync_that_dies_after_the_first_history_page_leaves_no_gap(slack, applied):
+    slack.page = 4
+    posted = {f"m{n:02}" for n in range(12)}
+    for n in range(12):
+        slack.post("CPUB", f"m{n:02}", ago=timedelta(hours=n + 1))
+    mirror = Mirror()
+    for batch in mirror.sync(slack.connector()):
+        if batch.items:     # the process dies before or after the first page is stored
+            if applied:
+                mirror.apply(batch)
+            break
+        mirror.apply(batch)
+    assert len(mirror.items) == (4 if applied else 0)
+    slack.now += timedelta(minutes=20)
+    slack.post("CPUB", "while it was down", ago=timedelta(minutes=1))
+    mirror.run(mirror.sync(slack.connector()))
+    assert set(mirror.bodies()) == posted | {"while it was down"}
+
+
+@pytest.mark.parametrize("answered_before", [False, True])
+def test_a_new_reply_to_a_thread_a_month_old_arrives_within_a_day(slack, answered_before):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    if answered_before:
+        slack.post("CPUB", "early", thread=root, ago=29 * DAY)
+    for n in range(6):
+        slack.post("CPUB", f"later {n}", ago=(n + 3) * DAY)
+    slack.page = 3
+    _, mirror = synced(slack)
+    slack.now += timedelta(hours=1)
+    slack.post("CPUB", "a month later", thread=root, ago=timedelta(minutes=1))
+    resync(slack, mirror, after=timedelta(hours=24))
+    assert "a month later" in mirror.bodies()
+
+
+def test_a_reply_event_for_a_thread_a_month_old_is_stored_at_once(slack):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    connector, mirror = synced(slack)
+    reply = slack.post("CPUB", "a month later", thread=root, ago=timedelta(0))
+    mirror.run(connector.on_event(event({"channel": "CPUB"} | slack.messages["CPUB"][reply], at=reply)))
+    item = mirror.items[f"slack:msg:CPUB/{reply}"]
+    assert item.thread_id == f"slack:msg:CPUB/{root}"
+
+
+def long_thread(slack, replies=7):
+    root = slack.post("CPUB", "root", ago=30 * DAY)
+    for n in range(replies):
+        slack.post("CPUB", f"r{n}", thread=root, ago=(29 - n) * DAY)
+    return root
+
+
+def test_every_page_of_thread_replies_is_read_again_after_an_interruption(slack):
+    long_thread(slack)
+    slack.page = 2
+    mirror = Mirror()
+    for batch in mirror.sync(slack.connector()):
+        if batch.items:
+            break
+        mirror.apply(batch)
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == sorted(["root", *(f"r{n}" for n in range(7))])
+    slack.post("CPUB", "new", thread=next(iter(slack.messages["CPUB"])), ago=timedelta(minutes=1))
+    resync(slack, mirror)
+    assert "new" in mirror.bodies() and len(mirror.items) == 9
+
+
+def test_a_thread_whose_second_page_fails_loses_nothing_and_is_retried(slack):
+    root = long_thread(slack)
+    slack.page = 2
+    _, mirror = synced(slack)
+    before, whole = mirror.bodies(), slack.conversations_replies
+    slack.post("CPUB", "new", thread=root, ago=timedelta(minutes=1))
+    slack.conversations_replies = lambda p: ({"ok": False, "error": "fatal_error"} if p.get("cursor")
+                                             else whole(p))
+    slack.now += timedelta(hours=25)
+    assert "CPUB" in mirror.try_run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == before
+    slack.conversations_replies = whole
+    slack.now += timedelta(hours=1)
+    mirror.run(mirror.sync(slack.connector()))
+    assert mirror.bodies() == sorted([*before, "new"])
 
 
 def test_a_budget_ends_a_long_backfill_and_the_next_call_continues(slack):
@@ -381,6 +495,69 @@ def test_rate_limits_are_respected(slack):
     _, mirror = synced(slack, budget=timedelta(hours=1))
     assert len(mirror.items) == 60
     assert slack.waited >= 60       # 50 a minute, plus Slack's own 30 seconds
+
+
+def test_a_limit_that_outlasts_the_tries_is_called_one_and_the_others_are_still_read(slack):
+    slack.post("CPUB", "a")
+    slack.post("CPRIV", "b")
+    slack.limit_always = {("conversations.history", "CPRIV")}
+    mirror = Mirror()
+    failure = mirror.try_run(mirror.sync(slack.connector()))
+    assert "CPRIV (rate limited)" in failure and "network" not in failure
+    assert mirror.bodies() == ["a"]
+    assert slack.calls["conversations.history"] == 5 + 1        # one request's tries, and the other channel
+    assert slack.calls["auth.test"] == 1                        # nothing asks whether Slack is down
+
+
+def test_one_limited_member_list_does_not_hold_up_the_next_channels(slack):
+    slack.channel("CTWO", "two", ["UBOT", "UASHA"], private=True)
+    connector, mirror = synced(slack)
+    slack.members["CTWO"].remove("UASHA")
+    slack.limit_always = {("conversations.members", "CPRIV")}
+    slack.now += timedelta(minutes=16)
+    failure = mirror.try_run(connector.access(sweep=False))
+    assert "the members of CPRIV (rate limited)" in failure
+    assert mirror.readers("CTWO") == set() and mirror.readers("CPRIV") == set()
+
+
+def test_a_long_wait_ends_the_run_but_the_next_one_still_reads_the_accounts(slack, tmp_path):
+    slack.post("CPUB", "public text")
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", clock=lambda: slack.now)) as store:
+        scheduler = Scheduler(tmp_path / "s.db", store, {"slack": lambda: connector},
+                              clock=lambda: slack.now, jitter=lambda: 0)
+        scheduler.run_due(("access", "content"))
+        person = store.person_of("slack:user:UASHA")
+        slack.now += timedelta(minutes=16)
+        slack.retry_after, slack.limit_always = 14400, {"conversations.members"}
+        scheduler.run_due(("access",))
+        slack.users["UASHA"] |= {"deleted": True, "updated": 9}
+        slack.now += timedelta(minutes=15)
+        scheduler.run_due(("access",))
+        assert "slack:channel:CPUB" not in store.resolve_scope(Caller(person, Grant(private=True))).containers
+
+
+def test_a_long_wait_on_replies_does_not_delay_removing_a_deleted_message(slack, tmp_path):
+    gone = slack.post("CPUB", "to be deleted", ago=timedelta(hours=5))
+    root = slack.post("CPRIV", "root", ago=timedelta(hours=3))
+    slack.post("CPRIV", "reply", thread=root, ago=timedelta(minutes=10))
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", clock=lambda: slack.now)) as store:
+        scheduler = Scheduler(tmp_path / "s.db", store, {"slack": lambda: connector},
+                              clock=lambda: slack.now, jitter=lambda: 0)
+        scheduler.run_due(("access", "content"))
+        person = store.person_of("slack:user:UASHA")
+        slack.retry_after, slack.limit_always = 14400, {"conversations.replies"}
+        asked = slack.calls["conversations.replies"]
+        slack.now += timedelta(minutes=16)
+        scheduler.run_due(("access", "content"))
+        del slack.messages["CPUB"][gone]
+        for _ in range(8):
+            slack.now += timedelta(minutes=15)
+            scheduler.run_due(("access", "content"))
+        scope = store.resolve_scope(Caller(person, Grant(private=True)))
+        assert not store.items(scope, [f"slack:msg:CPUB/{gone}"])
+        assert slack.calls["conversations.replies"] == asked + 1    # nothing is sent while Slack says wait
 
 
 def test_waiting_for_our_own_pace_does_not_block_other_threads(slack):
@@ -565,6 +742,77 @@ def test_errors_and_manifest_reveal_and_request_no_more_than_needed(slack):
         "channels:read", "channels:history", "groups:read", "groups:history", "users:read",
         "users:read.email"}
     assert manifest["settings"]["socket_mode_enabled"]
+
+
+# The setup check
+
+SCOPES = ["channels:history", "channels:read", "groups:history", "groups:read", "users:read",
+          "users:read.email"]
+
+
+def missing(scope):
+    return {"error": "missing_scope", "needed": scope, "provided": "users:read"}
+
+
+@pytest.mark.parametrize("method, scope", [
+    ("users.list", "users:read"), ("users.conversations", "groups:read"),
+    ("conversations.history", "channels:history")])
+def test_the_setup_check_names_the_missing_permission(slack, method, scope):
+    slack.fail[method] = missing(scope)
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert error.value.needed == scope and scope in str(error.value) and "xoxb" not in str(error.value)
+
+
+def test_the_setup_check_reads_history_of_each_kind_of_channel_the_app_is_in(slack):
+    slack.fail["conversations.history", "CPRIV"] = missing("groups:history")
+    with pytest.raises(SlackError, match="groups:history"):
+        slack.connector().check()
+
+
+def test_the_setup_check_compares_the_tokens_scopes_before_the_app_is_in_any_channel(slack):
+    slack.members = {cid: [] for cid in slack.channels}
+    slack.scopes = [s for s in SCOPES if s not in ("groups:history", "users:read.email")]
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert error.value.needed == "groups:history"
+    slack.scopes = SCOPES
+    assert slack.connector().check() == []
+    with pytest.raises(SlackError, match="im:history"):
+        slack.connector(direct_messages=True).check()
+
+
+def test_without_the_email_scope_setup_warns_of_what_will_not_work(slack):
+    slack.scopes = [s for s in SCOPES if s != "users:read.email"]
+    [note] = slack.connector().check()
+    assert "users:read.email" in note and "indexer people link" in note
+
+
+def test_the_setup_check_says_when_history_could_not_be_tried(slack):
+    assert slack.connector().check() == []
+    assert slack.calls["conversations.history"] == 2
+    slack.members = {cid: [] for cid in slack.channels}
+    [note] = slack.connector().check()
+    assert "channels:history" in note and "groups:history" in note and "not checked" in note
+
+
+def test_a_history_read_that_fails_is_not_reported_as_a_missing_channel(slack):
+    slack.fail["conversations.history", "CPRIV"] = "fatal_error"
+    [note] = slack.connector().check()
+    assert "groups:history not checked" in note and "could not be read" in note
+
+
+def test_only_scope_names_are_taken_from_slacks_answer(slack):
+    slack.fail["users.list"] = missing("xoxb-123-secret")
+    with pytest.raises(SlackError) as error:
+        slack.connector().check()
+    assert "secret" not in str(error.value) and not error.value.needed
+
+
+def test_a_sync_reports_the_missing_permission_of_a_channel(slack):
+    slack.fail["conversations.history", "CPRIV"] = missing("groups:history")
+    mirror = Mirror()
+    assert "needs groups:history" in mirror.try_run(mirror.sync(slack.connector()))
 
 
 # An admin's exclusion follows a channel whose id changes

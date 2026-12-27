@@ -1267,3 +1267,73 @@ def test_text_cut_on_doubt_says_so(ws, linear):
     s = full(linear)
     assert s.items[iid("i3")].properties["truncated"] is True
     assert "truncated" not in s.items[iid("i1")].properties
+
+
+def test_a_limited_list_of_people_does_not_hold_up_the_projects_check(mixed, linear, clock):
+    store = MiniStore().run(linear.sync(None, lambda container: None))
+    assert "linear:project:p1" in store.containers
+    del mixed.projects["p1"]
+    clock.later(30)
+
+    def server(request):
+        if json.loads(request.content)["query"].startswith("query Users("):
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return mixed(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    limited = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    with pytest.raises(Unfinished, match="people"):
+        store.run(limited.access(sweep=False))
+    assert "linear:project:p1" not in store.containers
+
+
+def test_a_limit_in_the_middle_of_an_import_does_not_start_the_list_again(ws, clock):
+    for n in range(10, 260):
+        ws.issue(f"i{n}", "eng")
+    refuse = [False]
+
+    def server(request):
+        body = json.loads(request.content)
+        if refuse[0] and body["query"].startswith("query Issues("):      # Linear sends limits as 400
+            return httpx.Response(400, json={"errors": [{"extensions": {"code": "RATELIMITED"}}]})
+        return ws(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    linear = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    store, batches = MiniStore(), linear.sync(None, lambda container: None)
+    while not any(i.startswith("linear:issue:") for i in store.items):
+        store.apply(next(batches))
+    saved = json.loads(store.cursor)["jobs"][0]["after"]
+    assert saved
+    refuse[0] = True
+    with pytest.raises(Unfinished, match=r"issues \(rate limited\)"):
+        for batch in batches:
+            store.apply(batch)
+    # The list waits at its page, and the lists behind it were read.
+    assert [job["after"] for job in json.loads(store.cursor)["failed"]] == [saved]
+    assert {"Updates", "Documents"} <= {name for name, _ in ws.calls}
+    refuse[0] = False
+    ws.calls.clear()
+    store.run(linear.sync(store.cursor, store.incarnation))
+    assert [v["after"] for name, v in ws.calls if name == "Issues"][0] == saved
+    assert len([i for i in store.items if i.startswith("linear:issue:")]) >= 250
+
+
+def test_a_limit_that_outlasts_the_tries_on_a_list_of_changes_reads_it_in_parts(ws, clock):
+    for n in range(10, 40):
+        ws.issue(f"i{n}", "eng")
+    store = MiniStore().run(connect(ws, clock).sync(None, lambda container: None))
+    clock.later(30)
+    for n in range(10, 40):
+        ws.issue(f"i{n}", "eng", title="new title")
+    ws.issue("i10", "sec")
+    left = [6]      # one request's tries
+
+    def server(request):
+        if left[0] and json.loads(request.content)["query"].startswith("query Issues("):
+            left[0] -= 1
+            return httpx.Response(400, json={"errors": [{"extensions": {"code": "RATELIMITED"}}]})
+        return ws(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    linear = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    store.run(linear.sync(store.cursor, store.incarnation))
+    assert store.items["linear:issue:i10"].container_id == "linear:team:sec"
+    assert sum(i.title.endswith("new title") for i in store.items.values()) == 29

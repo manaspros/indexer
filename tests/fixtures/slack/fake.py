@@ -38,8 +38,11 @@ class FakeSlack:
         self.log = []
         self.fail = {}              # method, (method, channel) or (method, channel, ts) -> error code
         self.limit_once = set()     # methods that answer 429 one time
+        self.limit_always = set()   # methods, or (method, channel), that answer 429 every time
+        self.retry_after = 30
         self.page = 200
         self.sockets = []
+        self.scopes = None          # the token's scopes, sent with every answer when set
 
     # Workspace
 
@@ -70,19 +73,21 @@ class FakeSlack:
         p = dict(parse_qsl(request.content.decode()))
         self.calls[method] += 1
         self.log.append((method, p))
-        if method in self.limit_once:
-            self.limit_once.discard(method)
-            return httpx.Response(429, headers={"Retry-After": "30"})
         cid = p.get("channel")
+        if self.limit_once & {method} or self.limit_always & {method, (method, cid)}:
+            self.limit_once.discard(method)
+            return httpx.Response(429, headers={"Retry-After": str(self.retry_after)})
         if error := (self.fail.get((method, cid, p.get("ts"))) or self.fail.get((method, cid))
                      or self.fail.get(method)):
-            return httpx.Response(200, json={"ok": False, "error": error})
+            answer = error if isinstance(error, dict) else {"error": error}
+            return httpx.Response(200, json={"ok": False} | answer)
         expected = "xapp" if method == "apps.connections.open" else "xoxb"
         assert request.headers["Authorization"] == f"Bearer {expected}"
         if cid and cid not in self.channels:
             return httpx.Response(200, json={"ok": False, "error": "channel_not_found"})
         body = getattr(self, method.replace(".", "_"))(p)
-        return httpx.Response(200, json={"ok": True} | json.loads(json.dumps(body)))
+        headers = {} if self.scopes is None else {"x-oauth-scopes": ",".join(self.scopes)}
+        return httpx.Response(200, json={"ok": True} | json.loads(json.dumps(body)), headers=headers)
 
     def _paged(self, key, rows, p):
         start, size = int(p.get("cursor") or 0), min(int(p.get("limit", 100)), self.page)

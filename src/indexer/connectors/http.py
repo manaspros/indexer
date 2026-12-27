@@ -35,8 +35,21 @@ class RateLimited(HttpError):
         self.retry_at = retry_at
 
 
+class Outlasted(RateLimited):
+    """The limit outlasted the tries. Unlike a long wait it fails this request only: the next may pass, so a
+    caller that keeps readers current goes on with the other lists."""
+
+
+def ends_the_read(error: HttpError) -> bool:
+    """Whether asking for less cannot help: the token is refused, or the wait is too long for this caller. A
+    limit that only outlasted the tries lets a smaller request through often enough."""
+    return error.status == 401 or isinstance(error, RateLimited) and not isinstance(error, Outlasted)
+
+
 def code(error: HttpError) -> str:
     """What may be shown of an error: its status. Its message can hold the names of private things."""
+    if isinstance(error, RateLimited):
+        return " (rate limited)"
     return f" ({error.status})" if error.status and error.status != 200 else ""
 
 
@@ -171,7 +184,7 @@ class Api:
         try:
             return read(records), []
         except HttpError as e:
-            if isinstance(e, RateLimited) or e.status == 401:
+            if ends_the_read(e):
                 raise
             alive(e)
             error = e
@@ -182,7 +195,7 @@ class Api:
                 try:
                     found.update(read(half))
                 except HttpError as e:
-                    if isinstance(e, RateLimited) or e.status == 401:
+                    if ends_the_read(e):
                         raise
                     if len(half) == 1:
                         bad.extend(half)
@@ -214,8 +227,10 @@ class Api:
         if params:
             url = url.copy_merge_params({k: v for k, v in params.items() if v is not None})
         what = f"{method} {url.path}"
+        refused: int | None = None      # the status, if the last answer was a rate limit
         for attempt in range(self.tries):
             self._wait_until(self._not_before, what)
+            refused = None
             tag = etags.tag(str(url)) if etags else None
             ask = {"If-None-Match": tag} if tag else {}
             try:
@@ -232,6 +247,7 @@ class Api:
             limited = self.limited(response)
             self._note_budget(response, limited, attempt)
             if limited:
+                refused = response.status_code
                 continue
             if response.status_code >= 500 and attempt + 1 < self.tries:
                 self.sleep(2.0 ** attempt)
@@ -245,6 +261,9 @@ class Api:
                     etags.keep(str(url), response)
                 return response
             raise HttpError(f"{what}: HTTP {response.status_code}", response.status_code, response.text)
+        if refused is not None:
+            raise Outlasted(f"{what}: rate limited, gave up after {self.tries} tries",
+                              max(self._not_before, self.now()), refused)
         raise HttpError(f"{what}: gave up after {self.tries} tries")
 
     def _note_budget(self, response: httpx.Response, limited: bool, attempt: int) -> None:

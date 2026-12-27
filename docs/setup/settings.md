@@ -20,7 +20,7 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `long_passages` | `5` | How many of the first search results show their whole passage |
 | `short_passage_chars` | `600` | About how much text the other results show, around the best match. At least 100 |
 | `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
-| `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. GitHub Enterprise Server is untested |
+| `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. For GitHub Enterprise Server give `https://HOST/api/v3`; GraphQL is then asked at `https://HOST/api/graphql`. Never tried on a live server |
 | `slack_direct_messages` | `false` | Index direct messages too |
 | `server_id` | random | Ties agent tokens to this server. Changing it cancels every token |
 | `[sources]` | | Which sources are connected |

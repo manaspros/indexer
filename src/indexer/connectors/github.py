@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 import time
 from bisect import bisect_right
@@ -47,11 +48,12 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from ..models import Acl, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, Etags, HttpError, RateLimited, code, default_limited, unfinished
+from .http import Api, Etags, HttpError, Outlasted, RateLimited, code, default_limited, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -68,11 +70,18 @@ EXPECTED = {409, 410}   # 409: empty repository, 410: issues switched off. Nothi
 READERS_LAST = timedelta(hours=1)           # how old an access check may be for a sync to build on it
 SLOW_CHECK = timedelta(minutes=40)          # the store hides private content an hour after its check
 RETRIES_PER_SYNC = 50
+LIMITED_LISTS = 3       # this many refused reader lists in a row end a round: GitHub is refusing too much
 
 DOC_FOLDERS = {"doc", "docs", "documentation"}
-VENDORED = {"node_modules", "vendor", "third_party"}
+VENDORED = {"node_modules", "vendor", "third_party"}      # nothing in them is a document
+# Where only READMEs and documentation folders are read: more of other people's code, and build output
+GENERATED = {"bower_components", "third-party", "site-packages", ".venv", "venv", "dist", "build", "target"}
 DOC_SUFFIXES = {"md", "mdx", "markdown", "rst", "txt", "adoc"}
-EMPTY = "empty"         # stands for the tree of a repository without commits
+# Text files that configure a build, unless they are in a documentation folder
+BUILD_FILES = re.compile(r"(requirements|constraints)([-_.].*)?\.txt|cmakelists\.txt")
+DOC_RULES = 2       # raise when is_document() takes more files, so that unchanged trees are read again
+EMPTY = "empty"         # stands for the tree of a repository without commits, or without files
+NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"    # git's tree with nothing in it
 CODEOWNERS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")    # GitHub uses the first that exists
 
 NODES = """query Details($ids: [ID!]!) { nodes(ids: $ids) { __typename
@@ -148,7 +157,9 @@ def is_document(path: str) -> bool:
     stem, _, suffix = name.rpartition(".")
     if stem == "readme" or name == "readme":
         return suffix in DOC_SUFFIXES or name == "readme"
-    return bool(DOC_FOLDERS & set(folders)) and suffix in DOC_SUFFIXES
+    if suffix not in DOC_SUFFIXES:
+        return False
+    return bool(DOC_FOLDERS & set(folders)) or not (GENERATED & set(folders) or BUILD_FILES.fullmatch(name))
 
 
 def is_markdown(path: str) -> bool:
@@ -220,6 +231,9 @@ class GitHubConnector:
         self._include = {x.lower() for x in include}
         self._now = now
         client = client or httpx.Client(timeout=30)
+        # Enterprise Server has REST under /api/v3 and GraphQL beside it, at /api/graphql.
+        rest = base_url.rstrip("/")
+        self._graphql_url = rest.removesuffix("v3") + "graphql" if rest.endswith("/api/v3") else "graphql"
 
         self._shared, etags = _Shared(), Etags()
 
@@ -235,7 +249,8 @@ class GitHubConnector:
                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "indexer"}
 
     def _run(self, api: Api) -> _Run:
-        return _Run(api, self._now, self._include, self._token().startswith("ghs_"), self._shared)
+        return _Run(api, self._now, self._include, self._token().startswith("ghs_"), self._shared,
+                    self._graphql_url)
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
              reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
@@ -250,10 +265,12 @@ class _Run:
     source = GitHubConnector.source
 
     def __init__(self, api: Api, now: Callable[[], float], include: set[str], installation: bool,
-                 shared: _Shared) -> None:
+                 shared: _Shared, graphql_url: str) -> None:
         self._api, self._now, self._include, self._installation = api, now, include, installation
-        self._shared = shared
+        self._shared, self._graphql_url = shared, graphql_url
         self._failed: list[tuple[str, HttpError]] = []      # what could not be read, for the end of the run
+        self._limited = 0                   # reader lists refused by a rate limit, in a row
+        self._left_out: list[tuple[str, HttpError]] = []    # repositories a round did not get to
         self._counts: dict[str, tuple[int, datetime]] = {}  # issues and pull requests, and when we asked
         self._org_groups: dict[str, str] = {}       # organisation login to the group of its members
         self._people: dict[int, Principal] = {}     # already sent
@@ -263,7 +280,7 @@ class _Run:
 
     def _fail(self, what: str, error: HttpError) -> None:
         """Note it and carry on, unless every other request would fail as well."""
-        if isinstance(error, RateLimited) or error.status == 401:
+        if error.status == 401 or isinstance(error, RateLimited) and not isinstance(error, Outlasted):
             raise error
         if error.status is None or error.status >= 500:
             self._alive(error)
@@ -290,7 +307,7 @@ class _Run:
         return datetime.fromtimestamp(self._now(), UTC)
 
     def _graphql(self, query: str, variables: dict[str, Any], tolerate: Collection[str] = ()) -> dict:
-        reply = self._api.post("graphql", {"query": query, "variables": variables}).json()
+        reply = self._api.post(self._graphql_url, {"query": query, "variables": variables}).json()
         kinds = {e.get("type", "unknown") for e in reply.get("errors") or ()}
         if kinds - set(tolerate) or reply.get("data") is None:
             raise GraphQLError(f"GraphQL failed: {', '.join(sorted(kinds)) or 'no data'}")
@@ -414,8 +431,9 @@ class _Run:
         on whether the repository was public then, and another check may have seen it change since."""
         try:
             users = self._list(f"repos/{repo['full_name']}/collaborators", {"affiliation": "all"})
-            complete = True
+            complete, self._limited = True, 0
         except HttpError as e:
+            self._limited = self._limited + 1 if isinstance(e, Outlasted) else 0
             self._fail(f"readers of github:repo:{repo['id']}", e)
             users, complete = [], False
         readers = {_user(u["id"]) for u in users if (u.get("permissions") or {}).get("pull") is True}
@@ -442,8 +460,18 @@ class _Run:
             return SyncBatch(self.source, read_at, containers=[container])
 
         warned = False
-        for n, (rid, repo) in enumerate(listed.items(), 1):
-            yield settle(rid, repo)
+        # In random order, so that lists which stay limited can not keep the same repositories out for good,
+        # not even if the process restarts often.
+        order = random.sample(list(listed), len(listed))
+        self._limited = 0
+        for n, rid in enumerate(order, 1):
+            yield settle(rid, listed[rid])
+            if self._limited >= LIMITED_LISTS and n < len(order):
+                # The others keep the readers they have, and are not recorded as checked.
+                self._left_out = [(f"{len(order) - n} repositories not checked",
+                                   RateLimited("GitHub keeps limiting requests", self._now()))]
+                self._failed += self._left_out
+                break
             if not warned and self._clock() - checked.at > SLOW_CHECK:
                 warned = True
                 log.warning("GitHub: only %d of %d repositories were checked in %s. The store hides private "
@@ -452,7 +480,8 @@ class _Run:
         read_at = self._clock()
         again = {str(r["id"]): r for r in self._repositories()}
         for rid in listed.keys() - again.keys():
-            del repos[rid], checked.readers[rid]
+            repos.pop(rid, None)
+            checked.readers.pop(rid, None)
             yield SyncBatch(self.source, read_at, deleted_containers=[f"github:repo:{rid}"])
         for rid, repo in again.items():
             if rid not in listed or _identity(repo) != _identity(listed[rid]):
@@ -550,7 +579,7 @@ class _Run:
             yield reused
         else:
             yield from self._access(repos, state)
-            self._failed.clear()        # reader lists are for access() to report
+            self._failed[:] = self._left_out    # access() reports lists; unread content is ours
         self._count(repos)
         for rid, guard in repos.items():
             progress = state["repos"].setdefault(rid, {})
@@ -888,6 +917,18 @@ class _Run:
         owners = next((p for p in CODEOWNERS if p in files), None)
         return {p: h for p, h in files.items() if is_document(p) or p == owners}, sha
 
+    def _no_files(self, repo: dict) -> bool:
+        """GitHub answers 404 for the tree of a branch whose commits left no file. Only the branch naming
+        git's empty tree proves that this is why."""
+        branch = quote(repo["default_branch"])
+        try:
+            found = self._api.get(f"repos/{repo['full_name']}/branches/{branch}").json()
+        except RateLimited:
+            raise
+        except HttpError:
+            return False
+        return found["commit"]["commit"]["tree"]["sha"] == NO_FILES
+
     def _old_tree(self, repo: dict, sha: str | None) -> dict[str, str] | None:
         """None if it is gone, as after a force push."""
         if sha == EMPTY:
@@ -895,12 +936,16 @@ class _Run:
         try:
             return self._tree(repo, sha)[0] if sha else None
         except HttpError as e:
-            if e.status not in UNAVAILABLE | {422}:
+            if isinstance(e, RateLimited) or e.status not in UNAVAILABLE | {422}:
                 raise
             return None
 
     def _documents(self, guard: _Guard, progress: dict) -> Iterator[SyncBatch]:
         repo = guard.repo
+        if progress.get("rules") != DOC_RULES:
+            for name in ("tree", "docs", "pushed"):
+                progress.pop(name, None)
+            progress["rules"] = DOC_RULES
         pushed = [repo.get("pushed_at"), repo["default_branch"]]
         if pushed == progress.get("pushed") and "docs" not in progress and not progress.get("bad_docs"):
             return
@@ -920,7 +965,8 @@ class _Run:
             try:
                 files, run["tree"] = self._tree(repo, repo["default_branch"])
             except HttpError as e:
-                if e.status != 409:
+                gone = isinstance(e, Closed) and e.status == 404
+                if e.status != 409 and not (gone and self._no_files(repo)):
                     raise
                 files, run["tree"] = {}, EMPTY
         # Every batch carries the time this tree was current, however long ago the run began.

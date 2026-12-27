@@ -5,15 +5,18 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import random
 import re
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from connector_store import MiniStore
 
+from indexer.connectors import github
 from indexer.connectors.github import (
     GitHubConnector,
     add_number,
@@ -311,6 +314,12 @@ ASHA, BEN, OLU, CLEO, OUTSIDER = (f"github:user:{i}" for i in range(1, 6))
 API_REPO, SITE = "github:repo:10", "github:repo:20"
 
 
+@pytest.fixture(autouse=True)
+def rounds_in_listed_order(monkeypatch):
+    """Rounds check the repositories in random order. Tests need to know which comes first."""
+    monkeypatch.setattr(github, "random", SimpleNamespace(sample=lambda ids, k: list(ids)), raising=False)
+
+
 @pytest.fixture
 def hub() -> GitHub:
     """acme/api is private to Asha and the contractor Cleo. acme/site is public."""
@@ -434,10 +443,125 @@ def test_codeowners_and_document_rules():
     assert parse_codeowners("# note\n\n*.js  @a  b@c.test # why\n/x\\ y/ @b\n/none\n") == [
         {"path": "*.js", "owners": ["@a", "b@c.test"]}, {"path": "/x y/", "owners": ["@b"]},
         {"path": "/none", "owners": []}]
-    for path in ("README", "readme.rst", "pkg/README.md", "docs/a/b.md", "web/doc/x.txt"):
+    for path in ("src/a.md", "README", "readme.rst", "pkg/README.md", "dist/readme.md",
+                 "docs/build/a.md", "docs/a/b.md", "web/doc/x.txt"):
         assert is_document(path), path
-    for path in ("src/a.md", "docs/logo.png", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
+    for path in ("docs/logo.png", "dist/notes.md", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
         assert not is_document(path), path
+
+
+def commits_without_files(hub, tree="4b825dc642cb6eb9a060e54bf8d69288fbee4904"):
+    """What GitHub answers for a repository whose commits left no file: no tree, but a branch."""
+    def missing(request):
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    def branch(request):
+        if tree is None:
+            return missing(request)
+        return httpx.Response(200, json={"name": "main", "commit": {"commit": {"tree": {"sha": tree}}}})
+
+    hub.replies += [("api/git/trees/", missing), ("api/branches/main$", branch)]
+    hub.repos[10]["files"] = {}
+
+
+def documents(store, repo=API_REPO):
+    return {i.properties["path"] for i in store.items.values()
+            if i.kind == "document" and i.container_id == repo}
+
+
+def test_a_repository_with_commits_but_no_files_syncs_and_drops_its_documents(hub):
+    store, c = synced(hub)
+    assert documents(store)
+    hub.tick()
+    commits_without_files(hub)
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert not documents(store) and documents(synced(hub)[0]) == set()
+    hub.tick(600)
+    store.run(c.sync(store.cursor, store.incarnation))
+    hub.log.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert not any("trees" in p for p in hub.log)
+
+
+@pytest.mark.parametrize("tree", ["0" * 40, None])      # a branch with files, and no branch at all
+def test_a_missing_tree_is_otherwise_a_failure_that_keeps_no_unconfirmed_documents(hub, tree):
+    store, c = synced(hub)
+    hub.tick()
+    commits_without_files(hub, tree)
+    with pytest.raises(Unfinished, match="404"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert not documents(store) and "tree" not in json.loads(store.cursor)["repos"]["10"]
+    hub.replies.clear()
+    hub.repos[10]["files"] = {"README.md": "# API"}
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert documents(store) == {"README.md"}
+
+
+def test_a_limit_while_the_branch_is_read_deletes_no_documents(hub):
+    store, c = synced(hub)
+    before = documents(store)
+    hub.tick()
+    commits_without_files(hub)
+    hub.replies.insert(0, ("api/branches/main$", lambda request: httpx.Response(
+        429, headers={"retry-after": "30"}, json={})))
+    with pytest.raises(Unfinished, match=r"documents of github:repo:10 \(rate limited\)"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert documents(store) == before
+
+
+@pytest.mark.parametrize("base", ["https://ghe.acme.test/api/v3", "https://ghe.acme.test/api/v3/"])
+def test_enterprise_server_has_graphql_beside_its_rest_api(hub, base):
+    asked = []
+
+    def enterprise(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        asked.append(path)
+        if path != "/api/graphql" and not path.startswith("/api/v3/"):
+            return httpx.Response(404, json={})
+        plain = "/graphql" if path == "/api/graphql" else path.removeprefix("/api/v3")
+        return hub.handle(httpx.Request(request.method, request.url.copy_with(path=plain),
+                                        headers=request.headers, content=request.content))
+
+    c = GitHubConnector(hub.token, httpx.Client(transport=httpx.MockTransport(enterprise)),
+                        base_url=base, now=lambda: hub.time, sleep=hub.sleep)
+    store = MiniStore()
+    store.run(c.sync(None, store.incarnation))
+    assert "/api/graphql" in asked and "/api/v3/graphql" not in asked
+    assert "README.md" in documents(store)
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_documents_are_found_anywhere_but_not_in_other_peoples_or_generated_folders(hub, truncate):
+    kept = {"CONTRIBUTING.md", "src/pay/notes.mdx", "src/pay/design.adoc", "a/b/c/runbook.txt", "x.rst"}
+    left_out = {f"{folder}/a.md" for folder in ("node_modules", "vendor", "third_party", "dist", "build",
+                                                "web/Build", "target", "site-packages", ".venv")}
+    hub.repos[10]["files"] = {p: p for p in kept | left_out | {"src/main.py", "requirements.txt",
+                                                              "api/requirements-dev.txt", "CMakeLists.txt"}}
+    hub.truncate = truncate
+    assert documents(synced(hub)[0]) == kept
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_no_folder_rule_drops_what_was_indexed_before(hub, truncate):
+    paths = ("docs/build/deploy.md", "docs/target/x.md", "docs/dist/a.md", "docs/venv/setup.txt",
+             "build/README.md", "target/docs/y.rst", "dist/readme", "site-packages/pkg/README.md")
+    kept = {folder + path for folder in ("", "packages/") for path in paths}
+    hub.repos[10]["files"] = {p: p for p in kept}
+    hub.truncate = truncate
+    assert documents(synced(hub)[0]) == kept
+
+
+def test_documents_an_older_version_passed_over_are_read_on_the_next_sync(hub, monkeypatch):
+    hub.repos[10]["files"] = {"README.md": "# API", "src/notes.md": "Retry twice"}
+    with monkeypatch.context() as older:
+        older.setattr(github, "is_document", lambda path: path == "README.md")
+        store, c = synced(hub)
+    assert documents(store) == {"README.md"}
+    cursor = json.loads(store.cursor)
+    for progress in cursor["repos"].values():
+        progress.pop("rules", None)
+    store.run(c.sync(json.dumps(cursor), store.incarnation))
+    assert documents(store) == {"README.md", "src/notes.md"}
 
 
 def test_comments_nobody_sees_at_github_are_not_stored(hub):
@@ -499,6 +623,100 @@ def test_a_partial_reader_list_gives_nobody_access(hub):
     hub.replies.clear()
     store.run(c.access(sweep=False))
     assert store.can_open(ASHA, API_REPO) and store.can_open("github:user:1149", API_REPO)
+
+
+def limited(request):
+    return httpx.Response(429, headers={"retry-after": "30"}, json={})
+
+
+def test_a_limit_while_the_old_tree_is_read_is_not_taken_for_a_missing_tree(hub):
+    store, c = synced(hub)
+    old = json.loads(store.cursor)["repos"]["10"]["tree"]
+    hub.tick(600)
+    hub.repos[10]["files"]["docs/new.md"] = "x"
+    hub.replies.append((f"git/trees/{old}", lambda request: httpx.Response(
+        403, json={"message": "You have exceeded a secondary rate limit."})))
+    hub.log.clear()
+    with pytest.raises(Unfinished, match=r"documents of github:repo:10 \(rate limited\)"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert json.loads(store.cursor)["repos"]["10"]["tree"] == old
+
+
+def test_one_limited_reader_list_does_not_hold_up_the_next_repository(hub):
+    hub.repos[20]["json"] |= {"private": True, "visibility": "private"}
+    hub.repos[20]["readers"] = ["asha", "cleo"]
+    store, c = synced(hub)
+    hub.repos[20]["readers"] = ["asha"]
+    hub.replies.append(("api/collaborators", limited))
+    with pytest.raises(Unfinished, match=r"readers of github:repo:10 \(rate limited\)"):
+        store.run(c.access(sweep=False))
+    assert not store.can_open(CLEO, SITE) and store.can_open(ASHA, SITE)
+    assert not store.can_open(ASHA, API_REPO)       # its own readers can not be confirmed
+
+
+def reader_lists_asked(hub):
+    """The repositories whose reader list was asked for, in the order first asked."""
+    return list(dict.fromkeys(p.split("/")[3] for p in hub.log if p.endswith("/collaborators")))
+
+
+def test_three_limited_reader_lists_in_a_row_end_the_round(hub):
+    names = [f"r{n}" for n in range(1, 7)]
+    for n, name in enumerate(names, 1):
+        hub.repo(100 + n, name, True, ["asha", "cleo"])
+    store, c = synced(hub)
+    for n in range(1, 7):
+        hub.repos[100 + n]["readers"] = ["asha"]
+    hub.replies.append((r"/(api|site|r1)/collaborators", limited))      # the first three repositories
+    hub.log.clear()
+    with pytest.raises(Unfinished, match=r"5 repositories not checked.*rate limited"):
+        store.run(c.access(sweep=False))
+    assert reader_lists_asked(hub) == ["api", "site", "r1"]
+    assert store.can_open(CLEO, "github:repo:102")      # left as it was, not recorded as checked
+    hub.replies.pop()
+    store.run(c.access(sweep=False))
+    assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(1, 7))
+
+
+@pytest.mark.parametrize("restarts", [True, False])
+def test_lists_that_stay_limited_do_not_keep_other_repositories_out_for_good(hub, monkeypatch, restarts):
+    monkeypatch.setattr(github, "random", random.Random(1))
+    for n in range(1, 7):
+        hub.repo(100 + n, f"r{n}", True, ["asha", "cleo"])
+    store, c = synced(hub)
+    for n in range(1, 7):
+        hub.repos[100 + n]["readers"] = ["asha"]
+    hub.replies.append((r"/(api|site|r1)/collaborators", limited))
+    for _ in range(12):
+        c = hub.connector() if restarts else c      # a restart forgets everything the connector remembers
+        with pytest.raises(Unfinished):
+            store.run(c.access(sweep=False))
+    assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(2, 7))
+
+
+def test_a_skipped_repository_that_disappears_during_the_round_is_still_removed(hub):
+    for n in range(1, 4):
+        hub.repo(100 + n, f"r{n}", True, ["asha"])
+    store, c = synced(hub)
+
+    def gone_meanwhile(request):
+        hub.repos.pop(103, None)
+        return limited(request)
+
+    hub.replies.append(("/collaborators", gone_meanwhile))
+    with pytest.raises(Unfinished):
+        store.run(c.access(sweep=False))
+    assert "github:repo:103" not in store.containers
+
+
+def test_a_source_that_refuses_everything_is_not_asked_about_every_repository(hub):
+    for n in range(1, 9):
+        hub.repo(100 + n, f"r{n}", True, ["asha"])
+    store, c = synced(hub)
+    hub.replies.append(("/collaborators", limited))
+    hub.log.clear()
+    with pytest.raises(Unfinished, match="not checked"):
+        store.run(c.access(sweep=False))
+    assert len(reader_lists_asked(hub)) == 3
 
 
 def test_unreadable_readers_hide_a_public_repository_too(hub):

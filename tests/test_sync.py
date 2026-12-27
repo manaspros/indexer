@@ -4,10 +4,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from indexer.connectors.http import RateLimited
+from indexer.connectors.slack import SlackError
 from indexer.dense import EmbedReport
 from indexer.models import SyncBatch
 from indexer.ports import Unfinished
-from indexer.sync import Scheduler, forget_jobs
+from indexer.sync import Scheduler, describe_error, forget_jobs
 
 START = datetime(2026, 12, 26, 9, tzinfo=UTC)
 SECRET = "xoxb-secret"
@@ -155,14 +157,40 @@ def test_access_retries_stay_well_inside_the_published_limit(tmp_path, store, cl
 
 @pytest.mark.parametrize("hint", [
     ("retry_after", 900), ("retry_at", (START + timedelta(minutes=20)).timestamp())])
-def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack, hint):
+def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, hint):
+    github = FakeConnector("github", clock)
+    scheduler = make(tmp_path, store, clock, github)
+    scheduler.run_due()
+    github.fail = {"content"}
+    setattr(github.error, *hint)
+    clock.advance(minutes=5)
+    scheduler.run_due()
+    assert row(scheduler, "github", "content").next_due == clock() + timedelta(seconds=900)
+
+
+def test_slacks_wait_for_one_method_does_not_delay_its_content_job(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due()
     slack.fail = {"content"}
-    setattr(slack.error, *hint)
+    slack.error.retry_at = (clock() + timedelta(hours=4)).timestamp()
     clock.advance(minutes=5)
     scheduler.run_due()
-    assert row(scheduler, "slack", "content").next_due == clock() + timedelta(seconds=900)
+    status = row(scheduler, "slack", "content")
+    assert status.next_due - clock() == timedelta(seconds=30)
+    assert "requests are allowed again from 13:00:00 UTC" in status.last_error
+
+
+@pytest.mark.parametrize("kind, longest", [("access", timedelta(minutes=15)), ("sweep", timedelta(hours=1))])
+@pytest.mark.parametrize("name", ["retry_after", "retry_at"])
+def test_a_named_wait_never_holds_back_the_reader_checks(tmp_path, store, clock, slack, kind, longest, name):
+    scheduler = make(tmp_path, store, clock, slack)
+    scheduler.run_due()
+    slack.fail = {"access"}     # the fake's sweep reads access too
+    wait = 4 * 3600
+    setattr(slack.error, name, wait if name == "retry_after" else (clock() + timedelta(days=1)).timestamp())
+    scheduler.run_once(sweep=True)
+    assert row(scheduler, "slack", kind).failures == 1
+    assert row(scheduler, "slack", kind).next_due - clock() <= longest
 
 
 def test_failed_content_keeps_the_batches_that_arrived(tmp_path, store, clock, slack):
@@ -511,3 +539,18 @@ def test_an_unfinished_sweep_is_tried_again_within_the_hour(tmp_path, store, clo
     slack.access = access
     scheduler.run_once("slack", sweep=True)
     assert row(scheduler, "slack", "sweep").next_due - clock() == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("error", [RateLimited("GET /private", START.timestamp() + 1200, 429), None])
+def test_a_rate_limit_is_called_one_with_the_time_requests_are_allowed_again(error):
+    if error is None:
+        error = SlackError("conversations.history", "ratelimited")
+        error.retry_at = START.timestamp() + 1200
+    until = START + timedelta(minutes=20)
+    assert describe_error(error) == f"rate limited; requests are allowed again from {until:%H:%M:%S} UTC"
+
+
+def test_a_rate_limit_without_a_time_and_a_missing_permission_are_named():
+    assert describe_error(SlackError("auth.test", "ratelimited")) == "rate limited"
+    denied = SlackError("users.list", "missing_scope", "users:read")
+    assert describe_error(denied) == "SlackError: missing permission users:read"

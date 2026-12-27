@@ -21,6 +21,12 @@ uv run indexer connect github --include your-org/your-repo
 
 Repeat `--include` for more repositories, or give only `your-org` for all of them. Without it, everything the token can see is indexed.
 
+## What gets indexed
+
+Issues, pull requests, reviews and comments, `CODEOWNERS`, and documentation files anywhere in the repository: `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.adoc` and READMEs, up to 1 MB each. No code.
+
+Left out: everything in `node_modules`, `vendor` and `third_party`. In `bower_components`, `third-party`, `site-packages`, `.venv`, `venv`, `dist`, `build` and `target`, only READMEs and files in a documentation folder (`doc`, `docs`, `documentation`) are read. Outside documentation folders, `requirements*.txt`, `constraints*.txt` and `CMakeLists.txt` are left out.
+
 ## Who can read what
 
 - **Private and internal repositories:** the people in GitHub's collaborator list, which includes teams and organisation owners. GitHub may let more people open an internal repository than it lists. They get nothing here.
@@ -51,6 +57,6 @@ repositories with `--include`.
 
 ## When GitHub partly fails
 
-A repository that can't be read is skipped, retried and named by `indexer status`. If GitHub keeps refusing the
+A repository that can't be read is skipped, retried and named by `indexer status`. If GitHub limits three lists of readers in a row, the round stops there. Each round takes the repositories in random order, so the same ones aren't left out every time. While GitHub tells us to wait, things deleted there can stay readable until the wait ends, which can be hours, but only to people who can still open the repository. If GitHub keeps refusing the
 details of one repository while everything else works, things deleted there stay readable until it answers again,
 but only to people who can still open that repository. Anyone removed from it still loses access on time.

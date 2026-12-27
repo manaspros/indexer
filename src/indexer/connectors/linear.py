@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError, RateLimited, code, unfinished
+from .http import Api, HttpError, Outlasted, RateLimited, code, ends_the_read, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -278,7 +278,9 @@ class _Run:
             try:
                 page = self._readable_page(job, state)
             except HttpError as e:
-                if job["after"] and not restarted and (isinstance(e, GraphQLError) or e.status == 400):
+                refused = isinstance(e, GraphQLError) or e.status == 400
+                # Linear sends a rate limit as 400 too, and that says nothing about the page cursor.
+                if job["after"] and not restarted and refused and not isinstance(e, RateLimited):
                     log.warning("linear: page cursor for %s refused, reading the list again", job["stream"])
                     job["after"], restarted = None, True
                     continue
@@ -322,7 +324,7 @@ class _Run:
         try:
             return self._page(stream, job["after"], job["filter"])
         except HttpError as e:
-            if isinstance(e, RateLimited) or e.status == 401:
+            if ends_the_read(e):
                 raise
         ids = self._page(stream + "Ids", job["after"], job["filter"])      # raises if the fault is elsewhere
         if not ids["nodes"]:
@@ -465,7 +467,7 @@ class _Run:
 
     def _failed(self, failures: list[tuple[str, HttpError]], what: str, error: HttpError) -> None:
         """Note it and carry on, unless every other request would fail as well."""
-        if isinstance(error, RateLimited) or error.status == 401:
+        if error.status == 401 or isinstance(error, RateLimited) and not isinstance(error, Outlasted):
             raise error
         if error.status is None or error.status >= 500:
             self._alive(error)

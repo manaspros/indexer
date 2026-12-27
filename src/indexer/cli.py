@@ -25,7 +25,7 @@ from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home
 from .models import AccessHealth, Grant
 from .ports import Unfinished
 from .profiles import describe, estimate, profile_names
-from .sync import Scheduler, database_problem, describe_error, forget_jobs
+from .sync import Scheduler, database_problem, describe_error, forget_jobs, rate_limit
 
 # Results of our own benchmark runs. They come with the source code, not with an installed package.
 RUNS = Path(__file__).parents[2] / "docs" / "benchmarks" / "results"
@@ -95,12 +95,23 @@ def cmd_connect(args: argparse.Namespace) -> int:
         if source != "slack":
             raise ConfigError("--app-token is only for slack")
         given["slack_app"] = _ask_secret(config, "slack_app", "Slack app-level token (xapp-...)")
+    notes: list[str] = []
     if not args.no_check:
         try:
-            next(iter(make_connector(config, source, given[source][0]).access(sweep=False)), None)
+            connector = make_connector(config, source, given[source][0])
+            if check := getattr(connector, "check", None):
+                notes = check()
+            else:
+                next(iter(connector.access(sweep=False)), None)
         except Exception as error:
-            print(f"{source} did not accept this token: {describe_error(error)}. Nothing was saved.",
-                  file=sys.stderr)
+            if needed := getattr(error, "needed", ""):
+                why = (f"{source}: the app lacks these permissions: {needed}. Add them under OAuth & "
+                       "Permissions, reinstall the app and connect again.")
+            elif limited := rate_limit(error):
+                why = f"{source} is limiting requests, so the token could not be checked: {limited}."
+            else:
+                why = f"{source} did not accept this token: {describe_error(error)}."
+            print(f"{why} Nothing was saved.", file=sys.stderr)
             return 1
     for name, (secret, from_environment) in given.items():
         if from_environment:
@@ -110,6 +121,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             print(f"Saved to {config.secret_path(name)}, readable only by you.")
     config.sources[source] = True
     config.save()
+    for note in notes:
+        print(note)
     print(f"{source} is connected. Next: indexer sync\nIf `indexer serve` is running, restart it.")
     return 0
 

@@ -100,13 +100,19 @@ def _replacements(item: Item, marked: _Marked) -> list[_Replacement]:
     return found
 
 
+def _own_names(*names: object) -> set[str]:
+    """What a text may call its own item. A Slack reply's URL is also written without its thread."""
+    found = {str(v).casefold() for v in names if v}
+    return found | {m[0] for v in found if (m := _SLACK_URL.match(v))}
+
+
 def extract_refs(item: Item) -> list[Ref]:
     """The RefExtractor for the store. Pure: a key that matches no item simply never resolves."""
     marked = _mark_item(item)
     superseded = {k for r in _replacements(item, marked) if r.newer is None for k in r.older or ()}
     attached = dict.fromkeys(k for url in item.properties.get("linked_urls") or ()
                              for k in (url, *text_keys(url)))
-    own = {str(v).casefold() for v in (item.properties.get("key"), item.url) if v}
+    own = _own_names(item.properties.get("key"), item.url)
     keys = [k for k in dict.fromkeys([*attached, *(k for keys in marked.keys for k in keys)])
             if k.casefold() not in own]
     return [Ref("supersedes", k) if k in superseded
@@ -335,7 +341,7 @@ def _since(changes: Iterable[Change], name: str, value: str) -> datetime | None:
 def _is_about(claim: Claim, item: Item) -> bool:
     if claim.subject is None:
         return False
-    own = {str(v).casefold() for v in (item.id, item.url, item.properties.get("key")) if v}
+    own = _own_names(item.id, item.url, item.properties.get("key"))
     return any(s.casefold() in own for s in (claim.subject, *text_keys(claim.subject)))
 
 

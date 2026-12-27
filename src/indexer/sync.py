@@ -28,6 +28,9 @@ FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
 LONGEST_UNFINISHED = timedelta(hours=1)     # until the parts a run left out are tried again
 LEASE = timedelta(minutes=2)
+# Sources that limit each method on its own. A wait there is about one list, and the same job reads others,
+# edits and deletions among them, so it must not wait with it. `status` still says when the source named.
+WAITS_PER_METHOD = {"slack"}
 # Linear only: an issue moved out of the key's sight stays readable until a sweep misses it.
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
 HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
@@ -301,6 +304,10 @@ class Scheduler:
         longest = self._every["access"] if kind == "access" else LONGEST_RETRY
         wait = min(FIRST_RETRY * 2 ** min(failures - 1, 10), longest)
         wait = min(wait * (1 + 0.2 * self._jitter()), longest)
+        # Nor does a source's own wait hold back a check of readers: its other lists may still answer, and
+        # they can remove somebody. The connector sends no request that the source asked it to wait with.
+        if kind in ("access", "sweep") or source in WAITS_PER_METHOD:
+            return wait
         asked = getattr(error, "retry_after", None)
         if isinstance(retry_at := getattr(error, "retry_at", None), int | float):
             asked = retry_at - self._clock().timestamp()
@@ -342,12 +349,27 @@ def database_problem(error: sqlite3.Error) -> str | None:
     }.get(getattr(error, "sqlite_errorcode", 0) & 0xFF)
 
 
+def rate_limit(error: Exception) -> str | None:
+    """A source's refusal to answer for now, in plain words. None if the error is something else."""
+    retry_at = getattr(error, "retry_at", None)
+    if retry_at is None and getattr(error, "code", None) != "ratelimited":
+        return None
+    if retry_at is None:
+        return "rate limited"
+    again = datetime.fromtimestamp(retry_at, UTC)
+    return f"rate limited; requests are allowed again from {again:%H:%M:%S} UTC"
+
+
 def describe_error(error: Exception) -> str:
     """Messages can hold tokens, URLs and private names, so keep only the type and status."""
     if isinstance(error, Unfinished):       # its message is made to be shown
         return str(error)
     if isinstance(error, sqlite3.Error) and (reason := database_problem(error)):
         return reason
+    if limited := rate_limit(error):
+        return limited
+    if needed := getattr(error, "needed", ""):     # names of permissions, and nothing else
+        return f"{type(error).__name__}: missing permission {needed}"
     status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return type(error).__name__ + (f" {status}" if isinstance(status, int) else "")
 
