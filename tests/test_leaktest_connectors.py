@@ -304,6 +304,12 @@ class GitHubLab(Lab):
         h = self.hub
         asha, ben = self.emails
         private = ("cnrprivate", "cnrcomment", "cnrfile", "cnrreview")
+        def all_deleted_and_a_reader_removed() -> None:
+            h.repos[10]["readers"].remove("ben")
+            h.repos[10]["comments"].pop(self.comment)
+            h.repos[10]["more"][2]["reviews"].clear()
+            h.repos[10]["files"].clear()
+
         return {
             "removed from a private repository": Change(
                 lambda: h.repos[10]["readers"].remove("ben"), (PRIVATE, both(ben, *private))),
@@ -312,18 +318,23 @@ class GitHubLab(Lab):
                 (OPEN, both(ben, "cnropen", "cnrgone"))),
             "issue deleted": Change(
                 lambda: h.repos[20]["issues"].pop(2), (DELETED, both(f"{asha} {ben}", "cnrgone")),
-                unknowable="issues$"),
+                unknowable="issues$|/repos/acme/site$"),
             "comment deleted": Change(
                 lambda: h.repos[10]["comments"].pop(self.comment),
                 (DELETED, both(f"{asha} {ben}", "cnrcomment")),
-                unknowable="comments$"),
+                unknowable="comments$|/repos/acme/api$"),
             "review deleted": Change(
                 lambda: h.repos[10]["more"][2]["reviews"].clear(),
                 (DELETED, both(f"{asha} {ben}", "cnrreview")),
-                unknowable="Review"),
+                unknowable="Review|/repos/acme/api$"),
             "file deleted": Change(
                 lambda: h.repos[10]["files"].clear(), (DELETED, both(f"{asha} {ben}", "cnrfile")),
-                unknowable="trees|user/repos"),
+                unknowable="trees|user/repos|/repos/acme/api$"),
+            # What nobody can know about a deletion must not delay what is known about a reader.
+            "all deleted and a reader removed": Change(
+                all_deleted_and_a_reader_removed,
+                (PRIVATE, both(ben, *private)), (DELETED, both(asha, "cnrcomment", "cnrreview", "cnrfile")),
+                unknowable="comments$|Review|trees|user/repos|/repos/acme/api$"),
         }
 
 
@@ -409,8 +420,8 @@ def leaks(source: str, change_name: str, kind: str | None, how: str, restarts: b
         turn += 1
         now, when = place.readable(), f"{age.total_seconds() / 3600:.1f} h later"
         found += place.wrong(when, lab.facts())
-        for delay, facts in change.delays if knowable else ():
-            if age > delay:
+        for delay, facts in change.delays:
+            if age > delay and (knowable or delay != DELETED):
                 found += [f"{when}: {who} still reads {canary}" for who, canary in sorted(now & facts)]
         if age > change.within:
             break
@@ -464,6 +475,28 @@ SAMPLE = [
 @pytest.mark.parametrize("scenario", SAMPLE, ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
 def test_nobody_reads_more_than_the_source_allows(scenario, tmp_path):
     assert leaks(*scenario, tmp_path) == []
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_repository_that_github_will_not_confirm(status, tmp_path):
+    """Its deletions cannot be known (docs/setup/github.md). Everything else still has to work."""
+    lab = GitHubLab()
+    asha, ben = lab.emails
+    place = Installation(lab, tmp_path)
+    place.scheduler.run_once(sweep=True)
+    assert place.readable() == lab.facts()
+    lab.later(HOUR)
+    lab.changes()["all deleted and a reader removed"].apply()
+    lab.fail("/repos/acme/api", str(status))
+    assert place.scheduler.run_once(sweep=True) is False
+    assert place.readable() == both(asha, *lab.canaries) | both(ben, "cnropen", "cnrgone")
+    [sweep] = [job for job in place.scheduler.status() if job.kind == "sweep"]
+    assert "github:repo:10" in sweep.last_error and "github:repo:20" not in sweep.last_error
+    lab.mend()
+    lab.later(HOUR)
+    assert place.scheduler.run_once(sweep=True) is True
+    assert place.readable() == both(f"{asha} {ben}", "cnropen", "cnrgone") | both(asha, "cnrprivate")
+    place.store.close()
 
 
 def main(sources: list[str]) -> int:
