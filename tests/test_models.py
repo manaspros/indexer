@@ -1,12 +1,16 @@
 """Hosted adapters run against a local HTTP server, local ones against stand-ins for their packages."""
 import json
 import logging
+import math
+import struct
 import subprocess
 import sys
 import threading
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import ModuleType, SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 
@@ -19,6 +23,7 @@ from indexer.models_hosted import (
     VoyageReranker,
 )
 from indexer.models_local import (
+    EttinReranker,
     FastEmbedEmbedder,
     FastEmbedReranker,
     LocalModelUnavailable,
@@ -220,9 +225,10 @@ def test_a_missing_package_is_explained(create, monkeypatch):
 
 def test_importing_the_adapters_loads_no_model_package():
     code = ("import sys, indexer.models_local\n"
-            "print('fastembed' in sys.modules, 'openvino_genai' in sys.modules)")
+            "names = 'fastembed', 'openvino_genai', 'openvino', 'tokenizers'\n"
+            "print(*(name in sys.modules for name in names))")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert done.stdout.split() == ["False", "False"]
+    assert set(done.stdout.split()) == {"False"}
 
 
 def test_fastembed_adapters(monkeypatch):
@@ -327,3 +333,164 @@ def test_openvino_reranker_keeps_input_order_and_the_closing_prompt(genai, tmp_p
 def test_a_missing_model_folder_is_explained(tmp_path):
     with pytest.raises(LocalModelUnavailable, match="not found"):
         models_local.OpenVINOEmbedder(tmp_path / "nope")
+
+
+# ettin: the encoder is a stand-in whose output for a text depends only on its length
+
+WIDTH = 4
+
+
+def tensors(**arrays):
+    """The safetensors format: a length, a JSON header, then the numbers."""
+    header, data = {"__metadata__": {"format": "pt"}}, b""
+    for name, array in arrays.items():
+        raw = np.asarray(array, "<f4").tobytes()
+        header[name.replace("_", ".")] = {"dtype": "F32", "shape": list(np.shape(array)),
+                                          "data_offsets": [len(data), len(data) + len(raw)]}
+        data += raw
+    head = json.dumps(header).encode()
+    return struct.pack("<Q", len(head)) + head + data
+
+
+@pytest.fixture
+def ettin(monkeypatch, tmp_path):
+    """A model folder with a head that anyone can work out by hand, and the packages it needs."""
+    files = {
+        "tokenizer.json": b"{}",
+        "2_Dense/model.safetensors": tensors(linear_weight=np.eye(WIDTH)),
+        "3_LayerNorm/model.safetensors": tensors(norm_weight=np.ones(WIDTH), norm_bias=np.zeros(WIDTH)),
+        "4_Dense/model.safetensors": tensors(linear_weight=[[1, 0, 0, 0]], linear_bias=[0.5]),
+        "openvino/openvino_model_qint8_quantized.xml": b"<net/>",
+        "openvino/openvino_model_qint8_quantized.bin": b"weights",
+    }
+    for name, data in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(data)
+    monkeypatch.setattr(models_local, "ETTIN_FILES", {n: sha256(d).hexdigest() for n, d in files.items()})
+    state = SimpleNamespace(folder=tmp_path, files=files, devices=["CPU", "GPU"], compiled=[], batches=[],
+                            broken=())
+
+    class Tokenizer:
+        @staticmethod
+        def from_file(path):
+            return Tokenizer()
+
+        def no_padding(self):
+            pass
+
+        def enable_truncation(self, length):
+            self.length = length
+
+        def encode_batch(self, pairs):
+            return [SimpleNamespace(ids=[7] * min(len(q) + len(t), self.length)) for q, t in pairs]
+
+    class Core:
+        @property
+        def available_devices(self):
+            return state.devices
+
+        def compile_model(self, path, device, options):
+            state.compiled.append(device)
+            if device in state.broken:
+                raise RuntimeError("no memory on this device")
+
+            def infer(inputs):
+                state.batches.append(inputs["input_ids"].shape)
+                lengths = inputs["attention_mask"].sum(1)
+                hidden = np.zeros((*inputs["input_ids"].shape, WIDTH), "f4")
+                hidden[:, 0, 0] = lengths / 100
+                return [hidden]
+            return infer
+
+    for name, attribute, value in (("openvino", "Core", Core), ("tokenizers", "Tokenizer", Tokenizer)):
+        package = ModuleType(name)
+        setattr(package, attribute, value)
+        monkeypatch.setitem(sys.modules, name, package)
+    return state
+
+
+def by_hand(x):
+    """GELU, layer normalisation, then the first of four values plus 0.5."""
+    h = [x * (1 + math.erf(x / math.sqrt(2))) / 2, 0, 0, 0]
+    mean = sum(h) / 4
+    return (h[0] - mean) / math.sqrt(sum((v - mean) ** 2 for v in h) / 4 + 1e-5) + 0.5
+
+
+def test_ettin_scores_keep_the_input_order(ettin):
+    texts = ["x" * n for n in (300, 5, 2, 90, 40, 1, 7, 33, 12, 60, 21, 3)]
+    scores = EttinReranker(ettin.folder, batch_size=5).scores("why?", texts)
+    assert scores == pytest.approx([by_hand((len(t) + 4) / 100) for t in texts], abs=1e-4)
+    assert [rows for rows, _ in ettin.batches] == [5, 5, 2]
+    assert EttinReranker(ettin.folder).scores("why?", []) == []
+
+
+def test_ettin_cuts_long_texts(ettin):
+    EttinReranker(ettin.folder, max_length=64).scores("why?", ["x" * 5000])
+    assert ettin.batches == [(1, 64)]
+
+
+def test_ettin_loads_on_first_use_and_prefers_the_gpu(ettin):
+    model = EttinReranker(ettin.folder)
+    assert ettin.compiled == []
+    model.scores("q", ["a"])
+    model.scores("q", ["b"])
+    assert ettin.compiled == ["GPU"] and model.device == "GPU"
+
+
+@pytest.mark.parametrize("devices, broken, tried", [
+    (["CPU"], (), ["CPU"]), (["CPU", "GPU"], ("GPU",), ["GPU", "CPU"]),
+    (["CPU", "GPU.0", "GPU.1"], (), ["GPU"]),
+])
+def test_ettin_uses_the_cpu_when_there_is_no_working_gpu(ettin, devices, broken, tried):
+    ettin.devices, ettin.broken = devices, broken
+    model = EttinReranker(ettin.folder)
+    assert len(model.scores("q", ["a"])) == 1
+    assert ettin.compiled == tried and model.device == tried[-1]
+
+
+def test_ettin_refuses_files_from_another_revision(ettin):
+    (ettin.folder / "tokenizer.json").write_bytes(b"changed")
+    with pytest.raises(LocalModelUnavailable, match="tokenizer.json.*download-reranker"):
+        EttinReranker(ettin.folder).load()
+    assert ettin.compiled == []
+
+
+def test_a_failed_ettin_load_is_not_repeated_at_every_search(ettin):
+    ettin.broken = ("GPU", "CPU")
+    model = EttinReranker(ettin.folder)
+    for _ in range(3):
+        with pytest.raises(LocalModelUnavailable):
+            model.scores("q", ["a"])
+    assert ettin.compiled == ["GPU", "CPU"]
+
+
+@pytest.mark.parametrize("package", ["openvino", "tokenizers"])
+def test_ettin_without_its_packages_says_what_to_install(ettin, monkeypatch, package):
+    monkeypatch.setitem(sys.modules, package, None)
+    with pytest.raises(LocalModelUnavailable, match="local-models"):
+        EttinReranker(ettin.folder).load()
+
+
+def served(files, seen):
+    def handle(request):
+        seen.append(str(request.url))
+        name = request.url.path.split(f"/resolve/{models_local.ETTIN_REVISION}/")[1]
+        return httpx.Response(200, content=files[name])
+    return httpx.Client(transport=httpx.MockTransport(handle))
+
+
+def test_downloading_ettin_fetches_the_pinned_revision_once(ettin, tmp_path):
+    folder, seen = tmp_path / "new" / "ettin", []
+    models_local.download_ettin(folder, served(ettin.files, seen))
+    assert len(seen) == len(ettin.files)
+    assert all("cross-encoder/ettin-reranker-150m-v1" in url for url in seen)
+    assert EttinReranker(folder).scores("q", ["a"])
+    models_local.download_ettin(folder, served(ettin.files, seen))
+    assert len(seen) == len(ettin.files)
+
+
+def test_a_download_that_is_not_the_pinned_file_is_thrown_away(ettin, tmp_path):
+    folder = tmp_path / "new"
+    with pytest.raises(LocalModelUnavailable, match="tokenizer.json"):
+        models_local.download_ettin(folder, served(ettin.files | {"tokenizer.json": b"other"}, []))
+    assert not [p for p in folder.rglob("*") if p.is_file()]

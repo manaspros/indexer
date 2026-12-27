@@ -18,7 +18,7 @@ from .knowledge import extract_refs
 from .lexical import ScopedBM25
 from .ontology import Glossary, load_terms
 from .ports import ChunkIndex, Embedder, Reranker, Searcher
-from .rank import SearchPipeline
+from .rank import SearchConfig, SearchPipeline
 from .store import SqliteStore
 
 if TYPE_CHECKING:
@@ -62,6 +62,9 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
     if embedder is None and config.semantic_search:
         from .models_local import FastEmbedEmbedder
         embedder = FastEmbedEmbedder()
+    if reranker is None and config.rerank:
+        from .models_local import EttinReranker
+        reranker = EttinReranker(config.reranker_folder)
     terms = config.home / "terms.json"
     if glossary is None and terms.exists():
         glossary = load_terms(terms)
@@ -74,7 +77,8 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
                         max_age_restricted=max_age_restricted or config.max_age_restricted,
                         max_age_members=max_age_members or config.max_age_members)
     return App(config, store, SearchPipeline(store, lexical, dense if embedder else None,
-                                             reranker=reranker),
+                                             reranker=reranker,
+                                             config=SearchConfig(rerank_depth=config.rerank_depth)),
                glossary, partial(_embed, dense, config.db_path) if embedder else None)
 
 
