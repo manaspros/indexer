@@ -329,3 +329,11 @@ def test_long_history_keeps_the_newest_and_says_so():
     changes = [Change("linear:ENG-1", "status", str(n), str(n + 1), NOW + n * DAY) for n in range(9)]
     view = history(FakeStore(ticket("ENG-1"), changes=changes), PUB, "linear:ENG-1", limit=3)
     assert [e.new for e in view.events] == ["7", "8", "9"] and view.truncated
+
+
+def test_a_slack_reply_that_quotes_its_own_link_does_not_refer_to_itself():
+    bare = "https://acme.slack.com/archives/C1/p1700000000000002"
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    reply = Item("slack:msg:C1/1700000000.000002", "slack", "slack:channel:C1", "message", "Ben",
+                 f"As said in {bare}", at, at, url=f"{bare}?thread_ts=1700000000.000001&cid=C1")
+    assert extract_refs(reply) == []

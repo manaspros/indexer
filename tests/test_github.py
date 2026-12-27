@@ -489,6 +489,18 @@ def test_a_missing_tree_is_otherwise_a_failure_that_keeps_no_unconfirmed_documen
     assert documents(store) == {"README.md"}
 
 
+def test_a_limit_while_the_branch_is_read_deletes_no_documents(hub):
+    store, c = synced(hub)
+    before = documents(store)
+    hub.tick()
+    commits_without_files(hub)
+    hub.replies.insert(0, ("api/branches/main$", lambda request: httpx.Response(
+        429, headers={"retry-after": "30"}, json={})))
+    with pytest.raises(Unfinished, match=r"documents of github:repo:10 \(rate limited\)"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert documents(store) == before
+
+
 @pytest.mark.parametrize("base", ["https://ghe.acme.test/api/v3", "https://ghe.acme.test/api/v3/"])
 def test_enterprise_server_has_graphql_beside_its_rest_api(hub, base):
     asked = []
