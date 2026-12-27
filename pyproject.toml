@@ -2,6 +2,8 @@
 name = "indexer"
 version = "0.0.1"
 description = "Self-hosted company context for AI agents, limited to what each person can already open"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2",

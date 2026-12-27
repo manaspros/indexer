@@ -1,6 +1,6 @@
 # Status, 27 December 2026
 
-Every module is merged on `build/v0`. Tags: `bench-before-review` (before three outside reviews), `bench-candidate-1` (after their fixes), `bench-candidate-2` (after a fourth review and what the benchmark found), `bench-candidate-3` (20 results per search; answers not measured yet). Nothing has run against a live Slack, GitHub or Linear account. No licence is chosen.
+Every module is merged on `build/v0`. Tags: `bench-before-review` (before three outside reviews), `bench-candidate-1` (after their fixes), `bench-candidate-2` (after a fourth review and what the benchmark found), `bench-candidate-3` (20 results per search; answers not measured yet). Nothing has run against a live Slack, GitHub or Linear account. Licence: Apache 2.0.
 
 ## Checks on `bench-candidate-2`
 
@@ -24,7 +24,7 @@ Say "no leak found", not "leak-free": the sources were fakes, one kind of reques
 | Keyword search, recall@20, quote marks removed from the questions | 53.0% |
 | The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 
-These questions were used to choose settings, so the 430 sealed questions must confirm any gain. They are opened once, at the end. EnterpriseSaga states no licence: ask its authors before publishing results.
+These questions were used to choose settings, so the 430 sealed questions must confirm any gain. They are opened once, at the end. EnterpriseSaga states no licence. Only our measurements are published here, never its text, and its authors haven't been asked yet.
 
 An early prototype without access rules, over all 809,170 documents: one search 16.8, repeated search by an agent 57.3 (143 paired questions). Not comparable with the table above.
 

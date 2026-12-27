@@ -1,11 +1,11 @@
 # indexer
 
-**Permission-aware search over your company's Slack, GitHub and Linear, for AI agents. Self-hosted, in one SQLite file, over [MCP](https://modelcontextprotocol.io).**
+**Open-source, permission-aware search over your company's Slack, GitHub and Linear, for AI agents. Self-hosted, in one SQLite file, over [MCP](https://modelcontextprotocol.io).**
 
 Each agent gets only what the person it works for can already open.
 
 > [!WARNING]
-> **Early version.** The connectors have only been tested against fake API servers, never a live workspace. Try it on a test organisation before real data. No licence has been chosen yet, so please read [Licence](#licence) before you reuse the code.
+> **Early version.** The connectors have only been tested against fake API servers, never a live workspace. Try it on a test organisation before real data.
 
 ## Try it in a minute
 
@@ -112,7 +112,7 @@ An agent (Claude Haiku 5.5) answered 150 questions about an invented company wit
 
 About two thirds of the lost points come from documents that no search showed. Searches now return 20 results instead of 10 because of that, and we haven't yet measured whether answers get better.
 
-These are development questions that we also used to choose settings, on a small part of the dataset. **Don't compare the score with published ones.** [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md) and [how to run it](docs/benchmarks/README.md).
+The dataset states no licence, so its text isn't in this repository, only our measurements. These are development questions that we also used to choose settings, on a small part of the dataset. **Don't compare the score with published ones.** [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md) and [how to run it](docs/benchmarks/README.md).
 <!-- benchmark:end -->
 
 ## Privacy
@@ -148,4 +148,4 @@ The tests need no network or accounts. [GOAL.md](GOAL.md) has the design decisio
 
 ## Licence
 
-None has been chosen yet. Until there is one, you can read the code here, but you have no general permission to reuse or redistribute it.
+[Apache 2.0](LICENSE).
