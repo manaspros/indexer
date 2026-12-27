@@ -1,26 +1,34 @@
 # Status, 27 December 2026
 
-Every module is merged on `build/v0`. The last full test run passed (1,416 tests). Tags: `bench-before-review` (before three outside reviews) and `bench-candidate-1` (after their fixes). Nothing has run against a live Slack, GitHub or Linear account. No licence is chosen.
+Every module is merged on `build/v0`. Tags: `bench-before-review` (before three outside reviews), `bench-candidate-1` (after their fixes), `bench-candidate-2` (after a fourth review and what the benchmark found). Nothing has run against a live Slack, GitHub or Linear account. No licence is chosen.
 
-## Fix before the benchmark (found by the review of `81cc54b..f562c8d`)
+## Checks on `bench-candidate-2`
 
-1. **High.** `linear.py:348`: a failing `ProjectTeams` list stops every sweep, so deleted or moved issues stay readable. Always sweep team, workspace and shared-issue containers; skip only projects and what depends on them.
-2. **High.** `linear.py:384`, `store.py:367`: while `Users` fails, a deactivated person keeps restricted access. Apply the account age limit to every non-local account, not only to `is_member`. Exempt accounts from `add_person` (`observed_at` 0).
-3. **Medium.** `slack.py:852`, `slack.py:597`: a missed id change reopens an excluded channel. Keep `made` for vanished channels in the cursor, and store no event message for a channel the cursor doesn't know until sync has checked its former id.
-4. **Medium.** `github.py:588`: a 403 from GraphQL deletes a repository's stored issues. Treat a list as closed only when the REST list or tree request itself says so.
-5. **Low.** `markdown.py:49, 97, 111`: removing comments can drop the rest of a document unmarked. Expand tabs in `_offsets`; set `properties["truncated"]` when text is cut on doubt.
-6. **Low.** `store.py`, `_finish_renames`: also call it when the store opens.
+| Check | Result |
+|---|---|
+| Main tests, run in parts while the last merges went in | Pass |
+| Leak suite, small company, store and real HTTP server | Pass |
+| 531 connector failure scenarios (Slack 150, Linear 150, GitHub 231) | Running. Slack and Linear were clean just before the last search changes |
+| Leak suite at a larger size with another seed | Not run yet |
 
-Reproductions: `review-diff` in the session scratchpad (temporary).
+Don't call the product leak-free until the last two pass. Known limits are in `docs/setup`.
 
-## Then
+## Measured on the 150 EnterpriseSaga development questions (subset M, 14,818 documents)
 
-1. Merge `Manas/ctx-leaktest`, `Manas/ctx-lexical` and `Manas/ctx-evals` once their workers report. Run the full leak suite on the fixed version. Any leak blocks.
-2. Tag a new candidate and rebuild its indexes.
-3. Run the 150 EnterpriseSaga development questions on both versions, paired. EnterpriseRAG-Bench is the second check. Commands: `docs/benchmarks/README.md`.
-4. Test the optional parts one at a time: reranker, dense, entity tools, ontology, terms as text.
-5. Open the 430 sealed questions once, at the end. EnterpriseSaga states no licence: ask its authors before publishing results.
+| What | Result |
+|---|---|
+| Agent on `bench-before-review`, Haiku 5.5, judged by Sonnet 5.6, access rules on | Score 62.1 ± 7.6, no leaks |
+| Agent on `bench-candidate-2`, without and with ettin | Running |
+| Keyword search, recall@20, quote marks removed from the questions | 53.0% |
+| The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 
-## Measured so far (prototype, no access rules, not the product)
+These questions were used to choose settings, so the 430 sealed questions must confirm any gain. They are opened once, at the end. EnterpriseSaga states no licence: ask its authors before publishing results.
 
-Haiku 5.5 answering, Sonnet 5.6 judging, 143 paired development questions, all 809,170 documents: one search 16.8, repeated search by an agent 57.3, difference 40.4 (95% interval 31.1 to 49.7). Seven questions are missing because the search server connected too late.
+An early prototype without access rules, over all 809,170 documents: one search 16.8, repeated search by an agent 57.3 (143 paired questions). Not comparable with the table above.
+
+## Next
+
+1. Finish the after runs and the access run (askers who can read 1, 10, 50 and 100%).
+2. Test the other optional parts one at a time: dense, entity tools, ontology, terms as text.
+3. EnterpriseRAG-Bench as the second check, then the sealed questions.
+4. Try real, empty test accounts for Slack, GitHub and Linear.
