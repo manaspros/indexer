@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import Acl, Change, Container, Item, Link, Principal, Scan, SyncBatch
-from .http import Api, HttpError, Outlasted, RateLimited, code, unfinished
+from .http import Api, HttpError, Outlasted, RateLimited, code, ends_the_read, unfinished
 from .markdown import visible_markdown, visible_title
 
 log = logging.getLogger(__name__)
@@ -324,7 +324,7 @@ class _Run:
         try:
             return self._page(stream, job["after"], job["filter"])
         except HttpError as e:
-            if isinstance(e, RateLimited) or e.status == 401:
+            if ends_the_read(e):
                 raise
         ids = self._page(stream + "Ids", job["after"], job["filter"])      # raises if the fault is elsewhere
         if not ids["nodes"]:

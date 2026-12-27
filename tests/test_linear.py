@@ -1315,3 +1315,25 @@ def test_a_limit_in_the_middle_of_an_import_does_not_start_the_list_again(ws, cl
     store.run(linear.sync(store.cursor, store.incarnation))
     assert [v["after"] for name, v in ws.calls if name == "Issues"][0] == saved
     assert len([i for i in store.items if i.startswith("linear:issue:")]) >= 250
+
+
+def test_a_limit_that_outlasts_the_tries_on_a_list_of_changes_reads_it_in_parts(ws, clock):
+    for n in range(10, 40):
+        ws.issue(f"i{n}", "eng")
+    store = MiniStore().run(connect(ws, clock).sync(None, lambda container: None))
+    clock.later(30)
+    for n in range(10, 40):
+        ws.issue(f"i{n}", "eng", title="new title")
+    ws.issue("i10", "sec")
+    left = [6]      # one request's tries
+
+    def server(request):
+        if left[0] and json.loads(request.content)["query"].startswith("query Issues("):
+            left[0] -= 1
+            return httpx.Response(400, json={"errors": [{"extensions": {"code": "RATELIMITED"}}]})
+        return ws(request)
+    client = httpx.Client(transport=httpx.MockTransport(server))
+    linear = LinearConnector("lin_api_x", client, now=clock.time, sleep=clock.sleep)
+    store.run(linear.sync(store.cursor, store.incarnation))
+    assert store.items["linear:issue:i10"].container_id == "linear:team:sec"
+    assert sum(i.title.endswith("new title") for i in store.items.values()) == 29

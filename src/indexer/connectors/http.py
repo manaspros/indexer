@@ -40,6 +40,12 @@ class Outlasted(RateLimited):
     caller that keeps readers current goes on with the other lists."""
 
 
+def ends_the_read(error: HttpError) -> bool:
+    """Whether asking for less cannot help: the token is refused, or the wait is too long for this caller. A
+    limit that only outlasted the tries lets a smaller request through often enough."""
+    return error.status == 401 or isinstance(error, RateLimited) and not isinstance(error, Outlasted)
+
+
 def code(error: HttpError) -> str:
     """What may be shown of an error: its status. Its message can hold the names of private things."""
     if isinstance(error, RateLimited):
@@ -178,7 +184,7 @@ class Api:
         try:
             return read(records), []
         except HttpError as e:
-            if isinstance(e, RateLimited) or e.status == 401:
+            if ends_the_read(e):
                 raise
             alive(e)
             error = e
@@ -189,7 +195,7 @@ class Api:
                 try:
                     found.update(read(half))
                 except HttpError as e:
-                    if isinstance(e, RateLimited) or e.status == 401:
+                    if ends_the_read(e):
                         raise
                     if len(half) == 1:
                         bad.extend(half)

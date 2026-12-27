@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from indexer.connectors.http import Api, Etags, HttpError, RateLimited, unfinished
+from indexer.connectors.http import Api, Etags, HttpError, Outlasted, RateLimited, unfinished
 from indexer.ports import Unfinished
 
 
@@ -236,3 +236,20 @@ def test_the_error_at_the_end_names_what_failed_once_and_never_repeats_a_message
     e = unfinished([("a", bad), ("b", HttpError("secret", 200)), ("a", bad)])
     assert isinstance(e, Unfinished) and str(e) == "could not read a (502), b"
     assert str(unfinished([(str(n), HttpError("x")) for n in range(12)])).endswith("9 and 2 more")
+
+
+def test_a_list_whose_limit_outlasted_the_tries_is_read_in_parts():
+    a, _, _ = api([])
+
+    def read(part):
+        if len(part) > 2:
+            raise Outlasted("too much at once", 0.0, 429)
+        return dict.fromkeys(part, 1)
+
+    assert a.split([1, 2, 3, 4], read, lambda error: None) == (dict.fromkeys([1, 2, 3, 4], 1), [])
+
+    def waiting(part):
+        raise RateLimited("wait", 0.0)
+
+    with pytest.raises(RateLimited):
+        a.split([1, 2, 3, 4], waiting, lambda error: None)
