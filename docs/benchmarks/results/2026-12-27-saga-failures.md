@@ -28,7 +28,7 @@ There were 127 multi-step questions (score 67.3) and 23 summary questions (score
 - **By reading:** one reader (the model that built the benchmark, not a person) read all 62 questions, references and verdicts, 14 of the answers, and searched for key names and dates in the unclear cases. The rule and the reading agree on 41 of 62. The table uses the reading. The other 21 are judgement calls.
 - Everyone could read everything in this run, so access rules explain none of it.
 - The two answers that said "not found" had not been shown a needed document, so they count under a. Fourteen of the 62 had a refused call, but none was the main cause.
-- Cause d is one case where two sources disagree. The documents carry no dates in this dataset, so the agent could not tell which is newer. This run says little about outdated information.
+- Cause d is one case where two sources disagree. The four documents needed for it have no date of their own, so all show the same one. With a single case, this run says little about outdated information.
 - In 15 of the 55 zero scores at least 60% of the facts were right. The judge gives zero when an essential part is missing, so these are not empty answers.
 
 ## Missing documents are the main problem
@@ -77,3 +77,7 @@ These causes were found on the development questions. Changes made because of th
 - **More results per search** is tried first: 20 by default, with shorter passages for lower ranks. The recorded searches are replayed on that version before any paid run. Chosen on 27 December 2026 from the table above, on development questions, before any sealed question was opened.
 - **Entity tools** stay as a later arm.
 - **Terms and ontology are skipped for now.** They were not measured. Nothing in these failures points to them.
+
+## Corrections
+
+- **27 December 2026, dates:** this report first said that the documents carry no dates. That was wrong. 5,703 of the 14,818 documents have a date of their own, and 2,900 of those lie after the day of the run. The other 9,115 share one placeholder date, 1 January 2026. The sorting of the 62 answers does not change.
