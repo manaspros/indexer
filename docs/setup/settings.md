@@ -11,7 +11,7 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `content_minutes` | `5` | How often to fetch new content |
 | `access_minutes` | `15` | How often to copy access lists. At most half of either limit below |
 | `max_age_restricted_minutes` | `60` | Private content is hidden when its access list is older than this |
-| `max_age_members_minutes` | `1440` | The same for content open to all members |
+| `max_age_members_minutes` | `1440` | The same for content open to all members. Also the limit for accounts: one its source has not listed for this long reads nothing from that source. People you add yourself have no limit |
 | `excluded_sources` | `[]` | Never show these sources to anyone |
 | `excluded_containers` | `[]` | Never show these channels, teams or repositories, by full id, such as `slack:channel:C0123`. `indexer containers` lists them |
 | `semantic_search` | `false` | Also search by meaning, with a local model. Needs `uv sync --extra local-models`. Its effect on quality is not measured here |

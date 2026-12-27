@@ -837,11 +837,11 @@ def test_urls_attached_by_the_source_are_recorded_references(store):
 # --- found in review -------------------------------------------------------------------------------
 
 
-def test_old_user_list_stops_counting_for_member_containers(store, clock):
+def test_old_user_list_stops_counting(store, clock):
     store.apply(batch(principals=[user("s:a")]))
     clock.now = later = NOW + timedelta(hours=25)
     store.apply(batch(later, containers=[box("s:1", mode="members", at=later), box("s:2", "s:a", at=later)]))
-    assert sees(store, "s:a") == {"s:2"}
+    assert sees(store, "s:a") == frozenset()
     store.apply(batch(later, principals=[user("s:a")]))
     assert sees(store, "s:a") == {"s:1", "s:2"}
 
@@ -1050,6 +1050,39 @@ def test_with_replies_counts_only_other_readable_items(store):
     assert store.with_replies(scope(store, "s:b"), ids) == set()
 
 
+def test_account_not_listed_for_a_day_reads_nothing_however_it_is_named(store, clock):
+    people = [user("s:direct"), user("s:grouped"), user("s:member"), user("g:linked")]
+    store.apply(batch(principals=people))
+    added = store.add_person("Asha", "asha@co")
+    store.link_person(added, "g:linked")
+
+    def lists_without_accounts(at):
+        """The list of accounts fails, everything else is read as usual."""
+        clock.now = at
+        store.apply(batch(at, members={"s:g": ["s:grouped"]}, containers=[
+            box("s:1", "s:direct", at=at), box("s:2", "s:g", at=at), box("s:3", at=at, mode="members"),
+            box("s:4", "s:g", at=at, mode="members"), box("g:1", "g:linked", at=at),
+            box("s:own", added.removeprefix("person:"), at=at)]))  # fmt: skip
+
+    def all_seen():
+        seen = {p.id: sees(store, p.id) for p in people}
+        return seen | {"added": store.resolve_scope(Caller(added, ALL)).containers}
+
+    lists_without_accounts(NOW)
+    start = all_seen()
+    assert start["s:direct"] == {"s:1", "s:3", "s:4"} and start["s:grouped"] == {"s:2", "s:3", "s:4"}
+    assert start["added"] == {"g:1", "s:own"}
+    for hours in (1, 5, 12, 24):
+        lists_without_accounts(NOW + timedelta(hours=hours))
+        assert all_seen() == start, "a short failure hides nothing"
+    lists_without_accounts(NOW + timedelta(hours=24, seconds=1))
+    nothing = dict.fromkeys(start, frozenset())
+    # The administrator vouches for this account and no source ever lists it.
+    assert all_seen() == nothing | {"added": {"s:own"}, "g:linked": {"s:own"}}
+    store.apply(batch(clock.now, principals=people))
+    assert all_seen() == start
+
+
 # --- long work ------------------------------------------------------------------------------------
 
 
@@ -1088,7 +1121,7 @@ def test_renaming_a_big_channel_does_not_hold_the_lock(store, monkeypatch):
     assert set(prefixes(store)) == {"new"}
 
 
-def test_interrupted_rename_is_finished_by_the_next_batch(tmp_path, clock, monkeypatch):
+def test_interrupted_rename_is_finished_when_the_store_opens(tmp_path, clock, monkeypatch):
     class Crash(Exception):
         pass
 
@@ -1102,7 +1135,6 @@ def test_interrupted_rename_is_finished_by_the_next_batch(tmp_path, clock, monke
             store.apply(batch(containers=[box("s:c", "s:a", name="new")]))
         assert set(prefixes(store)) == {"s:c", "new"}
     with SqliteStore(tmp_path / "x.db", [CopyIndex()], clock=clock) as store:
-        store.apply(batch(source="g"))
         assert set(prefixes(store)) == {"new"}
 
 
@@ -1314,7 +1346,7 @@ class Company:
             new = replace(old, is_member=rng.random() < 0.7, active=not odd or rng.random() < 0.7)
             self.users[old.id] = new
             b.principals.append(new)
-        if rng.random() < 0.3:
+        if rng.random() < 0.08:
             b.principals = list(self.users.values())
         self.users_seen |= {p.id: self.now for p in b.principals}
         for g in rng.sample(self.group_ids, rng.randrange(6)):
@@ -1363,7 +1395,12 @@ class Company:
         return any(self.reaches(m, accounts, limit, (*path, principal)) for m in members)
 
     def readable(self, person, caller, admin):
-        accounts = {u.id for u in self.users.values() if u.id.endswith(f"u{person}") and u.active}
+        accounts = {
+            u.id
+            for u in self.users.values()
+            if u.id.endswith(f"u{person}") and u.active
+            if self.now - self.users_seen[u.id] <= timedelta(hours=24)
+        }
         answer = set()
         for c in self.containers.values():
             limit = timedelta(hours=1 if c.acl.mode == "restricted" else 24)
@@ -1371,8 +1408,6 @@ class Company:
                 continue
             own = f"{c.source}:u{person}"
             as_member = c.acl.mode == "members" and own in accounts and self.users[own].is_member
-            recently_listed = own in accounts and self.now - self.users_seen[own] <= timedelta(hours=24)
-            as_member = as_member and recently_listed
             if not as_member and not any(self.reaches(p, accounts, limit) for p in c.acl.principals):
                 continue
             grant = caller.grant

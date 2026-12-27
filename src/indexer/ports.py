@@ -180,7 +180,7 @@ class Connector(Protocol):
 
     def access(self, sweep: bool = True) -> Iterator[SyncBatch]:
         """Full reconciliation of containers, ACLs and groups, without content. These come first.
-        Every principal is sent again each time: an
-        account not seen for 24 hours stops counting for "members" containers.
+        Every principal is sent again each time: an account not seen for 24 hours counts as inactive, also
+        where an ACL names it directly or through a group.
         With sweep, complete item listings follow, so that lost deletions are repaired."""
         ...
