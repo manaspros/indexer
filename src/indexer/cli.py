@@ -511,7 +511,9 @@ def run_stdio(server: Any) -> None:
 def run_http(app: Any, host: str, port: int) -> None:
     import uvicorn
     print(f"Serving on http://{host}:{port}/mcp", file=sys.stderr)
-    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False)
+    # Uvicorn closes a connection after 5 idle seconds, about as long as an agent thinks between two calls.
+    # A call sent at that moment fails with a reset, and clients do not repeat it.
+    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False, timeout_keep_alive=600)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
