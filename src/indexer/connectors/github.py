@@ -222,6 +222,9 @@ class GitHubConnector:
         self._include = {x.lower() for x in include}
         self._now = now
         client = client or httpx.Client(timeout=30)
+        # Enterprise Server has REST under /api/v3 and GraphQL beside it, at /api/graphql.
+        rest = base_url.rstrip("/")
+        self._graphql_url = rest.removesuffix("v3") + "graphql" if rest.endswith("/api/v3") else "graphql"
 
         self._shared, etags = _Shared(), Etags()
 
@@ -237,7 +240,8 @@ class GitHubConnector:
                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "indexer"}
 
     def _run(self, api: Api) -> _Run:
-        return _Run(api, self._now, self._include, self._token().startswith("ghs_"), self._shared)
+        return _Run(api, self._now, self._include, self._token().startswith("ghs_"), self._shared,
+                    self._graphql_url)
 
     def sync(self, cursor: str | None, incarnation: Callable[[str], int | None],
              reply_threads: Callable[[str], set[str]] | None = None) -> Iterator[SyncBatch]:
@@ -252,9 +256,9 @@ class _Run:
     source = GitHubConnector.source
 
     def __init__(self, api: Api, now: Callable[[], float], include: set[str], installation: bool,
-                 shared: _Shared) -> None:
+                 shared: _Shared, graphql_url: str) -> None:
         self._api, self._now, self._include, self._installation = api, now, include, installation
-        self._shared = shared
+        self._shared, self._graphql_url = shared, graphql_url
         self._failed: list[tuple[str, HttpError]] = []      # what could not be read, for the end of the run
         self._counts: dict[str, tuple[int, datetime]] = {}  # issues and pull requests, and when we asked
         self._org_groups: dict[str, str] = {}       # organisation login to the group of its members
@@ -292,7 +296,7 @@ class _Run:
         return datetime.fromtimestamp(self._now(), UTC)
 
     def _graphql(self, query: str, variables: dict[str, Any], tolerate: Collection[str] = ()) -> dict:
-        reply = self._api.post("graphql", {"query": query, "variables": variables}).json()
+        reply = self._api.post(self._graphql_url, {"query": query, "variables": variables}).json()
         kinds = {e.get("type", "unknown") for e in reply.get("errors") or ()}
         if kinds - set(tolerate) or reply.get("data") is None:
             raise GraphQLError(f"GraphQL failed: {', '.join(sorted(kinds)) or 'no data'}")

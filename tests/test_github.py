@@ -487,6 +487,27 @@ def test_a_missing_tree_is_otherwise_a_failure_that_keeps_no_unconfirmed_documen
     assert documents(store) == {"README.md"}
 
 
+@pytest.mark.parametrize("base", ["https://ghe.acme.test/api/v3", "https://ghe.acme.test/api/v3/"])
+def test_enterprise_server_has_graphql_beside_its_rest_api(hub, base):
+    asked = []
+
+    def enterprise(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        asked.append(path)
+        if path != "/api/graphql" and not path.startswith("/api/v3/"):
+            return httpx.Response(404, json={})
+        plain = "/graphql" if path == "/api/graphql" else path.removeprefix("/api/v3")
+        return hub.handle(httpx.Request(request.method, request.url.copy_with(path=plain),
+                                        headers=request.headers, content=request.content))
+
+    c = GitHubConnector(hub.token, httpx.Client(transport=httpx.MockTransport(enterprise)),
+                        base_url=base, now=lambda: hub.time, sleep=hub.sleep)
+    store = MiniStore()
+    store.run(c.sync(None, store.incarnation))
+    assert "/api/graphql" in asked and "/api/v3/graphql" not in asked
+    assert "README.md" in documents(store)
+
+
 def test_comments_nobody_sees_at_github_are_not_stored(hub):
     hidden = "<!-- HIDDEN acme/site#1 -->"
     hub.issue(10, 5, f"Title {hidden}", f"Body {hidden}\n```\n<!-- shown in code -->\n```\n<!-- HIDDEN too")
