@@ -304,6 +304,12 @@ class GitHubLab(Lab):
         h = self.hub
         asha, ben = self.emails
         private = ("cnrprivate", "cnrcomment", "cnrfile", "cnrreview")
+        def all_deleted_and_a_reader_removed() -> None:
+            h.repos[10]["readers"].remove("ben")
+            h.repos[10]["comments"].pop(self.comment)
+            h.repos[10]["more"][2]["reviews"].clear()
+            h.repos[10]["files"].clear()
+
         return {
             "removed from a private repository": Change(
                 lambda: h.repos[10]["readers"].remove("ben"), (PRIVATE, both(ben, *private))),
@@ -312,18 +318,23 @@ class GitHubLab(Lab):
                 (OPEN, both(ben, "cnropen", "cnrgone"))),
             "issue deleted": Change(
                 lambda: h.repos[20]["issues"].pop(2), (DELETED, both(f"{asha} {ben}", "cnrgone")),
-                unknowable="issues$"),
+                unknowable="issues$|/repos/acme/site$"),
             "comment deleted": Change(
                 lambda: h.repos[10]["comments"].pop(self.comment),
                 (DELETED, both(f"{asha} {ben}", "cnrcomment")),
-                unknowable="comments$"),
+                unknowable="comments$|/repos/acme/api$"),
             "review deleted": Change(
                 lambda: h.repos[10]["more"][2]["reviews"].clear(),
                 (DELETED, both(f"{asha} {ben}", "cnrreview")),
-                unknowable="Review"),
+                unknowable="Review|/repos/acme/api$"),
             "file deleted": Change(
                 lambda: h.repos[10]["files"].clear(), (DELETED, both(f"{asha} {ben}", "cnrfile")),
-                unknowable="trees|user/repos"),
+                unknowable="trees|user/repos|/repos/acme/api$"),
+            # What nobody can know about a deletion must not delay what is known about a reader.
+            "all deleted and a reader removed": Change(
+                all_deleted_and_a_reader_removed,
+                (PRIVATE, both(ben, *private)), (DELETED, both(asha, "cnrcomment", "cnrreview", "cnrfile")),
+                unknowable="comments$|Review|trees|user/repos|/repos/acme/api$"),
         }
 
 
@@ -393,6 +404,7 @@ def leaks(source: str, change_name: str, kind: str | None, how: str, restarts: b
     if kind is not None:
         lab.fail(kind, how)
     knowable = kind is None or not re.search(change.unknowable, kind)
+    urgent = change.within == PRIVATE or any(delay == PRIVATE for delay, _ in change.delays)
     started, found, turn = lab.now(), [], 0
     while not found:
         age = lab.now() - started
@@ -408,12 +420,12 @@ def leaks(source: str, change_name: str, kind: str | None, how: str, restarts: b
         turn += 1
         now, when = place.readable(), f"{age.total_seconds() / 3600:.1f} h later"
         found += place.wrong(when, lab.facts())
-        for delay, facts in change.delays if knowable else ():
-            if age > delay:
+        for delay, facts in change.delays:
+            if age > delay and (knowable or delay != DELETED):
                 found += [f"{when}: {who} still reads {canary}" for who, canary in sorted(now & facts)]
         if age > change.within:
             break
-        lab.later(STEP if age < 2 * HOUR else 4 * HOUR)
+        lab.later(8 * HOUR if age >= 2 * HOUR else STEP if urgent else HOUR)
     if not found:
         lab.mend()
         for _ in range(4):
@@ -445,6 +457,10 @@ def scenarios(source: str) -> Iterator[tuple[str, str | None, str, bool]]:
 
 SAMPLE = [
     ("slack", "removed from a busy private channel", "conversations.members", "internal_error", True),
+    ("slack", "excluded busy channel gets a new id", None, "", False),
+    ("slack", "excluded channel vanishes, then has a new id", None, "", False),
+    ("linear", "issue deleted", "ProjectTeams", "refused", False),
+    ("linear", "account with a shared issue deactivated", "Users", "refused", False),
     ("slack", "removed from a private channel", "users.conversations", "missing_scope", False),
     ("slack", "only reply deleted", "users.list", "internal_error", True),
     ("linear", "removed from a private team", "TeamMembers", "refused", True),
@@ -454,21 +470,33 @@ SAMPLE = [
     ("github", "repository made private", "/user/repos", "500", False),
     ("github", "issue deleted", "query Emails", "403", True),
 ]
-# Open findings in docs/STATUS.md. Strict: the test fails once a fix arrives, and the mark goes.
-OPEN_FINDINGS = [
-    ("linear", "issue deleted", "ProjectTeams", "refused", False),
-    ("linear", "account with a shared issue deactivated", "Users", "refused", False),
-    ("slack", "excluded busy channel gets a new id", None, "", False),
-    ("slack", "excluded channel vanishes, then has a new id", None, "", False),
-]
 
 
-@pytest.mark.parametrize(
-    "scenario", [*SAMPLE, *(pytest.param(s, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                                    reason="docs/STATUS.md, findings 1 to 3"))
-                            for s in OPEN_FINDINGS)], ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
+@pytest.mark.parametrize("scenario", SAMPLE, ids=lambda s: f"{s[0]}, {s[1]}, {s[2]} fails")
 def test_nobody_reads_more_than_the_source_allows(scenario, tmp_path):
     assert leaks(*scenario, tmp_path) == []
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_repository_that_github_will_not_confirm(status, tmp_path):
+    """Its deletions cannot be known (docs/setup/github.md). Everything else still has to work."""
+    lab = GitHubLab()
+    asha, ben = lab.emails
+    place = Installation(lab, tmp_path)
+    place.scheduler.run_once(sweep=True)
+    assert place.readable() == lab.facts()
+    lab.later(HOUR)
+    lab.changes()["all deleted and a reader removed"].apply()
+    lab.fail("/repos/acme/api", str(status))
+    assert place.scheduler.run_once(sweep=True) is False
+    assert place.readable() == both(asha, *lab.canaries) | both(ben, "cnropen", "cnrgone")
+    [sweep] = [job for job in place.scheduler.status() if job.kind == "sweep"]
+    assert "github:repo:10" in sweep.last_error and "github:repo:20" not in sweep.last_error
+    lab.mend()
+    lab.later(HOUR)
+    assert place.scheduler.run_once(sweep=True) is True
+    assert place.readable() == both(f"{asha} {ben}", "cnropen", "cnrgone") | both(asha, "cnrprivate")
+    place.store.close()
 
 
 def main(sources: list[str]) -> int:
@@ -477,6 +505,8 @@ def main(sources: list[str]) -> int:
     for source in sources or list(LABS):
         for change, kind, how, restarts in scenarios(source):
             total += 1
+            if total % 25 == 0:
+                print(f"{total} scenarios done, now {source}", flush=True)
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
                 try:
                     found = leaks(source, change, kind, how, restarts, Path(folder))
@@ -485,7 +515,7 @@ def main(sources: list[str]) -> int:
             if found:
                 failed += 1
                 print(f"{source} | {change} | {kind} {how} | restarts {restarts} | {found[:3]}", flush=True)
-    print(f"{total} scenarios, {failed} with findings")
+    print(f"{total} scenarios, {failed} with findings", flush=True)
     return 1 if failed else 0
 
 
