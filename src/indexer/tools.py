@@ -221,10 +221,15 @@ HIDDEN_CHANNEL = "#unknown-channel"
 def clean(text: str) -> str:
     """Remove characters a reader cannot see, and stop markup from running or loading anything."""
     text = text.replace("\r\n", "\n")
+    if unseen := {c for c in set(text) if _hidden(c)}:
+        text = _without(text, unseen)
+    return _ACTIVE_TAG.sub("&lt;", text.replace("![", "[image: "))
+
+
+def _without(text: str, unseen: set[str]) -> str:
     kept = {m.start() for m in _JOINER.finditer(text)}
     kept |= {m.start() for m in _EMOJI_STYLE.finditer(text) if _styled_emoji(text, m.start())}
-    text = "".join(c for i, c in enumerate(text) if i in kept or not _hidden(c))
-    return _ACTIVE_TAG.sub("&lt;", text.replace("![", "[image: "))
+    return "".join(c for i, c in enumerate(text) if i in kept or c not in unseen)
 
 
 def _hidden(char: str) -> bool:

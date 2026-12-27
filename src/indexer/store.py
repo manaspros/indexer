@@ -39,6 +39,7 @@ from .models import (
     SyncBatch,
 )
 from .ports import ChunkIndex, RefExtractor
+from .sql import rows_at_once
 
 log = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -166,6 +167,7 @@ usable AS (
         AS oldest
     FROM containers WHERE acl_complete AND acl_mode IN ('members', 'restricted')
         AND observed_at >= CASE acl_mode WHEN 'members' THEN :oldest_members ELSE :oldest_restricted END
+        AND (:among IS NULL OR id {_IN.replace("?", ":among")})
 )
 SELECT id, source, acl_mode FROM usable
 WHERE acl_mode = 'members' AND source {_IN.replace("?", ":member_of")}
@@ -173,7 +175,7 @@ UNION ALL
 SELECT c.id, c.source, c.acl_mode FROM mine
 CROSS JOIN acl_principals a ON a.principal_id = mine.id
 CROSS JOIN usable c ON c.id = a.container_id
-WHERE mine.observed_at >= c.oldest
+WHERE mine.observed_at >= c.oldest AND (:among IS NULL OR a.container_id {_IN.replace("?", ":among")})
 """
 
 
@@ -357,10 +359,12 @@ class SqliteStore:
 
     def recheck(self, scope: Scope, item_ids: Sequence[str]) -> set[str]:
         with self._snapshot() as db:
-            allowed = scope.containers & self._resolve(db, scope.caller).containers
+            holding = _column(db, f"SELECT container_id FROM items WHERE id {_IN}", _json(item_ids))
+            allowed = self._resolve(db, scope.caller, holding & scope.containers).containers
             return _readable_items(db, allowed, item_ids)
 
-    def _resolve(self, db: sqlite3.Connection, caller: Caller) -> Scope:
+    def _resolve(self, db: sqlite3.Connection, caller: Caller, among: set[str] | None = None) -> Scope:
+        """From current state. With `among`, leaves out every other container."""
         [(version,)] = db.execute("SELECT version FROM acl_version")
         oldest = self._oldest_allowed()
         # An old record cannot show that an account is still active, so it counts for nothing, even where a
@@ -374,13 +378,16 @@ class SqliteStore:
                 _json(identity.principals_of(db, caller.person_id)),
             ),
         ).fetchall()
-        readable = db.execute(
-            _READABLE,
+        readable = rows_at_once(
+            db,
+            "id, source, acl_mode",
+            f"FROM ({_READABLE})",
             {
                 "accounts": _json(id for id, _, _ in accounts),
                 "member_of": _json({source for _, source, is_member in accounts if is_member}),
                 "oldest_members": oldest["members"],
                 "oldest_restricted": oldest["restricted"],
+                "among": None if among is None else _json(among),
             },
         )
         permitted = {id for id, source, mode in readable if self._permitted(caller, id, source, mode)}
@@ -408,9 +415,9 @@ class SqliteStore:
     def chunks(self, scope: Scope, ids: Sequence[int]) -> dict[int, Chunk]:
         with self._view(scope) as (db, containers):
             rows = db.execute(f"SELECT {_CHUNK} FROM chunks WHERE id {_IN}", (_json(ids),))
-            return {
-                chunk.id: chunk for chunk in [Chunk(*row) for row in rows] if chunk.container_id in containers
-            }
+            chunks = [Chunk(*row) for row in rows]
+            readable = containers.intersection(chunk.container_id for chunk in chunks)
+            return {chunk.id: chunk for chunk in chunks if chunk.container_id in readable}
 
     def thread(self, scope: Scope, thread_id: str) -> list[Item]:
         with self._view(scope) as (db, containers):
@@ -419,7 +426,7 @@ class SqliteStore:
                 " SELECT container_id FROM items WHERE id = ?1",
                 (thread_id,),
             ).fetchall()
-            readable = _json(id for (id,) in rows if id in containers)
+            readable = _json(containers.intersection(id for (id,) in rows))
             rows = db.execute(
                 f"SELECT {_ITEM} FROM items WHERE id IN"
                 " (SELECT id FROM items WHERE (thread_id = ?1 OR id = ?1)"
@@ -454,7 +461,8 @@ class SqliteStore:
                 f" WHERE thread_id {_IN} AND id != thread_id",
                 (_json(item_ids),),
             ).fetchall()
-            answered = {root for root, container_id in rows if container_id in containers}
+            readable = containers.intersection(container_id for _, container_id in rows)
+            answered = {root for root, container_id in rows if container_id in readable}
             return _readable_items(db, containers, answered)
 
     def find(self, scope: Scope, keys: Sequence[str]) -> dict[str, list[str]]:
@@ -469,8 +477,7 @@ class SqliteStore:
 
     def container_names(self, scope: Scope) -> dict[str, str]:
         with self._view(scope) as (db, containers):
-            rows = db.execute(f"SELECT id, name FROM containers WHERE id {_IN}", (_json(scope.containers),))
-            return {id: name for id, name in rows.fetchall() if id in containers}
+            return {id: containers.names[id] for id in containers.intersection(scope.containers)}
 
     def cursor(self, source: str) -> str | None:
         with self._snapshot() as db:
@@ -498,8 +505,7 @@ class SqliteStore:
 
     def freshness(self, scope: Scope) -> dict[str, datetime]:
         with self._view(scope) as (db, containers):
-            rows = db.execute(f"SELECT id, source FROM containers WHERE id {_IN}", (_json(scope.containers),))
-            sources = {source for id, source in rows.fetchall() if id in containers}
+            sources = {containers.sources[id] for id in containers.intersection(scope.containers)}
             rows = db.execute(
                 f"SELECT source, synced_at FROM sync_state WHERE synced_at IS NOT NULL AND source {_IN}",
                 (_json(sources),),
@@ -589,19 +595,26 @@ class _Containers:
         self._db = db
         self._scope = scope.containers
         self._oldest_allowed = oldest_allowed
-        self._usable: dict[str, bool] = {}
+        self._checked: set[str] = set()
+        # Of every container that intersection() found readable.
+        self.names: dict[str, str] = {}
+        self.sources: dict[str, str] = {}
 
-    def __contains__(self, container_id: str) -> bool:
-        if container_id not in self._scope:
-            return False
-        if container_id not in self._usable:
-            row = self._db.execute(
-                "SELECT acl_complete, acl_mode, observed_at FROM containers WHERE id = ?", (container_id,)
-            ).fetchone()
-            self._usable[container_id] = bool(
-                row and row[0] and row[2] >= self._oldest_allowed.get(row[1], float("inf"))
+    def intersection(self, ids: Iterable[str]) -> set[str]:
+        """Those that may be read. One statement however many there are: a scope can hold thousands."""
+        asked = self._scope.intersection(ids)
+        if unknown := asked - self._checked:
+            usable = rows_at_once(
+                self._db,
+                "id, name, source",
+                f"FROM containers WHERE id {_IN} AND acl_complete"
+                " AND observed_at >= CASE acl_mode WHEN 'members' THEN ? WHEN 'restricted' THEN ? END",
+                (_json(unknown), self._oldest_allowed["members"], self._oldest_allowed["restricted"]),
             )
-        return self._usable[container_id]
+            self._checked |= unknown
+            self.names |= {id: name for id, name, _ in usable}
+            self.sources |= {id: source for id, _, source in usable}
+        return asked & self.names.keys()
 
 
 class _Apply:
@@ -1150,9 +1163,9 @@ def _excluded(db: sqlite3.Connection, admin: AdminRules, ids: set[str]) -> set[s
     if not admin.excluded_containers and not admin.excluded_sources:
         return set()
     parents, former = defaultdict(set), defaultdict(set)
-    for id, parent in db.execute("SELECT container_id, parent_id FROM container_parents"):
+    for id, parent in rows_at_once(db, "container_id, parent_id", "FROM container_parents"):
         parents[id].add(parent)
-    for id, former_id in db.execute("SELECT container_id, former_id FROM former_ids"):
+    for id, former_id in rows_at_once(db, "container_id, former_id", "FROM former_ids"):
         former[id].add(former_id)
 
     named: dict[str, bool] = {}
@@ -1185,24 +1198,26 @@ def _reachable(start: str, following: Callable[[str], Iterable[str] | None]) -> 
 def _readable_items(
     db: sqlite3.Connection, containers: frozenset[str] | _Containers, ids: Iterable[str]
 ) -> set[str]:
-    rows = db.execute(f"SELECT id, container_id FROM items WHERE id {_IN}", (_json(ids),))
-    return {id for id, container_id in rows if container_id in containers}
+    rows = db.execute(f"SELECT id, container_id FROM items WHERE id {_IN}", (_json(ids),)).fetchall()
+    readable = containers.intersection(container_id for _, container_id in rows)
+    return {id for id, container_id in rows if container_id in readable}
 
 
 def _appearing(db: sqlite3.Connection, containers: _Containers, principal_ids: set[str]) -> set[str]:
     """The principals named by a readable item, a change to one, or a relation a source recorded."""
     listed = _json(principal_ids)
     known = _column(db, f"SELECT id FROM principals WHERE id {_IN}", listed)
-    found = set()
-    for principal_id, container_id in db.execute(
-        "SELECT DISTINCT p.principal_id, i.container_id"
+    rows = rows_at_once(
+        db,
+        "principal_id, container_id",
+        "FROM (SELECT DISTINCT p.principal_id, i.container_id"
         " FROM item_principals p JOIN items i ON i.id = p.item_id"
         f" WHERE p.principal_id {_IN} UNION SELECT c.actor_id, i.container_id FROM changes c"
-        f" JOIN items i ON i.id = c.item_id WHERE c.actor_id {_IN}",
+        f" JOIN items i ON i.id = c.item_id WHERE c.actor_id {_IN})",
         (listed, listed),
-    ).fetchall():
-        if container_id in containers:
-            found.add(principal_id)
+    )
+    readable = containers.intersection(container_id for _, container_id in rows)
+    found = {principal_id for principal_id, container_id in rows if container_id in readable}
     if missing := _json(known - found):
         links = [
             _link(row)
@@ -1222,8 +1237,9 @@ def _appearing(db: sqlite3.Connection, containers: _Containers, principal_ids: s
 def _items_with_key(
     db: sqlite3.Connection, containers: frozenset[str] | _Containers, key: str | None
 ) -> set[str]:
-    rows = db.execute("SELECT id, container_id FROM items WHERE key = ?1 OR url_key = ?1", (key,))
-    return {id for id, container_id in rows if container_id in containers}
+    rows = db.execute("SELECT id, container_id FROM items WHERE key = ?1 OR url_key = ?1", (key,)).fetchall()
+    readable = containers.intersection(container_id for _, container_id in rows)
+    return {id for id, container_id in rows if container_id in readable}
 
 
 def _finish_rename_step(db: sqlite3.Connection, indexes: list[ChunkIndex]) -> bool:
