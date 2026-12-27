@@ -38,6 +38,7 @@ class FakeSlack:
         self.log = []
         self.fail = {}              # method, (method, channel) or (method, channel, ts) -> error code
         self.limit_once = set()     # methods that answer 429 one time
+        self.limit_always = set()   # methods that answer 429 every time
         self.page = 200
         self.sockets = []
         self.scopes = None          # the token's scopes, sent with every answer when set
@@ -71,7 +72,7 @@ class FakeSlack:
         p = dict(parse_qsl(request.content.decode()))
         self.calls[method] += 1
         self.log.append((method, p))
-        if method in self.limit_once:
+        if method in self.limit_once or method in self.limit_always:
             self.limit_once.discard(method)
             return httpx.Response(429, headers={"Retry-After": "30"})
         cid = p.get("channel")

@@ -113,6 +113,17 @@ def test_a_wait_longer_than_allowed_is_reported_not_slept():
     assert e.value.retry_at == 10_000 and clock.sleeps == []
 
 
+@pytest.mark.parametrize("refusal", [
+    httpx.Response(429, headers={"Retry-After": "30"}),
+    httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})])
+def test_a_limit_that_outlasts_the_tries_is_reported_as_a_rate_limit(refusal):
+    a, seen, clock = api([refusal] * 3, tries=3)
+    with pytest.raises(RateLimited) as e:
+        a.get("/x")
+    assert len(seen) == 3 and e.value.status == refusal.status_code
+    assert e.value.retry_at > clock.now
+
+
 def test_server_and_network_errors_are_retried_then_reported():
     a, seen, _ = api([httpx.Response(502), httpx.ConnectError("down"), httpx.Response(200, json=[])])
     a.get("/x")

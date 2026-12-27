@@ -28,7 +28,7 @@ class HttpError(Exception):
 
 
 class RateLimited(HttpError):
-    """The wait is longer than this caller allows. Resume after retry_at, in epoch seconds."""
+    """The wait is longer than this caller allows, or the limit outlasted the tries. Resume after retry_at, in epoch seconds."""
 
     def __init__(self, message: str, retry_at: float, status: int | None = None) -> None:
         super().__init__(message, status)
@@ -214,8 +214,10 @@ class Api:
         if params:
             url = url.copy_merge_params({k: v for k, v in params.items() if v is not None})
         what = f"{method} {url.path}"
+        refused: int | None = None      # the status, if the last answer was a rate limit
         for attempt in range(self.tries):
             self._wait_until(self._not_before, what)
+            refused = None
             tag = etags.tag(str(url)) if etags else None
             ask = {"If-None-Match": tag} if tag else {}
             try:
@@ -232,6 +234,7 @@ class Api:
             limited = self.limited(response)
             self._note_budget(response, limited, attempt)
             if limited:
+                refused = response.status_code
                 continue
             if response.status_code >= 500 and attempt + 1 < self.tries:
                 self.sleep(2.0 ** attempt)
@@ -245,6 +248,9 @@ class Api:
                     etags.keep(str(url), response)
                 return response
             raise HttpError(f"{what}: HTTP {response.status_code}", response.status_code, response.text)
+        if refused is not None:
+            raise RateLimited(f"{what}: rate limited, gave up after {self.tries} tries",
+                              max(self._not_before, self.now()), refused)
         raise HttpError(f"{what}: gave up after {self.tries} tries")
 
     def _note_budget(self, response: httpx.Response, limited: bool, attempt: int) -> None:

@@ -293,6 +293,7 @@ class SlackError(RuntimeError):
         self.needed = needed if isinstance(needed, str) and _SCOPE_NAMES.fullmatch(needed) else ""
         super().__init__(f"Slack {method} failed: {code}" + (f" (needs {self.needed})" if self.needed else ""))
         self.code = code
+        self.retry_at: float | None = None      # set for a rate limit, so that the next run waits
         self.temporary = code in TEMPORARY or code.startswith(("http_5", "network"))
         self.stops = code in STOPS
 
@@ -336,7 +337,9 @@ class SlackApi:
                 response = self._apis[method].post(method, data=params)
                 data = response.json()
             except RateLimited as e:
-                raise SlackError(method, "ratelimited") from e
+                limited = SlackError(method, "ratelimited")
+                limited.retry_at = e.retry_at
+                raise limited from e
             except HttpError as e:
                 raise SlackError(method, f"http_{e.status}" if e.status else "network") from e
             if scopes := response.headers.get("x-oauth-scopes"):

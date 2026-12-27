@@ -414,6 +414,18 @@ def test_rate_limits_are_respected(slack):
     assert slack.waited >= 60       # 50 a minute, plus Slack's own 30 seconds
 
 
+def test_a_rate_limit_that_stays_ends_the_run_and_is_called_one(slack):
+    slack.post("CPUB", "a")
+    slack.post("CPRIV", "b")
+    slack.limit_always = {"conversations.history"}
+    with pytest.raises(SlackError) as error:
+        list(slack.connector().sync(None, lambda container: 1))
+    assert error.value.code == "ratelimited" and error.value.stops
+    assert error.value.retry_at >= slack.now.timestamp() + 30
+    assert slack.calls["conversations.history"] == 5        # one request's tries, for one channel
+    assert slack.calls["auth.test"] == 1                    # nothing asks whether Slack is down
+
+
 def test_waiting_for_our_own_pace_does_not_block_other_threads(slack):
     held = []
 
