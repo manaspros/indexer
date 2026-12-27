@@ -266,7 +266,7 @@ def make_item(channel: str, message: Json, user_name: Callable[[str], str],
     created = ts_time(ts)
     url = f"{base_url}archives/{channel}/p{ts.replace('.', '')}" if base_url else None
     if url and root != ts:
-        url += f"?thread_ts={root}&cid={channel}"      # without these, Slack opens the channel, not the thread
+        url += f"?thread_ts={root}&cid={channel}"      # or Slack opens the channel, not the thread
     return Item(
         id=message_id(channel, ts), source="slack", container_id=channel_id(channel), kind="message",
         # Replies are found through their root, so the root's title says what the thread is about.
@@ -291,7 +291,8 @@ class SlackError(RuntimeError):
     def __init__(self, method: str, code: str, needed: object = ""):
         # Only what looks like scope names: this is shown to people and written to logs.
         self.needed = needed if isinstance(needed, str) and _SCOPE_NAMES.fullmatch(needed) else ""
-        super().__init__(f"Slack {method} failed: {code}" + (f" (needs {self.needed})" if self.needed else ""))
+        wants = f" (needs {self.needed})" if self.needed else ""
+        super().__init__(f"Slack {method} failed: {code}{wants}")
         self.code = code
         self.retry_at: float | None = None      # set for a rate limit, so that the next run waits
         self.temporary = code in TEMPORARY or code.startswith(("http_5", "network"))

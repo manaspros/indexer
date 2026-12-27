@@ -900,8 +900,8 @@ class _Run:
         return {p: h for p, h in files.items() if is_document(p) or p == owners}, sha
 
     def _no_files(self, repo: dict) -> bool:
-        """GitHub answers 404 for the tree of a branch whose commits left no file. Only the branch naming git's
-        empty tree proves that this is why."""
+        """GitHub answers 404 for the tree of a branch whose commits left no file. Only the branch naming
+        git's empty tree proves that this is why."""
         branch = quote(repo["default_branch"])
         try:
             found = self._api.get(f"repos/{repo['full_name']}/branches/{branch}").json()
@@ -947,7 +947,8 @@ class _Run:
             try:
                 files, run["tree"] = self._tree(repo, repo["default_branch"])
             except HttpError as e:
-                if e.status != 409 and not (isinstance(e, Closed) and e.status == 404 and self._no_files(repo)):
+                gone = isinstance(e, Closed) and e.status == 404
+                if e.status != 409 and not (gone and self._no_files(repo)):
                     raise
                 files, run["tree"] = {}, EMPTY
         # Every batch carries the time this tree was current, however long ago the run began.

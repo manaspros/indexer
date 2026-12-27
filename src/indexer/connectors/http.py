@@ -28,7 +28,8 @@ class HttpError(Exception):
 
 
 class RateLimited(HttpError):
-    """The wait is longer than this caller allows, or the limit outlasted the tries. Resume after retry_at, in epoch seconds."""
+    """The wait is longer than this caller allows, or the limit outlasted the tries. Resume after retry_at,
+    in epoch seconds."""
 
     def __init__(self, message: str, retry_at: float, status: int | None = None) -> None:
         super().__init__(message, status)
