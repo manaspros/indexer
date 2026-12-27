@@ -25,7 +25,7 @@ Repeat `--include` for more repositories, or give only `your-org` for all of the
 
 Issues, pull requests, reviews and comments, `CODEOWNERS`, and documentation files anywhere in the repository: `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.adoc` and READMEs, up to 1 MB each. No code.
 
-Left out: folders of other people's code or of build output (`node_modules`, `bower_components`, `vendor`, `third_party`, `third-party`, `site-packages`, `.venv`, `venv`, `dist`, `build`, `target`), and outside documentation folders also `requirements*.txt`, `constraints*.txt` and `CMakeLists.txt`.
+Left out: everything in `node_modules`, `vendor` and `third_party`. In `bower_components`, `third-party`, `site-packages`, `.venv`, `venv`, `dist`, `build` and `target`, only READMEs and files in a documentation folder (`doc`, `docs`, `documentation`) are read. Outside documentation folders, `requirements*.txt`, `constraints*.txt` and `CMakeLists.txt` are left out.
 
 ## Who can read what
 

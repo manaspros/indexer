@@ -71,9 +71,9 @@ SLOW_CHECK = timedelta(minutes=40)          # the store hides private content an
 RETRIES_PER_SYNC = 50
 
 DOC_FOLDERS = {"doc", "docs", "documentation"}
-# Folders of other people's code and of build output
-VENDORED = {"node_modules", "bower_components", "vendor", "third_party", "third-party", "site-packages",
-            ".venv", "venv", "dist", "build", "target"}
+VENDORED = {"node_modules", "vendor", "third_party"}      # nothing in them is a document
+# Where only READMEs and documentation folders are read: more of other people's code, and build output
+GENERATED = {"bower_components", "third-party", "site-packages", ".venv", "venv", "dist", "build", "target"}
 DOC_SUFFIXES = {"md", "mdx", "markdown", "rst", "txt", "adoc"}
 # Text files that configure a build, unless they are in a documentation folder
 BUILD_FILES = re.compile(r"(requirements|constraints)([-_.].*)?\.txt|cmakelists\.txt")
@@ -155,7 +155,9 @@ def is_document(path: str) -> bool:
     stem, _, suffix = name.rpartition(".")
     if stem == "readme" or name == "readme":
         return suffix in DOC_SUFFIXES or name == "readme"
-    return suffix in DOC_SUFFIXES and bool(DOC_FOLDERS & set(folders) or not BUILD_FILES.fullmatch(name))
+    if suffix not in DOC_SUFFIXES:
+        return False
+    return bool(DOC_FOLDERS & set(folders)) or not (GENERATED & set(folders) or BUILD_FILES.fullmatch(name))
 
 
 def is_markdown(path: str) -> bool:

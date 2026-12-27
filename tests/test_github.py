@@ -435,9 +435,10 @@ def test_codeowners_and_document_rules():
     assert parse_codeowners("# note\n\n*.js  @a  b@c.test # why\n/x\\ y/ @b\n/none\n") == [
         {"path": "*.js", "owners": ["@a", "b@c.test"]}, {"path": "/x y/", "owners": ["@b"]},
         {"path": "/none", "owners": []}]
-    for path in ("src/a.md", "README", "readme.rst", "pkg/README.md", "docs/a/b.md", "web/doc/x.txt"):
+    for path in ("src/a.md", "README", "readme.rst", "pkg/README.md", "dist/readme.md",
+                 "docs/build/a.md", "docs/a/b.md", "web/doc/x.txt"):
         assert is_document(path), path
-    for path in ("docs/logo.png", "dist/readme.md", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
+    for path in ("docs/logo.png", "dist/notes.md", "node_modules/x/README.md", "docs/x.py", "readme.exe"):
         assert not is_document(path), path
 
 
@@ -516,6 +517,16 @@ def test_documents_are_found_anywhere_but_not_in_other_peoples_or_generated_fold
                                                 "web/Build", "target", "site-packages", ".venv")}
     hub.repos[10]["files"] = {p: p for p in kept | left_out | {"src/main.py", "requirements.txt",
                                                               "api/requirements-dev.txt", "CMakeLists.txt"}}
+    hub.truncate = truncate
+    assert documents(synced(hub)[0]) == kept
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_no_folder_rule_drops_what_was_indexed_before(hub, truncate):
+    paths = ("docs/build/deploy.md", "docs/target/x.md", "docs/dist/a.md", "docs/venv/setup.txt",
+             "build/README.md", "target/docs/y.rst", "dist/readme", "site-packages/pkg/README.md")
+    kept = {folder + path for folder in ("", "packages/") for path in paths}
+    hub.repos[10]["files"] = {p: p for p in kept}
     hub.truncate = truncate
     assert documents(synced(hub)[0]) == kept
 
