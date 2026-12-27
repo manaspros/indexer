@@ -94,6 +94,8 @@ Agents get two read-only tools: `search_context` and `read_source`. [What they r
 - **Some deletions can go unnoticed for a while**, if the source refuses to say what was deleted. Only people who can still open that channel, repository or team can read it.
 - **Whoever runs the server can read the whole index.** It isn't encrypted by this program, so use disk encryption.
 - **Prompt injection isn't solved.** Results are marked as untrusted, but a document can still try to mislead your agent.
+- **It controls what it returns, not what happens next.** Text already in an agent's conversation or memory stays there after someone loses access, and an agent with web access could pass it on.
+- **It copies the source's access as it is.** If something private sits in a public channel, everyone who can open that channel can find it here too.
 
 The full rule, with its reasons, is in [Access scopes](docs/research/10-access-scopes.md).
 

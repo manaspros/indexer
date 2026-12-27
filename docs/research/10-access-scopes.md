@@ -1,6 +1,6 @@
 # Access scopes: the rule every part of the design must obey
 
-Version 1, 2026-12-26. The user set this as a core requirement. Evidence and grades are in [papers/permissions-security.md](papers/permissions-security.md); source-specific limits are in [04-connectors-permissions.md](04-connectors-permissions.md). Nothing here is built or tested yet.
+Version 1, 2026-12-26. The user set this as a core requirement. Evidence and grades are in [papers/permissions-security.md](papers/permissions-security.md); source-specific limits are in [04-connectors-permissions.md](04-connectors-permissions.md). This is the original design; [STATUS.md](../STATUS.md) says what is built and tested.
 
 ## 1. The rule
 
