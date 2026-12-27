@@ -37,7 +37,8 @@ indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get ea
 
 ## Same for everyone
 
-- The same text, titles, dates and source names.
+- The same text, titles and source names.
+- **One fixed date, 1 January 2026, on every document.** In the EnterpriseSaga subset, 2,900 of 14,818 documents are dated in the future and 9,115 have no date of their own. Omni and Onyx favour recent documents and indexer doesn't. In a trial, a few future dates gave Omni scores in the millions and pushed out almost every other keyword result. The real dates stay in the text. The price: this comparison says nothing about how well a product uses recency.
 - The same agent model, instructions, limit on tool calls, and two tools: search and read.
 - One to three queries per search call, as our own search takes. Onyx and Omni get each query separately and the lists are merged by rank with the method and constant that we use. That merging is ours, not theirs.
 - At most 40,000 characters per search reply, a limit that our own replies stay under. Each product's own passages are passed on as they are. Above the limit, the first 5 stay whole and the others are shortened around the product's own highlight, so that no document disappears.
@@ -66,4 +67,5 @@ indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get ea
 
 ## Changes
 
+- 27 December 2026, before any score: one fixed date for all documents, after the trial with Omni showed what future dates do.
 - 27 December 2026, before any score: a review of the first draft changed the queries per call, reply limit, document choice, tuning statement, retries and main comparisons.
