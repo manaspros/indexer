@@ -8,17 +8,20 @@ Given the same documents, questions and AI agent, whose search leads to the best
 
 ## What is compared
 
-| Product | Version | Search as its makers recommend it |
+| Product | Version | Search |
 |---|---|---|
 | indexer | A tag made before the first sealed question | Keyword search, 20 results |
 | Omni | 0.2.1 images, digests recorded | Keyword plus meaning (hybrid), `nomic-embed-text-v1.5` |
-| Onyx, raw | 6.0.1 | Hybrid, its default embedding model, no language model |
+| Onyx without its language-model steps | 6.0.1 | Hybrid, its default embedding model |
 | Onyx, full | 6.0.1 | The same, plus a language model that rewrites queries and picks results |
-| Plain BM25 | - | A floor that every product should beat |
+| Plain BM25 | - | A floor: our chunks, one ranked list of 20, without our merging, phrase handling or shortening |
+| indexer, earlier | `bench-candidate-2` | 10 results. Only to confirm our own gain from 20 results; not part of the comparison |
+
+**Main comparisons, fixed now:** indexer against Omni, and indexer against the best Onyx version that was run. Only these two are corrected for multiple comparisons; the rest is description.
 
 Onyx's full search needs a paid model key. If it isn't run, every table says "Onyx without its language-model steps", because that version may understate Onyx.
 
-**Settings changed for the others, always in their favour:** Omni's limit on meaning-based search goes from 1 to 10 seconds, its processor and memory limits go up, and searches ask for hybrid mode. A run counts only if its log shows no fallback to keyword-only search.
+**Settings changed for the others, always in their favour:** Omni's limit on meaning-based search goes from 1 to 10 seconds, its processor and memory limits go up, and searches ask for hybrid mode. If the log shows a fallback to keyword-only search, the question is run again, up to three times. If it still happens, the answer counts as Omni's result on this laptop, and is marked.
 
 ## Data
 
@@ -30,15 +33,18 @@ Onyx's full search needs a paid model key. If it isn't run, every table says "On
 
 indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get each product working, and are never reported as the comparison.
 
-**Documents.** Our current subset took its wrong-answer documents from keyword search. The new one takes equal numbers from keyword search and from a meaning-based model that none of the products uses, plus random others. It is frozen before any product is scored.
+**Documents.** Our current subset took its wrong-answer documents from keyword search. The new one searches all 809,170 documents twice, with keywords and with a small, fast meaning-based model that none of the products uses. It takes equal numbers from both, for the question and for the reference answer, plus random others. The small model is first checked against a stronger one on a sample. It is frozen before any product is scored.
 
 ## Same for everyone
 
 - The same text, titles, dates and source names.
 - The same agent model, instructions, limit on tool calls, and two tools: search and read.
-- The same limit on characters per search reply. The number of results is each product's own, up to that limit.
-- The same number of hours for setup and tuning, on the development questions only.
+- One to three queries per search call, as our own search takes. Onyx and Omni get each query separately and the lists are merged by rank with the method and constant that we use. That merging is ours, not theirs.
+- At most 40,000 characters per search reply, a limit that our own replies stay under. Each product's own passages are passed on as they are. Above the limit, the first 5 stay whole and the others are shortened around the product's own highlight, so that no document disappears.
+- Products take turns, question by question, with the same Claude Code version, so usage limits and model changes affect all of them alike.
 - One reader who can open everything. Access is tested apart, as pass or fail. Onyx sells source permissions separately, so there it says "not offered in the free edition", not "failed".
+
+**Tuning was not equal, and can't be made equal now.** We tuned indexer on the 150 development questions through a failure analysis and four versions. Onyx and Omni each get a fixed budget of settings to try and one failure analysis of the same kind, on the same questions.
 
 ## Scoring
 
@@ -46,8 +52,8 @@ indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get ea
 - The judge sees the question, the reference and the answer, never the product. A second model from another family judges a sample if a key is available; otherwise a second Claude model does, and the report says so.
 - Labels are checked, without product names, on questions where the products disagree.
 - Differences are paired by question, with 95% intervals clustered by project where the data names one, and corrected for the number of comparisons.
-- 430 questions can detect a difference of about 6 to 7 points. **If the interval includes zero, it is a tie.**
-- Failed calls are retried and counted, never scored as wrong answers.
+- 430 questions can probably detect a difference of about 6 to 7 points. **If the interval includes zero, the report says "no difference shown", not "equal".**
+- A failed call is tried up to three times. After that it stays out of the score and gets its own line, with a second score that counts it as wrong.
 - Also reported: evidence shown, text read, cost, seconds, memory and setup time.
 
 ## Ways this can still favour us
@@ -60,4 +66,4 @@ indexer was tuned on 150 EnterpriseSaga questions. Those are used only to get ea
 
 ## Changes
 
-None yet.
+- 27 December 2026, before any score: a review of the first draft changed the queries per call, reply limit, document choice, tuning statement, retries and main comparisons.
