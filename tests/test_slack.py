@@ -105,6 +105,37 @@ def test_items_carry_thread_author_time_and_canonical_url(slack):
     assert first.created_at.microsecond == 100
 
 
+def test_a_link_to_a_reply_opens_it_in_its_thread(slack):
+    root = slack.post("CPUB", "Ship on Friday?", ago=2 * DAY)
+    reply = slack.post("CPUB", "Yes", thread=root, ago=DAY)
+    shared = slack.post("CPUB", "Also seen here", thread=root, ago=DAY, subtype="thread_broadcast")
+    _, mirror = synced(slack)
+
+    def url(stamp):
+        return mirror.items[f"slack:msg:CPUB/{stamp}"].url
+
+    def plain(stamp):
+        return f"https://acme.slack.com/archives/CPUB/p{stamp.replace('.', '')}"
+    assert url(root) == plain(root)
+    assert url(reply) == f"{plain(reply)}?thread_ts={root}&cid=CPUB"
+    assert url(shared) == f"{plain(shared)}?thread_ts={root}&cid=CPUB"
+
+
+def test_a_pasted_link_to_a_reply_still_finds_it_in_the_real_store(slack, tmp_path):
+    root = slack.post("CPUB", "Ship on Friday?", ago=2 * DAY)
+    reply = slack.post("CPUB", "Yes", thread=root, ago=DAY)
+    path = f"https://acme.slack.com/archives/CPUB/p{reply.replace('.', '')}"
+    pasted = slack.post("CPUB", f"As agreed: <{path}?thread_ts={root}&amp;cid=CPUB>")
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", extract_refs=extract_refs, clock=lambda: slack.now)) as store:
+        for batch in connector.sync(None, store.incarnation, store.reply_threads):
+            store.apply(batch)
+        scope = store.resolve_scope(Caller(store.person_of("slack:user:UASHA"), Grant()))
+        found = f"slack:msg:CPUB/{reply}"
+        assert store.find(scope, [path]) == {path: [found]}
+        assert found in {link.dst for link in store.links(scope, f"slack:msg:CPUB/{pasted}")}
+
+
 def test_join_messages_and_deletion_markers_are_not_items(slack):
     slack.post("CPUB", "<@UBEN> has joined the channel", subtype="channel_join")
     root = slack.post("CPUB", "This message was deleted.", subtype="tombstone")

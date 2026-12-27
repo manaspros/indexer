@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import threading
@@ -1409,7 +1410,7 @@ def _item_row(item: Item, observed_at: float) -> tuple[Any, ...]:
         item.thread_id,
         item.status,
         json.dumps(item.properties, sort_keys=True),
-        _key(item.url),
+        _key(item.url and _SLACK_THREAD.sub(r"\1", item.url)),
         _key(key) if isinstance(key, str) else None,
         observed_at,
     )
@@ -1443,6 +1444,10 @@ def _link(row: Sequence[str]) -> Link:
 
 def _link_row(link: Link) -> tuple[str, ...]:
     return (link.src, link.rel, link.dst, link.basis, json.dumps(link.evidence), link.origin)
+
+
+# A Slack reply's URL also names its thread. Text that refers to the message is read without that part.
+_SLACK_THREAD = re.compile(r"^(https://[\w.-]+\.slack\.com/archives/\w+/p\d+)\?.*")
 
 
 def _key(text: str | None) -> str | None:

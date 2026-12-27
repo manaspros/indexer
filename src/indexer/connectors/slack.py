@@ -259,13 +259,16 @@ def make_item(channel: str, message: Json, user_name: Callable[[str], str],
     shared = [a["from_url"] for a in message.get("attachments") or []
               if a.get("is_share") and a.get("from_url")]
     created = ts_time(ts)
+    url = f"{base_url}archives/{channel}/p{ts.replace('.', '')}" if base_url else None
+    if url and root != ts:
+        url += f"?thread_ts={root}&cid={channel}"      # without these, Slack opens the channel, not the thread
     return Item(
         id=message_id(channel, ts), source="slack", container_id=channel_id(channel), kind="message",
         # Replies are found through their root, so the root's title says what the thread is about.
         title=author if root != ts else f"{author}: {_headline(body)}",
         body=body, created_at=created, updated_at=max(created, ts_time(edited)),
         author_id=user_id(user) if user else None,
-        url=f"{base_url}archives/{channel}/p{ts.replace('.', '')}" if base_url else None,
+        url=url,
         thread_id=message_id(channel, root),
         properties={"linked_urls": [_PERMALINK.sub(r"\1", u) for u in shared]} if shared else {})
 
