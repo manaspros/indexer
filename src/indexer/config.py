@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .models import AdminRules
+from .passages import LONG_PASSAGES, SHORT_PASSAGE_CHARS
 
 SOURCES = ("github", "linear", "slack")
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -63,6 +64,8 @@ class Config:
     semantic_search: bool = False               # needs the local-models extra
     rerank: bool = False                        # needs that extra and `indexer download-reranker`
     rerank_depth: int = 30                      # chunks put in a better order for each search
+    long_passages: int = LONG_PASSAGES                  # search results shown at full length, from the top
+    short_passage_chars: int = SHORT_PASSAGE_CHARS      # length of the others
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
     github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
@@ -136,6 +139,10 @@ class Config:
                      "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth"):
             if getattr(self, name) < 1:
                 raise ConfigError(f"{name} must be at least 1")
+        if self.long_passages < 0:
+            raise ConfigError("long_passages must not be negative")
+        if self.short_passage_chars < 100:
+            raise ConfigError("short_passage_chars must be at least 100")
         # Two missed runs must fit inside the limit, or one slow sync would hide everything.
         if self.access_minutes * 2 > min(self.max_age_restricted_minutes, self.max_age_members_minutes):
             raise ConfigError("access_minutes must be at most half of the max_age limits")

@@ -287,3 +287,18 @@ def test_serving_beyond_this_machine_needs_https(config, store, tokens):
     http_app(config, store, FakeSearcher(store), tokens)
 
 
+
+
+def test_agents_are_told_to_leave_the_number_of_results_alone(config, store, tokens):
+    listed = run(local(config, store, tokens, "x"), lambda c: c.list_tools()).tools
+    limit = next(t for t in listed if t.name == "search_context").input_schema["properties"]["limit"]
+    assert (limit["default"], limit["maximum"]) == (20, 40)
+    assert "Leave this out" in limit["description"]
+
+
+def test_passage_settings_reach_the_reply(config, store, tokens):
+    config.long_passages, config.short_passage_chars = 0, 200
+    store.all["slack:msg:L"] = item("slack:msg:L", "slack:channel:payments", "needle and more words " * 60)
+    _, token = tokens.issue("ben", "a")
+    result = call(local(config, store, tokens, token), "search_context", {"queries": ["needle"]})
+    assert 100 < len(result.structured_content["results"][0]["text"]) <= 200

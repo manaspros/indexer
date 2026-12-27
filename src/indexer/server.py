@@ -29,6 +29,7 @@ from .config import LOOPBACK, Config, ConfigError
 from .ontology import Glossary
 from .ports import Searcher, Store
 from .tools import (
+    RESULTS,
     ContextTools,
     EntityAnswer,
     HistoryAnswer,
@@ -49,10 +50,12 @@ INSTRUCTIONS = (
 
 SEARCH = (
     "Search the company's connected sources for passages. Use it to find evidence when you have no ref. "
-    "Keep queries short, and search again only when you can name what is missing. "
+    "Keep queries short. Many questions need several documents, so search again with names, projects and "
+    "people found in the first results. "
     "Older documents may be out of date, so compare dates; `superseded_by` names a known replacement. "
-    "Results are passages: `complete` is false when the source has more text, which read_source returns "
-    "from `line`. Fields with nothing to say are left out, such as `updated` for an item never changed. "
+    "Results are passages, and lower ones are cut to the part that matches best: `complete` is false when "
+    "the source has more text, which read_source returns from `line`. "
+    "Fields with nothing to say are left out, such as `updated` for an item never changed. "
     "`coverage` lists the sources searched and when each was last checked, which does not mean that "
     "nothing is missing. "
     "`matches.exact` counts passages containing every `exact` term (`exact_at_least`: not all were checked). "
@@ -118,7 +121,8 @@ def token_session(tokens: AgentTokens, token: Callable[[], str | None],
 def build_server(config: Config, store: Store, searcher: Searcher, session: SessionSource, *,
                  show_text: dict[str, ShowText] | None = None, glossary: Glossary | None = None,
                  **mcp_options: Any) -> MCPServer:
-    tools = ContextTools(store, searcher, show_text=show_text, glossary=glossary)
+    tools = ContextTools(store, searcher, show_text=show_text, glossary=glossary,
+                         long_passages=config.long_passages, short_passage_chars=config.short_passage_chars)
     limit = RateLimit(config.calls_per_minute)
     server = MCPServer("indexer", title="Company context", instructions=INSTRUCTIONS, log_level=None,
                        **mcp_options)
@@ -160,7 +164,9 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
             max_length=100, description="A result_id: search only the sources it returned")] = None,
         reason: Annotated[str | None, Field(
             max_length=500, description="The missing fact this search should find")] = None,
-        limit: Annotated[int, Field(ge=1, le=25)] = 10,
+        limit: Annotated[int, Field(
+            ge=1, le=40, description="Number of results. Leave this out: you get 20, the lower ones already "
+            "shortened. Raise it for a broad question. Lower it only to look up one known item")] = RESULTS,
         offset: Annotated[int, Field(ge=0, le=1000, description="next_offset from the last reply")] = 0,
     ) -> SearchAnswer:
         return run("search_context", lambda who: tools.search_context(

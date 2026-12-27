@@ -29,7 +29,8 @@ def test_create_keeps_an_existing_server_id(tmp_path):
 
 @pytest.mark.parametrize("line", [
     "port = 0", 'port = "8765"', "extra_tools = 1", "access_minutes = 40", "unknown = 1",
-    "content_minutes = -1", "rerank_depth = 0", 'github_api = "http://api.example"',
+    "content_minutes = -1", "rerank_depth = 0", "long_passages = -1",
+    "short_passage_chars = 50", 'github_api = "http://api.example"',
     'excluded_sources = "slack"', 'excluded_sources = ["Slack"]', 'excluded_containers = ["C0123"]',
     'public_url = "context.example"', 'public_url = "https://context.example/x"',
 ])

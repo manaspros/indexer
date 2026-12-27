@@ -1,4 +1,5 @@
 """An in-memory store and searcher that follow ports.py, for testing the server on its own."""
+import re
 from datetime import UTC, datetime
 
 from indexer.models import Chunk, Hit, Item, Link, Scope, SearchPage
@@ -50,9 +51,10 @@ class FakeStore:
         chunks = []
         for it in self.all.values():
             size = self.chunk_size or max(len(it.body), 1)
+            masked = re.sub("<#[^>]*>", lambda m: " " * len(m[0]), it.body)     # as the store does
             for n, start in enumerate(range(0, max(len(it.body), 1), size)):
                 chunks.append(Chunk(len(chunks) + 1, it.id, it.container_id, n, start, it.title,
-                                    it.body[start:start + size]))
+                                    masked[start:start + size]))
         return chunks
 
     def chunks(self, scope, ids):

@@ -16,10 +16,12 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from . import knowledge
 from .auth import utc_now
-from .models import Caller, Filters, Item, Scope, SearchRequest
+from .models import Caller, Chunk, Filters, Item, Scope, SearchRequest
 from .ontology import Glossary
+from .passages import LONG_PASSAGES, SHORT_PASSAGE_CHARS, best_window, word_weights
 from .ports import Searcher, Store
 
+RESULTS = 20
 EVENT_TEXT = 500
 LINE_WIDTH = 1000               # longer lines are split, so one huge line cannot fill a reply
 RESULT_LIFETIME = timedelta(minutes=30)
@@ -347,17 +349,19 @@ def _identity(session: Session) -> tuple[str, str]:
 
 class ContextTools:
     def __init__(self, store: Store, searcher: Searcher, *, show_text: Mapping[str, ShowText] | None = None,
-                 glossary: Glossary | None = None, clock: Callable[[], datetime] = utc_now) -> None:
+                 glossary: Glossary | None = None, clock: Callable[[], datetime] = utc_now,
+                 long_passages: int = LONG_PASSAGES, short_passage_chars: int = SHORT_PASSAGE_CHARS) -> None:
         self.store = store
         self.searcher = searcher
         self._show_text = dict(show_text or {})
         self._glossary = glossary
         self._handles = Handles(clock)
+        self._long_passages, self._short_passage_chars = long_passages, short_passage_chars
 
     def search_context(self, session: Session, queries: Sequence[str], exact: Sequence[str] = (),
                        sources: Sequence[str] | None = None, kinds: Sequence[str] | None = None,
                        after: str | None = None, before: str | None = None, within: str | None = None,
-                       reason: str | None = None, limit: int = 10, offset: int = 0) -> SearchAnswer:
+                       reason: str | None = None, limit: int = RESULTS, offset: int = 0) -> SearchAnswer:
         queries = tuple(q.strip() for q in queries if q.strip())
         exact = tuple(e.strip() for e in exact if e.strip())
         if not queries and not exact:
@@ -378,16 +382,23 @@ class ContextTools:
         # Rechecks access last: it may have changed while we searched. It can only remove.
         around = self._surroundings(scope, list(items.values()))
 
-        results: list[SearchResult] = []
-        for hit in page.hits:
+        shown: list[tuple[int, Item, Chunk]] = []
+        for rank, hit in enumerate(page.hits, offset):
             item, chunk = items.get(hit.item_id), chunks.get(hit.chunk_id)
-            if item is None or chunk is None or chunk.item_id != item.id:
-                continue
-            if item.id not in around.allowed:
-                continue
-            text = show.text(item, _passage(item.body, chunk.start, len(chunk.text)))
-            line = len(_lines(show.text(item, item.body[:chunk.start])))
-            whole = chunk.start == 0 and len(chunk.text.strip()) >= len(item.body.strip())
+            if item and chunk and chunk.item_id == item.id and item.id in around.allowed:
+                shown.append((rank, item, chunk))
+        # From the chunk's own text, where channel ids are masked: a guessed id must not move the passage.
+        weights = word_weights((*queries, *exact), [chunk.text for _, _, chunk in shown])
+
+        results: list[SearchResult] = []
+        for rank, item, chunk in shown:
+            start, length = 0, len(chunk.text)
+            if rank >= self._long_passages:
+                start, length = best_window(chunk.text, weights, self._short_passage_chars)
+            start += chunk.start
+            text = show.text(item, _passage(item.body, start, length)).rstrip()
+            line = len(_lines(show.text(item, item.body[:start])))
+            whole = start == 0 and length >= len(item.body.rstrip())
             results.append(cast(SearchResult, {
                 **self._described(item, show, around, text),
                 **_filled(source=item.source, container=show.container(item), kind=item.kind,

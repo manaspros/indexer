@@ -17,6 +17,8 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `semantic_search` | `false` | Also search by meaning, with a local model. Needs `uv sync --extra local-models`. Its effect on quality is not measured here |
 | `rerank` | `false` | Put the best results in a better order with a local model. See below |
 | `rerank_depth` | `30` | How many text chunks it orders for each search. Time grows with the number |
+| `long_passages` | `5` | How many of the first search results show their whole passage |
+| `short_passage_chars` | `600` | About how much text the other results show, around the best match. At least 100 |
 | `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
 | `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. GitHub Enterprise Server is untested |
 | `slack_direct_messages` | `false` | Index direct messages too |
