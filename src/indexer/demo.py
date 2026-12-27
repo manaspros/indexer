@@ -1,6 +1,4 @@
-"""Two people ask the same question and get different answers. Needs no accounts or tokens.
-
-    uv run python examples/demo.py
+"""`indexer demo`: two people ask the same question and get different answers. Needs no accounts or tokens.
 
 The company is invented. The store, the access rules, the search and the MCP server are the real ones.
 """
@@ -13,11 +11,11 @@ from pathlib import Path
 import anyio
 from mcp import Client
 
-from indexer.app import App, build
-from indexer.auth import AgentTokens
-from indexer.config import Config
-from indexer.models import Acl, Container, Grant, Item, Principal, SyncBatch
-from indexer.server import token_session
+from .app import App, build
+from .auth import AgentTokens
+from .config import Config
+from .models import Acl, Container, Grant, Item, Principal, SyncBatch
+from .server import token_session
 
 QUESTION = "Why did the billing cutover move?"
 ASHA, BEN = "slack:user:U1", "slack:user:U2"
@@ -67,7 +65,3 @@ def main() -> None:
                     print(f"  {result['container']:<10} {result['text']}")
         finally:
             app.close()
-
-
-if __name__ == "__main__":
-    main()

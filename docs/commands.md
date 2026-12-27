@@ -2,6 +2,7 @@
 
 | Command | Does |
 |---|---|
+| `indexer demo` | Shows two people getting different answers, with invented data. Needs no accounts, and leaves nothing behind |
 | `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`). Refuses a folder that other users of the machine can open |
 | `indexer connect SOURCE` | Adds a source, after trying its token |
 | `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |

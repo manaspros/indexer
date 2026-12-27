@@ -1,24 +1,31 @@
-# indexer
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg"><img src="docs/assets/hero-light.svg" width="100%" alt="indexer: company context for AI agents. Each agent finds what its person can open, and nothing else. Asha and Ben ask why the billing cutover moved. Asha, who is in the private leads channel, gets two messages. Ben gets one, and his agent isn't told that anything was left out."></picture>
 
-**Open-source, permission-aware search over your company's Slack, GitHub and Linear, for AI agents. Self-hosted, in one SQLite file, over [MCP](https://modelcontextprotocol.io).**
+<p align="center">
+  <a href="#try-it-in-one-line"><b>Try it</b></a> &nbsp;·&nbsp;
+  <a href="docs/setup/getting-started.md">Connect your sources</a> &nbsp;·&nbsp;
+  <a href="#why-you-can-check-the-claim">Tests</a> &nbsp;·&nbsp;
+  <a href="#compared-with">Compare</a> &nbsp;·&nbsp;
+  <a href="docs/STATUS.md">Status</a>
+</p>
 
-Each agent gets only what the person it works for can already open.
+<p align="center">
+  <a href="https://github.com/manaspros/indexer/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/manaspros/indexer/actions/workflows/tests.yml/badge.svg?branch=main"></a>
+</p>
+
+**indexer is an open-source, self-hosted search layer over Slack, GitHub and Linear for AI agents.** It works with Claude Code and other [MCP](https://modelcontextprotocol.io) clients.
+
+Your agent is only as good as what it knows about your company. But give it one shared key to everything, and anyone who can ask it a question can reach the private channels too. indexer gives each agent the view of the person it works for.
 
 > [!WARNING]
-> **Early version.** The connectors have only been tested against fake API servers, never a live workspace. Try it on a test organisation before real data.
+> **Early version.** It has only been tested against fake Slack, GitHub and Linear servers, never a live workspace. Start with a test organisation.
 
-## Try it in a minute
+## Try it in one line
 
-No accounts or tokens needed. You need Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
+No accounts and no tokens. You need [uv](https://docs.astral.sh/uv/) and git.
 
 ```sh
-git clone https://github.com/manaspros/indexer
-cd indexer
-uv sync
-uv run python examples/demo.py
+uvx --from git+https://github.com/manaspros/indexer indexer demo
 ```
-
-The demo asks one question for two people in an invented company:
 
 ```text
 Question: Why did the billing cutover move?
@@ -31,45 +38,47 @@ Ben's agent gets 1 result:
   billing    The billing cutover moved from 30 September to 15 November.
 ```
 
-Ben isn't in the private `leads` channel. His agent doesn't get the message, and nothing in the reply says that one was left out.
+The company is invented. The store, the access check, the search and the MCP server are the real ones.
+
+## What you get
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>Access follows the person</b><br>Every call checks what this person can open, from reader lists copied about every 15 minutes. Hidden and nonexistent items get the same reply.</td>
+    <td width="50%" valign="top"><b>Not sure means no</b><br>If the server can't tell who may read something, nobody can. Reader lists that get too old stop working.</td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Evidence, not answers</b><br>Agents get passages with author, date and link, so a person can check them at the source.</td>
+    <td valign="top"><b>Threads and history</b><br>An agent can open a whole thread, and is told when a newer item says it replaces an old one.</td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Nothing to run beside it</b><br>One Python program and one SQLite file. No separate database, no vector service, no GPU.</td>
+    <td valign="top"><b>No AI bill for searching</b><br>With the default settings, search calls no AI model. You pay only for the agent you already use.</td>
+  </tr>
+</table>
 
 ## How it works
 
-```mermaid
-flowchart LR
-    S[Slack] --> I
-    G[GitHub] --> I
-    L[Linear] --> I
-    I[("One SQLite file:<br/>text, reader lists,<br/>search index")] --> P{"What can this<br/>person open?"}
-    P --> M[MCP server] --> A[Your agent]
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/flow-dark.svg"><img src="docs/assets/flow-light.svg" width="100%" alt="Slack, GitHub and Linear are copied into one SQLite file with the text, who can read it, and the search index. Every call checks what this person can open, before ranking. The agent gets passages with author, date and link over MCP."></picture>
 
-1. **Connectors copy the text and its reader lists**: who is in each channel, repository and team.
-2. **Every call works out what the person can open**, then searches only that.
-3. **The server returns evidence**: passages with source, author, dates and links. Your agent writes the answer.
+Agents get two read-only tools: `search_context` and `read_source`. [What they return](docs/tools.md).
 
-The agent gets two read-only tools, `search_context` and `read_source`. Nothing can write to your sources. [More about the tools](docs/tools.md).
+## Why you can check the claim
 
-## Connect your own sources
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/proof-dark.svg"><img src="docs/assets/proof-light.svg" width="100%" alt="We tried to make it leak. 531 source scenarios, 10,425 access questions asked twice, and 1,792 automatic tests in all. No leak found. The sources were fake servers; a live workspace is the next test."></picture>
 
-| Source | Guide |
+| Leak test, 27 December 2026 | Result |
 |---|---|
-| GitHub | [Token and settings](docs/setup/github.md) |
-| Linear | [Token and settings](docs/setup/linear.md) |
-| Slack | [App and settings](docs/setup/slack.md), including open questions about Slack's terms |
+| 531 scenarios: people removed, messages deleted, and requests to Slack, GitHub or Linear that keep failing | No leak found |
+| Invented company with 80 people and 15,000 records: 10,425 questions in process, and again over HTTP | No leak found |
+| Invented company with 200 people and 100,000 records | **Not finished:** 2 of 10 categories done |
 
-```sh
-uv run indexer init --name "Your Name" --email you@company.com
-uv run indexer connect github --include your-org/your-repo
-uv run indexer sync
-uv run indexer agent add "Claude Code" --person you@company.com --private
-```
+"No leak found" isn't "leak-free". At 15,000 records, the 95% upper limit on the leak rate is 0.4% to 3.6%, depending on the category.
 
-The last command prints what to paste into Claude Code or another MCP client. `--private` lets the agent use the private places that you can open yourself.
+<details>
+<summary><b>The access rule, and what it can't do</b></summary>
 
-**Follow [Getting started](docs/setup/getting-started.md) for the full steps**, including disk encryption: the index holds copies of company text and isn't encrypted by this program. There are also guides for [sharing a server with a team](docs/setup/team.md), [all commands](docs/commands.md) and [all settings](docs/setup/settings.md).
-
-## Permissions
+<br>
 
 > A person, or an agent acting for them, gets only what that person can open in the original tool. That covers the text and any sign that hidden information exists.
 
@@ -82,25 +91,19 @@ The last command prints what to paste into Claude Code or another MCP client. `-
 
 - **Changes take time to arrive.** Someone who loses access in Slack can keep it here until the next copy of the reader lists: normally up to 15 minutes, longer if syncing fails. Private content is hidden once its list is over 1 hour old, and content open to all members after 24 hours.
 - **Some deletions can go unnoticed for a while**, if the source refuses to say what was deleted. Only people who can still open that channel, repository or team can read it.
-- **Whoever runs the server can read the whole index.**
+- **Whoever runs the server can read the whole index.** It isn't encrypted by this program, so use disk encryption.
 - **Prompt injection isn't solved.** Results are marked as untrusted, but a document can still try to mislead your agent.
 
 The full rule, with its reasons, is in [Access scopes](docs/research/10-access-scopes.md).
 
-## What has been tested
+</details>
 
-| Check | Result on 27 December 2026 |
-|---|---|
-| Slack, GitHub or Linear partly failing (fake servers) | 531 scenarios, no leak found |
-| Invented company, 80 people and 15,000 records | 10,425 access questions in process and again over HTTP, no leak found |
-| Invented company, 200 people and 100,000 records | **Not finished:** 2 of 10 categories done |
+<details>
+<summary><b>Does it improve answers? What our benchmark says so far</b></summary>
 
-"No leak found" isn't "leak-free". At 15,000 records, the 95% upper limit on the leak rate is 0.4% to 3.6%, depending on the category. [Status and limits](docs/STATUS.md).
+<br>
 
-<!-- benchmark:start -->
-## Benchmark
-
-An agent (Claude Haiku 5.5) answered 150 questions about an invented company with 14,818 documents, from [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Everyone in this run could read everything.
+Claude Haiku 5.5 answered 150 questions about a company with 14,818 documents, from [EnterpriseSaga](https://arxiv.org/abs/2612.25235). Claude Sonnet 5.6 judged the answers. Everyone in this run could read everything.
 
 | Version | Answer score | Needed documents shown to the agent |
 |---|---:|---:|
@@ -108,44 +111,66 @@ An agent (Claude Haiku 5.5) answered 150 questions about an invented company wit
 | After them (`bench-candidate-2`) | 62.1 | 80.5% |
 | The same, with the optional local reranker | 65.3 | 84.5% |
 
-**No clear difference has been shown between these versions.** The reviews fixed access and reliability problems, and the score changed by 0.0 (95% interval -7.0 to +7.2). The reranker changed it by +3.2 (-4.0 to +10.4) and added about 10 seconds per question on a laptop, so it's off by default.
+**No clear difference has been shown between these versions.** After the reviews the score changed by 0.0 (95% interval -7.0 to +7.2). The reranker changed it by +3.2 (-4.0 to +10.4) and added about 10 seconds per question on a laptop, so it's off by default. Answering cost about 1 cent per question at list prices.
 
-About two thirds of the lost points come from documents that no search showed. Searches now return 20 results instead of 10 because of that, and we haven't yet measured whether answers get better.
+About two thirds of the lost points come from documents that no search showed. Searches now return 20 results instead of 10 because of that, and we haven't measured the effect on answers yet.
 
-The dataset states no licence, so its text isn't in this repository, only our measurements. These are development questions that we also used to choose settings, on a small part of the dataset. **Don't compare the score with published ones.** [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md) and [how to run it](docs/benchmarks/README.md).
-<!-- benchmark:end -->
+The dataset states no licence, so only our measurements are here, not its text. We also used these questions to choose settings, on a small part of the dataset. **Don't compare the score with published ones.** [Results](docs/benchmarks/results/), [why answers failed](docs/benchmarks/results/2026-12-27-saga-failures.md), [how to run it](docs/benchmarks/README.md).
 
-## Privacy
+</details>
 
-- The index stays on your machine. There is no telemetry.
-- The server contacts the sources you connect. With the default settings it sends no text to a model provider.
-- Your agent does send what it reads to its own model.
+## Connect your own sources
 
-## Alternatives
+You need Python 3.12 or later.
 
-Each of these connects to many more sources than this project, and all are further along:
+```sh
+git clone https://github.com/manaspros/indexer
+cd indexer
+uv sync
+uv run indexer init --name "Your Name" --email you@company.com
+uv run indexer connect github --include your-org/your-repo
+uv run indexer sync
+uv run indexer agent add "Claude Code" --person you@company.com --private
+```
 
-- [Onyx](https://github.com/onyx-dot-app/onyx): chat, search and agents for a whole company. Copying permissions from the source [needs Onyx Cloud or its Enterprise Edition](https://docs.onyx.app/admins/connectors/overview).
-- [PipesHub](https://github.com/pipeshub-ai/pipeshub-ai): a context layer and enterprise search platform. It lists permission sync under its [Business licence](https://github.com/pipeshub-ai/pipeshub-ai#business-and-enterprise-edition).
-- [Omni](https://github.com/getomnico/omni): an Apache-2.0 AI agent for company data, on Postgres, with [permissions on each document](https://docs.getomni.co/user-guide/access-control).
+The last command prints what to paste into your MCP client. `--private` lets the agent use the private places that you can open yourself.
 
-Checked on 27 December 2026 from their documentation, not by running them. Choose this project if you want something small to read, run and test.
+| Read next | |
+|---|---|
+| [Getting started](docs/setup/getting-started.md) | All steps, with the checks after each one |
+| [GitHub](docs/setup/github.md), [Linear](docs/setup/linear.md), [Slack](docs/setup/slack.md) | Making the token, and what is copied. Slack has open questions about its terms |
+| [Share it with a team](docs/setup/team.md) | One server for several people |
+| [Commands](docs/commands.md), [settings](docs/setup/settings.md) | Reference |
 
-## Next
+## Compared with
 
-- Run each connector against a real test workspace.
-- Measure 20 results per search, and answers for people who can read only part of the content.
-- Confirm any gain once, on 430 questions we haven't opened.
+All three of these connect to many more sources and are further along. Checked on 27 December 2026 from their documentation, not by running them.
 
-## Development
+| | Choose it for | Copying permissions from the source |
+|---|---|---|
+| **indexer** | A small tool to read, run and test: three sources, one file | Included, Apache 2.0 |
+| [Onyx](https://github.com/onyx-dot-app/onyx) | Chat, search and agents for a whole company | [Onyx Cloud or Enterprise Edition](https://docs.onyx.app/admins/connectors/overview) |
+| [PipesHub](https://github.com/pipeshub-ai/pipeshub-ai) | A context layer plus enterprise search | Listed under its [Business licence](https://github.com/pipeshub-ai/pipeshub-ai#business-and-enterprise-edition) |
+| [Omni](https://github.com/getomnico/omni) | An AI agent for company data, on Postgres | [Permissions on each document](https://docs.getomni.co/user-guide/access-control), Apache 2.0 |
+
+## What's next
+
+- [ ] Run each connector against a real test workspace
+- [ ] Measure 20 results per search, and answers for people who can read only part of the content
+- [ ] Confirm any gain once, on 430 questions we haven't opened
+- [ ] More sources
+
+## Contribute
+
+**The most useful thing you can do is try a connector on a test workspace and [tell us what broke](https://github.com/manaspros/indexer/issues).** Please don't put tokens or company text in an issue.
 
 ```sh
 uv run pytest -q
 uv run ruff check .
 ```
 
-The tests need no network or accounts. [GOAL.md](GOAL.md) has the design decisions, and [docs/research](docs/research) the evidence behind them. Bug reports are welcome, connector problems most of all. Please don't put tokens or company text in an issue.
+The tests need no network or accounts. [GOAL.md](GOAL.md) has the design decisions, and [docs/research](docs/research) the evidence behind them.
 
 ## Licence
 
-[Apache 2.0](LICENSE).
+[Apache 2.0](LICENSE). The pictures use the [Archivo](docs/assets/Archivo-OFL.txt) font, under the SIL Open Font License.

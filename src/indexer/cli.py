@@ -586,6 +586,12 @@ def _checks(config: Config) -> Iterator[tuple[str, str]]:
 
 # Arguments
 
+def cmd_demo(args: argparse.Namespace) -> int:
+    from .demo import main  # loading MCP takes seconds
+    main()
+    return 0
+
+
 def cmd_estimate(args: argparse.Namespace) -> int:
     if args.people < 1:
         raise ConfigError("--people must be at least 1")
@@ -671,6 +677,8 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     serve.add_argument("--no-sync", action="store_true", help="another process keeps the index up to date")
+
+    add("demo", cmd_demo, "Show two people getting different answers, with invented data and no accounts")
 
     cost = add("estimate", cmd_estimate, "Estimate what each profile costs, with its measured quality if any")
     cost.add_argument("profile", nargs="?", choices=profile_names(), help="default: all of them")
