@@ -1,6 +1,10 @@
+import http.client
 import io
 import json
+import socket
 import sqlite3
+import threading
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -541,3 +545,28 @@ def test_doctor_warns_when_the_reranker_would_run_on_the_cpu(ready, monkeypatch,
     monkeypatch.setattr(Config, "load", classmethod(lambda cls, home: replace(load(home), rerank=True)))
     ready("doctor")
     assert "runs on the CPU" in capsys.readouterr().out
+
+
+def test_a_connection_survives_the_pause_between_two_calls():
+    """With uvicorn's default of 5 seconds, a call after the pause below fails."""
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"0")]})
+        await send({"type": "http.response.body"})
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    threading.Thread(target=cli.run_http, args=(app, "127.0.0.1", port), daemon=True).start()
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port)).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    client.connect()
+    client.auto_open = 0        # do not hide a closed connection by opening another
+    for pause in (6, 0):
+        client.request("GET", "/")
+        assert client.getresponse().read() == b""
+        time.sleep(pause)
