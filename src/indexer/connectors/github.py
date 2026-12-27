@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 import time
 from bisect import bisect_right
@@ -217,7 +218,6 @@ class _Checked:
 @dataclass
 class _Shared:
     checked: _Checked | None = None
-    start: str | None = None    # the repository a round starts with: the first one an earlier round left out
 
 
 class GitHubConnector:
@@ -460,17 +460,14 @@ class _Run:
             return SyncBatch(self.source, read_at, containers=[container])
 
         warned = False
-        order = list(listed)
-        if self._shared.start in listed:
-            first = order.index(self._shared.start)
-            order = order[first:] + order[:first]
+        # In random order, so that lists which stay limited can not keep the same repositories out for good,
+        # not even if the process restarts often.
+        order = random.sample(list(listed), len(listed))
         self._limited = 0
         for n, rid in enumerate(order, 1):
             yield settle(rid, listed[rid])
             if self._limited >= LIMITED_LISTS and n < len(order):
-                # The others keep the readers they have, and are not recorded as checked. They go first next
-                # time, so that lists which stay refused can not keep the same ones out for good.
-                self._shared.start = order[n]
+                # The others keep the readers they have, and are not recorded as checked.
                 self._left_out = [(f"{len(order) - n} repositories not checked",
                                    RateLimited("GitHub keeps limiting requests", self._now()))]
                 self._failed += self._left_out

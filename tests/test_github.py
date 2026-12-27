@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import random
 import re
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -310,6 +312,12 @@ def sha(text: str) -> str:
 
 ASHA, BEN, OLU, CLEO, OUTSIDER = (f"github:user:{i}" for i in range(1, 6))
 API_REPO, SITE = "github:repo:10", "github:repo:20"
+
+
+@pytest.fixture(autouse=True)
+def rounds_in_listed_order(monkeypatch):
+    """Rounds check the repositories in random order. Tests need to know which comes first."""
+    monkeypatch.setattr(github, "random", SimpleNamespace(sample=lambda ids, k: list(ids)), raising=False)
 
 
 @pytest.fixture
@@ -651,7 +659,7 @@ def reader_lists_asked(hub):
     return list(dict.fromkeys(p.split("/")[3] for p in hub.log if p.endswith("/collaborators")))
 
 
-def test_three_limited_reader_lists_in_a_row_end_the_round_and_the_next_starts_after_them(hub):
+def test_three_limited_reader_lists_in_a_row_end_the_round(hub):
     names = [f"r{n}" for n in range(1, 7)]
     for n, name in enumerate(names, 1):
         hub.repo(100 + n, name, True, ["asha", "cleo"])
@@ -664,12 +672,25 @@ def test_three_limited_reader_lists_in_a_row_end_the_round_and_the_next_starts_a
         store.run(c.access(sweep=False))
     assert reader_lists_asked(hub) == ["api", "site", "r1"]
     assert store.can_open(CLEO, "github:repo:102")      # left as it was, not recorded as checked
-    for _ in range(2):      # the limited ones come last from now on, so no round passes the others by
-        hub.log.clear()
-        with pytest.raises(Unfinished, match="readers of github:repo:10"):
+    hub.replies.pop()
+    store.run(c.access(sweep=False))
+    assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(1, 7))
+
+
+@pytest.mark.parametrize("restarts", [True, False])
+def test_lists_that_stay_limited_do_not_keep_other_repositories_out_for_good(hub, monkeypatch, restarts):
+    monkeypatch.setattr(github, "random", random.Random(1))
+    for n in range(1, 7):
+        hub.repo(100 + n, f"r{n}", True, ["asha", "cleo"])
+    store, c = synced(hub)
+    for n in range(1, 7):
+        hub.repos[100 + n]["readers"] = ["asha"]
+    hub.replies.append((r"/(api|site|r1)/collaborators", limited))
+    for _ in range(12):
+        c = hub.connector() if restarts else c      # a restart forgets everything the connector remembers
+        with pytest.raises(Unfinished):
             store.run(c.access(sweep=False))
-        assert reader_lists_asked(hub) == [*names[1:], "api", "site", "r1"]
-        assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(2, 7))
+    assert not any(store.can_open(CLEO, f"github:repo:{100 + n}") for n in range(2, 7))
 
 
 def test_a_skipped_repository_that_disappears_during_the_round_is_still_removed(hub):
