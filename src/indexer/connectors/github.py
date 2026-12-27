@@ -47,6 +47,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -72,7 +73,8 @@ RETRIES_PER_SYNC = 50
 DOC_FOLDERS = {"doc", "docs", "documentation"}
 VENDORED = {"node_modules", "vendor", "third_party"}
 DOC_SUFFIXES = {"md", "mdx", "markdown", "rst", "txt", "adoc"}
-EMPTY = "empty"         # stands for the tree of a repository without commits
+EMPTY = "empty"         # stands for the tree of a repository without commits, or without files
+NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"    # git's tree with nothing in it
 CODEOWNERS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")    # GitHub uses the first that exists
 
 NODES = """query Details($ids: [ID!]!) { nodes(ids: $ids) { __typename
@@ -888,6 +890,18 @@ class _Run:
         owners = next((p for p in CODEOWNERS if p in files), None)
         return {p: h for p, h in files.items() if is_document(p) or p == owners}, sha
 
+    def _no_files(self, repo: dict) -> bool:
+        """GitHub answers 404 for the tree of a branch whose commits left no file. Only the branch naming git's
+        empty tree proves that this is why."""
+        branch = quote(repo["default_branch"])
+        try:
+            found = self._api.get(f"repos/{repo['full_name']}/branches/{branch}").json()
+        except RateLimited:
+            raise
+        except HttpError:
+            return False
+        return found["commit"]["commit"]["tree"]["sha"] == NO_FILES
+
     def _old_tree(self, repo: dict, sha: str | None) -> dict[str, str] | None:
         """None if it is gone, as after a force push."""
         if sha == EMPTY:
@@ -920,7 +934,7 @@ class _Run:
             try:
                 files, run["tree"] = self._tree(repo, repo["default_branch"])
             except HttpError as e:
-                if e.status != 409:
+                if e.status != 409 and not (isinstance(e, Closed) and e.status == 404 and self._no_files(repo)):
                     raise
                 files, run["tree"] = {}, EMPTY
         # Every batch carries the time this tree was current, however long ago the run began.

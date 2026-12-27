@@ -440,6 +440,53 @@ def test_codeowners_and_document_rules():
         assert not is_document(path), path
 
 
+def commits_without_files(hub, tree="4b825dc642cb6eb9a060e54bf8d69288fbee4904"):
+    """What GitHub answers for a repository whose commits left no file: no tree, but a branch."""
+    def missing(request):
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    def branch(request):
+        if tree is None:
+            return missing(request)
+        return httpx.Response(200, json={"name": "main", "commit": {"commit": {"tree": {"sha": tree}}}})
+
+    hub.replies += [("api/git/trees/", missing), ("api/branches/main$", branch)]
+    hub.repos[10]["files"] = {}
+
+
+def documents(store, repo=API_REPO):
+    return {i.properties["path"] for i in store.items.values()
+            if i.kind == "document" and i.container_id == repo}
+
+
+def test_a_repository_with_commits_but_no_files_syncs_and_drops_its_documents(hub):
+    store, c = synced(hub)
+    assert documents(store)
+    hub.tick()
+    commits_without_files(hub)
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert not documents(store) and documents(synced(hub)[0]) == set()
+    hub.tick(600)
+    store.run(c.sync(store.cursor, store.incarnation))
+    hub.log.clear()
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert not any("trees" in p for p in hub.log)
+
+
+@pytest.mark.parametrize("tree", ["0" * 40, None])      # a branch with files, and no branch at all
+def test_a_missing_tree_is_otherwise_a_failure_that_keeps_no_unconfirmed_documents(hub, tree):
+    store, c = synced(hub)
+    hub.tick()
+    commits_without_files(hub, tree)
+    with pytest.raises(Unfinished, match="404"):
+        store.run(c.sync(store.cursor, store.incarnation))
+    assert not documents(store) and "tree" not in json.loads(store.cursor)["repos"]["10"]
+    hub.replies.clear()
+    hub.repos[10]["files"] = {"README.md": "# API"}
+    store.run(c.sync(store.cursor, store.incarnation))
+    assert documents(store) == {"README.md"}
+
+
 def test_comments_nobody_sees_at_github_are_not_stored(hub):
     hidden = "<!-- HIDDEN acme/site#1 -->"
     hub.issue(10, 5, f"Title {hidden}", f"Body {hidden}\n```\n<!-- shown in code -->\n```\n<!-- HIDDEN too")
