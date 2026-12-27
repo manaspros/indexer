@@ -6,19 +6,21 @@ Every module is merged on `build/v0`. Tags: `bench-before-review` (before three 
 
 | Check | Result |
 |---|---|
-| Main tests, run in parts while the last merges went in | Pass |
+| Full test suite | 1,777 passed, 1 skipped |
 | Leak suite, small company, store and real HTTP server | Pass |
-| 531 connector failure scenarios (Slack 150, Linear 150, GitHub 231) | Running. Slack and Linear were clean just before the last search changes |
-| Leak suite at a larger size with another seed | Not run yet |
+| 531 connector failure scenarios (Slack 150, Linear 150, GitHub 231) | No leak found |
+| Leak suite, 80 people and 15,000 records, seed 7, MCP in process and real HTTP | No leak found, 10,425 questions each |
+| Leak suite, 200 people and 100,000 records | Stopped when the laptop ran low on memory: 2 of 10 categories done, no leak found, HTTP not run |
 
-Don't call the product leak-free until the last two pass. Known limits are in `docs/setup`.
+Say "no leak found", not "leak-free": the sources were fakes, one kind of request failed at a time, and at the 15,000-record size the 95% upper limit on the leak rate is 0.4% to 3.6%, depending on the category. Timing side channels are not tested. Known limits are in `docs/setup`.
 
 ## Measured on the 150 EnterpriseSaga development questions (subset M, 14,818 documents)
 
 | What | Result |
 |---|---|
 | Agent on `bench-before-review`, Haiku 5.5, judged by Sonnet 5.6, access rules on | Score 62.1 ± 7.6, no leaks |
-| Agent on `bench-candidate-2`, without and with ettin | Running |
+| Agent on `bench-candidate-2` | Score 62.1, change 0.0 [-7.0, +7.2]: no difference shown, no leaks |
+| Agent on `bench-candidate-2` with ettin | Running |
 | Keyword search, recall@20, quote marks removed from the questions | 53.0% |
 | The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 
@@ -28,7 +30,7 @@ An early prototype without access rules, over all 809,170 documents: one search 
 
 ## Next
 
-1. Finish the after runs and the access run (askers who can read 1, 10, 50 and 100%).
-2. Test the other optional parts one at a time: dense, entity tools, ontology, terms as text.
+1. Finish the ettin run and the access run (askers who can read 1, 10, 50 and 100%), then test 20 results per search: most lost points come from documents no search showed (`docs/benchmarks/results/2026-12-27-saga-failures.md`).
+2. Test the other optional parts one at a time: a stronger answering model, entity tools, dense. Ontology and terms were skipped for now, not measured: no failure pointed to them.
 3. EnterpriseRAG-Bench as the second check, then the sealed questions.
 4. Try real, empty test accounts for Slack, GitHub and Linear.
