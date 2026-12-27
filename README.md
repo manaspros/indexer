@@ -66,7 +66,7 @@ Agents get two read-only tools: `search_context` and `read_source`. [What they r
 
 ## Why you can check the claim
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/proof-dark.svg"><img src="docs/assets/proof-light.svg" width="100%" alt="We tried to make it leak. 531 source scenarios, 10,425 access questions asked twice, and 1,794 automatic tests in all. No leak found. The sources were fake servers; a live workspace is the next test."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/proof-dark.svg"><img src="docs/assets/proof-light.svg" width="100%" alt="We tried to make it leak. 531 source scenarios, 10,425 access questions asked twice, and 1,855 automatic tests in all. No leak found. The sources were fake servers; a live workspace is the next test."></picture>
 
 | Leak test, 27 December 2026 | Result |
 |---|---|

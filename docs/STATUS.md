@@ -14,6 +14,14 @@ Every module is merged on `build/v0`. Tags: `bench-before-review` (before three 
 
 Say "no leak found", not "leak-free": the sources were fakes, one kind of request failed at a time, and at the 15,000-record size the 95% upper limit on the leak rate is 0.4% to 3.6%, depending on the category. Timing side channels are not tested. Known limits are in `docs/setup`.
 
+## Connector fixes since then
+
+The connectors were compared with those of Omni and Onyx, fixed, and reviewed twice more. On the merged code, 1,855 tests pass and 1 is skipped, and the leak suite finds nothing in a small company through the MCP server.
+
+- **Losing access:** in random tests with rate limits, access ends as fast as before on average, but slower in some cases. It ended within the one-hour limit for restricted places every time.
+- **Known limit:** while GitHub tells us to wait, something deleted there can stay readable until the wait ends (238 minutes in a test with a four-hour wait), but only to people who can still open the repository.
+- **Not shown:** that the real services limit requests the way our fakes do. No live account has been used.
+
 ## Measured on the 150 EnterpriseSaga development questions (subset M, 14,818 documents)
 
 | What | Result |

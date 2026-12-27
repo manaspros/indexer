@@ -239,7 +239,7 @@ def proof(fonts: Fonts, theme: str) -> None:
         372,
         "We tried to make it leak. 531 scenarios with people removed, messages deleted "
         "or requests failing: no leak found. 10,425 access questions about an invented company of "
-        "80 people, asked twice: no leak found. 1,794 automatic tests. All against fake servers.",
+        "80 people, asked twice: no leak found. 1,855 automatic tests. All against fake servers.",
     )
     p.text(38, 58, "We tried to make it leak", "display", 27)
     p.lines(
@@ -264,7 +264,7 @@ def proof(fonts: Fonts, theme: str) -> None:
         ),
         (
             592,
-            "1,794",
+            "1,855",
             "automatic tests in all",
             "They need no network and no accounts, so you can run them too.",
         ),
