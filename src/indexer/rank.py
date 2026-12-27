@@ -39,7 +39,7 @@ class SearchConfig:
     rrf_k: int = 60
     dense_weight: float = 0.5       # weighted fusion only: 0 is keyword only, 1 is dense only
     rerank_depth: int = 50
-    per_item: int = 2               # chunks per item in the results
+    per_item: int = 2               # chunks per item. The second one comes after all other items
     per_thread: int | None = 3      # results per thread before its rest moves to the end. None: no limit
     phrase_boost: float = 0.0       # raises the fused score of chunks holding a phrase quoted in a query
     named_items: bool = True        # put items named by id, key or URL first, and let exact terms name them
@@ -245,20 +245,25 @@ class SearchPipeline:
 
     def _page(self, ranked: list[Chunk], first: set[int], threads: dict[str, str],
               offset: int, limit: int) -> list[Hit]:
-        """What a thread has beyond per_thread moves behind everything else, so paging still reaches it."""
+        """The best chunk of each item, then what threads have beyond per_thread, then further chunks.
+
+        Nothing within per_item is dropped, so paging still reaches all of it."""
         per_item: Counter[str] = Counter()
         per_thread: Counter[str] = Counter()
         shown: list[Chunk] = []
         later: list[Chunk] = []
+        further: list[Chunk] = []
         for chunk in ranked:
             per_item[chunk.item_id] += 1
-            if per_item[chunk.item_id] > self.config.per_item:
+            if per_item[chunk.item_id] > 1:
+                if per_item[chunk.item_id] <= self.config.per_item:
+                    further.append(chunk)
                 continue
             thread = threads.get(chunk.item_id, chunk.item_id)
             per_thread[thread] += 1
             fits = self.config.per_thread is None or per_thread[thread] <= self.config.per_thread
             (shown if fits or chunk.id in first else later).append(chunk)
-        hits = [Hit(chunk.id, chunk.item_id, 1 / n) for n, chunk in enumerate(shown + later, 1)]
+        hits = [Hit(chunk.id, chunk.item_id, 1 / n) for n, chunk in enumerate(shown + later + further, 1)]
         start = max(offset, 0)
         return hits[start:start + max(limit, 0)]
 

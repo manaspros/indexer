@@ -289,12 +289,37 @@ def test_reranker_orders_the_top_and_leaves_the_rest_behind():
     assert reranker.seen == ["title i1\ntext 1", "title i2\ntext 2"]
 
 
-def test_at_most_n_chunks_per_item():
+def long_and_short():
+    """Five chunks of one item, which rank first, then three other items."""
     store = FakeStore({i: ("long" if i <= 5 else f"i{i}", "a", f"t{i}") for i in range(1, 9)})
-    index = FakeIndex(store, {i: 10.0 - i for i in range(1, 9)})
-    page = SearchPipeline(store, index, config=SearchConfig(per_item=2)).search(scope("a"), ask(limit=3))
-    assert order(page) == [1, 2, 6]
+    return store, FakeIndex(store, {i: 10.0 - i for i in range(1, 9)})
+
+
+def test_different_items_come_first_and_at_most_n_chunks_per_item():
+    pipeline = SearchPipeline(*long_and_short())
+    page = pipeline.search(scope("a"), ask(limit=3))
+    assert order(page) == [1, 6, 7]
     assert page.candidates == 8
+    assert order(pipeline.search(scope("a"), ask(limit=20))) == [1, 6, 7, 8, 2]     # a short list fills up
+
+
+def test_paging_reaches_an_items_second_chunk():
+    pipeline = SearchPipeline(*long_and_short())
+    assert order(pipeline.search(scope("a"), ask(limit=3, offset=3))) == [8, 2]
+
+
+def test_a_search_within_one_item_still_gives_its_second_chunk():
+    page = SearchPipeline(*long_and_short()).search(scope("a"), ask(within=frozenset({"long"})))
+    assert order(page) == [1, 2]
+
+
+def test_second_chunks_come_after_what_a_thread_has_too_much_of():
+    items = {1: "m1", 2: "m1", 3: "m2", 4: "m3", 5: "other"}
+    store = FakeStore({i: (item, "a", f"t{i}") for i, item in items.items()},
+                      threads={"m1": "T", "m2": "T", "m3": "T"})
+    index = FakeIndex(store, {i: 10.0 - i for i in items})
+    pipeline = SearchPipeline(store, index, config=SearchConfig(per_thread=2))
+    assert order(pipeline.search(scope("a"), ask())) == [1, 3, 5, 4, 2]
 
 
 def test_pages_join_up_and_filters_are_passed_on():
