@@ -157,14 +157,27 @@ def test_access_retries_stay_well_inside_the_published_limit(tmp_path, store, cl
 
 @pytest.mark.parametrize("hint", [
     ("retry_after", 900), ("retry_at", (START + timedelta(minutes=20)).timestamp())])
-def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, slack, hint):
+def test_a_source_that_names_its_wait_is_respected(tmp_path, store, clock, hint):
+    github = FakeConnector("github", clock)
+    scheduler = make(tmp_path, store, clock, github)
+    scheduler.run_due()
+    github.fail = {"content"}
+    setattr(github.error, *hint)
+    clock.advance(minutes=5)
+    scheduler.run_due()
+    assert row(scheduler, "github", "content").next_due == clock() + timedelta(seconds=900)
+
+
+def test_slacks_wait_for_one_method_does_not_delay_its_content_job(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack)
     scheduler.run_due()
     slack.fail = {"content"}
-    setattr(slack.error, *hint)
+    slack.error.retry_at = (clock() + timedelta(hours=4)).timestamp()
     clock.advance(minutes=5)
     scheduler.run_due()
-    assert row(scheduler, "slack", "content").next_due == clock() + timedelta(seconds=900)
+    status = row(scheduler, "slack", "content")
+    assert status.next_due - clock() == timedelta(seconds=30)
+    assert "requests are allowed again from 13:00:00 UTC" in status.last_error
 
 
 @pytest.mark.parametrize("kind, longest", [("access", timedelta(minutes=15)), ("sweep", timedelta(hours=1))])

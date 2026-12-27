@@ -28,6 +28,9 @@ FIRST_RETRY = timedelta(seconds=30)
 LONGEST_RETRY = timedelta(hours=1)
 LONGEST_UNFINISHED = timedelta(hours=1)     # until the parts a run left out are tried again
 LEASE = timedelta(minutes=2)
+# Sources that limit each method on its own. A wait there is about one list, and the same job reads others,
+# edits and deletions among them, so it must not wait with it. `status` still says when the source named.
+WAITS_PER_METHOD = {"slack"}
 # Linear only: an issue moved out of the key's sight stays readable until a sweep misses it.
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
 HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
@@ -303,7 +306,7 @@ class Scheduler:
         wait = min(wait * (1 + 0.2 * self._jitter()), longest)
         # Nor does a source's own wait hold back a check of readers: its other lists may still answer, and
         # they can remove somebody. The connector sends no request that the source asked it to wait with.
-        if kind in ("access", "sweep"):
+        if kind in ("access", "sweep") or source in WAITS_PER_METHOD:
             return wait
         asked = getattr(error, "retry_after", None)
         if isinstance(retry_at := getattr(error, "retry_at", None), int | float):

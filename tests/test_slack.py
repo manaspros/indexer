@@ -537,6 +537,29 @@ def test_a_long_wait_ends_the_run_but_the_next_one_still_reads_the_accounts(slac
         assert "slack:channel:CPUB" not in store.resolve_scope(Caller(person, Grant(private=True))).containers
 
 
+def test_a_long_wait_on_replies_does_not_delay_removing_a_deleted_message(slack, tmp_path):
+    gone = slack.post("CPUB", "to be deleted", ago=timedelta(hours=5))
+    root = slack.post("CPRIV", "root", ago=timedelta(hours=3))
+    slack.post("CPRIV", "reply", thread=root, ago=timedelta(minutes=10))
+    connector = slack.connector()
+    with closing(SqliteStore(tmp_path / "s.db", clock=lambda: slack.now)) as store:
+        scheduler = Scheduler(tmp_path / "s.db", store, {"slack": lambda: connector},
+                              clock=lambda: slack.now, jitter=lambda: 0)
+        scheduler.run_due(("access", "content"))
+        person = store.person_of("slack:user:UASHA")
+        slack.retry_after, slack.limit_always = 14400, {"conversations.replies"}
+        asked = slack.calls["conversations.replies"]
+        slack.now += timedelta(minutes=16)
+        scheduler.run_due(("access", "content"))
+        del slack.messages["CPUB"][gone]
+        for _ in range(8):
+            slack.now += timedelta(minutes=15)
+            scheduler.run_due(("access", "content"))
+        scope = store.resolve_scope(Caller(person, Grant(private=True)))
+        assert not store.items(scope, [f"slack:msg:CPUB/{gone}"])
+        assert slack.calls["conversations.replies"] == asked + 1    # nothing is sent while Slack says wait
+
+
 def test_waiting_for_our_own_pace_does_not_block_other_threads(slack):
     held = []
 
