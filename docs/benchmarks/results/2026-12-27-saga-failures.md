@@ -71,3 +71,9 @@ Even with all evidence shown the score was 83.4, so expect less than these limit
 34 scores changed between the before and after runs, 30 of them by half or more: 15 up and 15 down. In 17 of the 30 the evidence shown moved the same way as the score. In the other 13 the amount of evidence was equal, so the answer or verdict varied. 47 questions fell short in both runs, and they hold 27.9 points that repeating the run did not win.
 
 These causes were found on the development questions. Changes made because of them need the sealed questions as proof.
+
+## What comes next
+
+- **More results per search** is tried first: 20 by default, with shorter passages for lower ranks. The recorded searches are replayed on that version before any paid run. Chosen on 27 December 2026 from the table above, on development questions, before any sealed question was opened.
+- **Entity tools** stay as a later arm.
+- **Terms and ontology are skipped for now.** They were not measured. Nothing in these failures points to them.
