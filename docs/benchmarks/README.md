@@ -107,3 +107,14 @@ Terms are acronyms that the corpus itself spells out. The benchmark marks them a
 - For citations, the judge sees the start of a long source and the passages that share most words with the claim. On 22 saved answers with 88 claims, 82 verdicts matched a check against whole sources. That check gave 18 of the 22 answers the same share when it was repeated.
 - `agent+terms-as-text` gets the first 200 terms the asker can read, while the tools can look up all of them.
 - Some forbidden documents have no words of their own to look for. For those, only refs are checked, and the report says how many.
+
+## Plan for the comparison of 27 December 2026
+
+Written before the first question was asked of the newer version.
+
+- **Compared:** `bench-before-review` and `bench-candidate-2`, on the same 150 EnterpriseSaga development questions (subset M), with the same models, judge and benchmark code.
+- **Main measure:** the judged score. **Second:** how much of the needed evidence the agent was shown (`recall_shown`).
+- Everything else (facts, tokens, tool calls, seconds, cost) describes the result and decides nothing.
+- Differences are paired by question, with 95% intervals and the smallest difference the run could detect. If the interval includes zero, the report says "no difference shown".
+- `agent` with the ettin reranker, at 30 chunks, is compared with `agent` on the same newer version.
+- The quote fix and the depth of 30 were chosen on these same questions, so gains from them may be flattered. Only the sealed questions can confirm them.
