@@ -17,9 +17,9 @@ Use the email your source accounts have verified. It is how the server knows whi
 
 | Source | Make the token | Then |
 |---|---|---|
-| GitHub | [docs/setup/github.md](github.md) | `uv run indexer connect github --include your-org/your-repo` |
-| Linear | [docs/setup/linear.md](linear.md) | `uv run indexer connect linear` |
-| Slack | [docs/setup/slack.md](slack.md), including open questions about Slack's terms | `uv run indexer connect slack` |
+| GitHub | [github.md](github.md) | `uv run indexer connect github --include your-org/your-repo` |
+| Linear | [linear.md](linear.md) | `uv run indexer connect linear` |
+| Slack | [slack.md](slack.md), including open questions about Slack's terms | `uv run indexer connect slack` |
 
 **2. Sync, then check.**
 
@@ -57,4 +57,4 @@ For clients configured with JSON, paste the printed JSON into the client's setti
 
 The server also keeps the index up to date while it runs. **This needs tokens that `indexer connect` saved.** A token given only as an `INDEXER_*_TOKEN` variable is never saved, and a server started by your client usually doesn't get that variable. It then can't sync, and content disappears from answers as its access list gets too old. To fix that, unset the variable and run `indexer connect` again.
 
-To share one server between people, see [docs/setup/team.md](team.md).
+To share one server between people, see [team.md](team.md).

@@ -1,6 +1,6 @@
 # Status, 27 December 2026
 
-Every module is merged on `build/v0`. Tags: `bench-before-review` (before three outside reviews), `bench-candidate-1` (after their fixes), `bench-candidate-2` (after a fourth review and what the benchmark found). Nothing has run against a live Slack, GitHub or Linear account. No licence is chosen.
+Every module is merged on `build/v0`. Tags: `bench-before-review` (before three outside reviews), `bench-candidate-1` (after their fixes), `bench-candidate-2` (after a fourth review and what the benchmark found), `bench-candidate-3` (20 results per search; answers not measured yet). Nothing has run against a live Slack, GitHub or Linear account. No licence is chosen.
 
 ## Checks on `bench-candidate-2`
 
@@ -20,7 +20,7 @@ Say "no leak found", not "leak-free": the sources were fakes, one kind of reques
 |---|---|
 | Agent on `bench-before-review`, Haiku 5.5, judged by Sonnet 5.6, access rules on | Score 62.1 ± 7.6, no leaks |
 | Agent on `bench-candidate-2` | Score 62.1, change 0.0 [-7.0, +7.2]: no difference shown, no leaks |
-| Agent on `bench-candidate-2` with ettin | Running |
+| Agent on `bench-candidate-2` with ettin | Not finished: 147 of 150 questions answered |
 | Keyword search, recall@20, quote marks removed from the questions | 53.0% |
 | The same with the ettin reranker, 30 passages | 55.8% (recall@10: 39.9% to 49.5%) |
 
