@@ -1,0 +1,9 @@
+# For a separate environment; none of these are dependencies of the product (see README.md).
+duckdb==2.0.1       # MIT; its fts and ducklake extensions are MIT too
+lancedb==0.42.1     # Apache-2.0
+pylance==15.0.0     # Apache-2.0; only the deleted-words check, to read Lance files
+pyarrow==27.0.0     # Apache-2.0
+psutil==7.2.2       # BSD-3-Clause
+pytest>=8           # MIT
+ruff>=0.6           # MIT
+-e .
