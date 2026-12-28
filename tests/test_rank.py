@@ -178,7 +178,7 @@ def test_fusion_handles_empty_and_zero_scores(fusion):
 
 @pytest.mark.parametrize("bad", [dict(fusion="magic"), dict(dense_weight=1.5), dict(per_item=0),
                                  dict(per_thread=0), dict(candidates=0), dict(rrf_k=-1),
-                                 dict(rerank_depth=0)])
+                                 dict(rerank_depth=0), dict(neighbour_boost=-1)])
 def test_bad_config_is_rejected(bad):
     with pytest.raises(ValueError):
         SearchConfig(**bad)
@@ -467,12 +467,55 @@ def test_quotes_in_a_query_never_filter(world, query, boost):
         assert page.hits == plain.hits
 
 
+def test_words_side_by_side_in_the_query_count_more_where_they_are_side_by_side(world):
+    items = [note(1, "rota for billing and other billing"), note(2, "a new billing rota and more words")]
+    plain, search = world(items, SearchConfig(neighbour_boost=0)), world(items)
+    assert names(plain("billing rota")) == ["1", "2"]
+    page = search("billing rota")
+    assert (names(page), page.candidates, page.exact_matches) == (["2", "1"], 2, None)
+    assert names(search("rota billing")) == ["1", "2"]                      # the order of the words matters
+    assert names(search("Billing the rotas")) == ["2", "1"]                 # their form does not
+    assert names(search("billing", "rota")) == names(plain("billing", "rota"))
+
+
+def test_neighbours_only_reorder_and_pages_join_up(world):
+    items = [note(n, f"{'billing rota' if n % 3 else 'rota billing'} {'word ' * n}") for n in range(1, 25)]
+    plain, search = (world(items, SearchConfig(neighbour_boost=boost)) for boost in (0, 0.5))
+    whole = search("late billing rota", limit=50)
+    assert names(whole) != names(plain("late billing rota", limit=50))
+    assert sorted(names(whole)) == sorted(names(plain("late billing rota", limit=50)))
+    pages = [search("late billing rota", limit=5, offset=start) for start in range(0, 25, 5)]
+    assert [hit for page in pages for hit in page.hits] == whole.hits
+
+
+def test_neighbours_leave_exact_terms_alone(world):
+    items = [note(1, "rota, billing, rota, billing"), note(2, "billing rota and a good many other words")]
+    plain, search = (world(items, SearchConfig(neighbour_boost=boost)) for boost in (0, 0.5))
+    assert plain(exact=("rota", "billing")) == search(exact=("rota", "billing"))
+
+
+def test_neighbours_in_hidden_documents_change_nothing(world):
+    seen = [note(1, "rota for billing and other billing"), note(2, "a new billing rota and more words"),
+            note(3, "billing plan"), note(4, "late rota change, billing rota"),
+            issue("PAY-12", "billing rota")]
+    hidden = [note(n, "late billing rota change " * (n % 4 + 1), "hidden") for n in range(100, 160)]
+    without, with_hidden = world(seen), world([*hidden[:30], *seen, *hidden[30:]])
+    for queries in (("billing rota",), ("late billing rota change",), ("billing rota", "rota change"),
+                    ("PAY-12 billing rota",)):
+        for extra in ({}, {"exact": ("billing rota",)}, {"limit": 2, "offset": 1},
+                      {"within": frozenset({"linear:comment:1", "linear:comment:2", "linear:comment:100"})}):
+            a, b = without(*queries, **extra), with_hidden(*queries, **extra)
+            assert (names(a), a.candidates, a.exact_matches, a.exact_complete) == (
+                names(b), b.candidates, b.exact_matches, b.exact_complete)
+            assert [hit.score for hit in a.hits] == [hit.score for hit in b.hits]
+
+
 @pytest.mark.parametrize("quotes", ['""', "“”"])
 def test_a_boost_lifts_chunks_that_hold_the_whole_phrase(world, quotes):
     items = [note(1, "red red blue blue"), note(2, "blue red and many more words than the first note has")]
     query = f"{quotes[0]}Blue red{quotes[1]} blue"
-    assert names(world(items)(query)) == ["1", "2"]
-    assert names(world(items, SearchConfig(phrase_boost=0.5))(query)) == ["2", "1"]
+    assert names(world(items, SearchConfig(neighbour_boost=0))(query)) == ["1", "2"]
+    assert names(world(items, SearchConfig(neighbour_boost=0, phrase_boost=0.5))(query)) == ["2", "1"]
 
 
 @pytest.mark.parametrize("boost", [0.0, 0.5])
