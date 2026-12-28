@@ -5,7 +5,8 @@ term and segment, so a query reads rows of readable segments only and sums docum
 exactly those. Rows are grouped by partition, 32 consecutive segments, then sorted by term: writes stay in
 one small part of the file, and a query over many containers still finds a term's rows side by side.
 Removing a chunk marks it dead at once, which takes it out of results and statistics; its postings go when
-the segment is next rewritten. Small segments are merged as they pile up.
+the segment is next rewritten. Small segments are merged as they pile up, and the scheduler merges what is
+left with tidy(), because a search over many containers takes longer the more segments they have.
 
 Terms are stored as 64-bit hashes, so the index holds no readable text. Two terms sharing a hash would be
 treated as one word, which is improbable and affects ranking only, never access.
@@ -31,6 +32,10 @@ from .sql import joined, rows_at_once
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
 PARTITION_BITS = 5          # 32 segments to a partition
 FANOUT = 8                  # merge once this many segments of similar size exist in a container
+MAX_MERGE = 4_096           # documents merged by one write, which bounds how long it holds the lock
+MAX_TIDY = 1_000            # the same for one tidying step; a larger segment gets a partition of its own
+MIN_TIDY = 4                # tidying waits for this many segments, so that few chunks are rewritten often
+SMALL_SEGMENT = 100         # documents; see ScopedBM25._small_segments
 MAX_QUERY_TERMS = 64        # distinct terms scored; later ones in the query are ignored
 MAX_PHRASE_CHECKS = 5_000   # chunks whose text one query may read to verify phrases, best-scoring first
 
@@ -325,19 +330,55 @@ class ScopedBM25:
     def compact(self, db: sqlite3.Connection, container: str | None = None) -> None:
         """Purge removed chunks and merge segments as far as the size limit allows. Results do not change.
 
-        Optional maintenance. Going container by container with a commit after each keeps transactions short.
+        For an administrator: one call can hold the write lock for seconds. The scheduler uses tidy().
         """
-        rows = db.execute("SELECT container, source, segment, docs, live FROM lexical_segments "
-                          "WHERE ?1 IS NULL OR container = ?1 ORDER BY container, source, live",
-                          (container,)).fetchall()
-        for _, segments in groupby(rows, key=lambda r: r[:2]):
+        for _, segments in self._segments(db, container):
             batch: list[tuple[int, int, int]] = []
-            for *_, segment, docs, live in segments:
+            for segment, docs, live in segments:
                 if batch and sum(b[2] for b in batch) + live > MAX_SEGMENT:
                     self._compact_batch(db, batch)
                     batch = []
                 batch.append((segment, docs, live))
             self._compact_batch(db, batch)
+
+    def untidy(self, db: sqlite3.Connection) -> list[str]:
+        """Containers that tidy() would change. For the scheduler only: it covers every container."""
+        return list(dict.fromkeys(container for container, _ in self._small_segments(db)))
+
+    def tidy(self, db: sqlite3.Connection, container: str) -> None:
+        """One short step of merging within one container, for each of its sources. Results do not change."""
+        for _, segments in self._small_segments(db, container):
+            self._rewrite(db, segments)
+
+    def _small_segments(self, db: sqlite3.Connection,
+                        container: str | None = None) -> list[tuple[str, list[int]]]:
+        """Per container and source, the smallest segments that fit into one step, if they are enough.
+
+        A segment larger than all smaller ones together is left out, unless it is small, so a chunk is
+        rewritten only a few times while a container grows. The budget counts stored documents, because
+        rewrite() loads dead documents too. If even the smallest is over MAX_TIDY / MIN_TIDY,
+        nothing is merged here: _merge_similar_sizes does it when FANOUT of a similar size have gathered."""
+        found = []
+        for name, segments in self._segments(db, container):
+            chosen: list[int] = []
+            total = 0
+            for segment, docs, _ in segments:
+                if total + docs > MAX_TIDY or chosen and docs > max(SMALL_SEGMENT, total):
+                    break
+                chosen.append(segment)
+                total += docs
+            if len(chosen) >= MIN_TIDY:
+                found.append((name, chosen))
+        return found
+
+    def _segments(self, db: sqlite3.Connection,
+                  container: str | None) -> list[tuple[str, list[tuple[int, int, int]]]]:
+        """(segment, docs, live), smallest first, for each source of one container or of every container."""
+        only, wanted = ("", ()) if container is None else ("WHERE container = ? ", (container,))
+        rows = db.execute(f"SELECT container, source, segment, docs, live FROM lexical_segments {only}"
+                          "ORDER BY container, source, live, segment", wanted).fetchall()
+        return [(name, [(segment, docs, live) for *_, segment, docs, live in group])
+                for (name, _), group in groupby(rows, key=lambda r: r[:2])]
 
     def _compact_batch(self, db: sqlite3.Connection, batch: list[tuple[int, int, int]]) -> None:
         if len(batch) > 1 or any(docs != live for _, docs, live in batch):
@@ -361,7 +402,9 @@ class ScopedBM25:
                 self._rewrite(db, [segment])
 
     def _merge_similar_sizes(self, db: sqlite3.Connection, container: str, source: str) -> None:
-        """Keeps segments few, and each chunk is rewritten only about once per size tier."""
+        """Keeps segments few, and each chunk is rewritten only about once per size tier.
+
+        Merging stops at MAX_MERGE, so a large container keeps several segments."""
         merged = True
         while merged:
             merged = False
@@ -372,7 +415,7 @@ class ScopedBM25:
                 tiers[int(math.log(docs, FANOUT))].append((docs, segment))
             for tier in tiers.values():
                 sizes = np.cumsum([docs for docs, _ in tier])
-                fitting = int((sizes <= MAX_SEGMENT).sum())
+                fitting = int((sizes <= min(MAX_MERGE, MAX_SEGMENT)).sum())
                 if len(tier) >= FANOUT and fitting > 1:
                     self._rewrite(db, [segment for _, segment in tier[:fitting]])
                     merged = True
@@ -421,9 +464,15 @@ class ScopedBM25:
                lengths: np.ndarray, updated: np.ndarray, kinds: np.ndarray, term: np.ndarray,
                doc: np.ndarray, tf: np.ndarray) -> None:
         """Store one segment. term, doc and tf are parallel, sorted by term and then document."""
-        segment = db.execute(
-            "INSERT INTO lexical_segments(container, source, docs, live, tokens) VALUES(?,?,?,?,?)",
-            (container, source, len(ids), len(ids), int(lengths.sum()))).lastrowid
+        last, last_docs = db.execute(
+            "SELECT segment, docs FROM lexical_segments ORDER BY segment DESC LIMIT 1").fetchone() or (0, 0)
+        segment = last + 1
+        if max(last_docs, len(ids)) > MAX_TIDY:
+            # Rows of a partition are sorted by term, so a small write next to a large segment changes
+            # nearly all of its pages.
+            segment = ((last >> PARTITION_BITS) + 1) << PARTITION_BITS
+        db.execute("INSERT INTO lexical_segments VALUES(?,?,?,?,?,?)",
+                   (segment, container, source, len(ids), len(ids), int(lengths.sum())))
         db.execute("INSERT INTO lexical_lengths VALUES(?,?)", (segment, lengths.tobytes()))
         first = _run_starts(term)
         terms = term[first]

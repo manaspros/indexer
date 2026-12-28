@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,7 @@ from indexer.connectors.slack import SlackError
 from indexer.dense import EmbedReport
 from indexer.models import SyncBatch
 from indexer.ports import Unfinished
-from indexer.sync import Scheduler, describe_error, forget_jobs
+from indexer.sync import TIDY_WORK, Scheduler, describe_error, forget_jobs
 
 START = datetime(2026, 12, 26, 9, tzinfo=UTC)
 SECRET = "xoxb-secret"
@@ -286,6 +287,93 @@ def test_embedding_that_makes_no_progress_stops(tmp_path, store, clock, slack):
     scheduler = make(tmp_path, store, clock, slack, embed=lambda limit: reports.pop(0))
     scheduler.run_due()
     assert reports == [] and row(scheduler, "local", "embed").failures == 1
+
+
+def test_tidying_runs_after_content_and_again_when_due(tmp_path, store, clock, slack):
+    seen = []
+
+    def tidy():
+        for container in ("a", "b"):
+            seen.append((container, len(store.applied)))
+            yield
+    scheduler = make(tmp_path, store, clock, slack, tidy=tidy)
+    scheduler.run_due()
+    assert seen == [("a", 3), ("b", 3)]         # one access batch and two content batches came first
+    assert row(scheduler, "local", "tidy").last_success == START
+    scheduler.run_due()
+    assert len(seen) == 2
+    clock.advance(minutes=6)
+    scheduler.run_due()
+    assert len(seen) == 2
+    clock.advance(hours=1)
+    scheduler.run_due()
+    assert len(seen) == 4
+
+
+def test_the_end_of_a_first_import_makes_tidying_due_at_once(tmp_path, store, clock, slack):
+    runs = []
+    scheduler = make(tmp_path, store, clock, slack, tidy=lambda: iter([runs.append(1)]))
+    scheduler.run_due(["access", "tidy"])       # a server's first tidying finds nothing to do yet
+    clock.advance(minutes=1)
+    scheduler.run_due(["content"])
+    scheduler.run_due(["tidy"])
+    assert len(runs) == 2
+    clock.advance(minutes=6)
+    scheduler.run_due(["content"])              # not again after a later one
+    scheduler.run_due(["tidy"])
+    assert len(runs) == 2
+
+
+def test_a_database_error_while_tidying_is_reported(tmp_path, store, clock, slack):
+    def tidy():
+        yield
+        raise sqlite3.OperationalError("disk I/O error")
+    scheduler = make(tmp_path, store, clock, slack, tidy=tidy)
+    assert scheduler.run_once() is False
+    assert row(scheduler, "local", "tidy").failures == 1
+
+
+def test_sync_succeeds_while_another_process_tidies(tmp_path, store, clock, slack):
+    inner = []
+
+    def tidy():
+        inner.append(make(tmp_path, store, clock, slack, tidy=lambda: iter(())).run_once())
+        yield
+    assert make(tmp_path, store, clock, slack, tidy=tidy).run_once() is True
+    assert inner == [True]
+
+
+def test_tidying_pauses_by_the_work_done_not_by_the_number_of_steps(tmp_path, store, clock, monkeypatch):
+    pauses = []
+    scheduler = make(tmp_path, store, clock, tidy=lambda: iter([None] * 200))
+    monkeypatch.setattr(scheduler._stop, "wait", lambda seconds: pauses.append(seconds))
+    assert scheduler.run_once() is True
+    assert pauses == []
+
+    def slow():
+        for _ in range(3):
+            time.sleep(1.5 * TIDY_WORK)
+            yield
+    scheduler = make(tmp_path, store, clock, tidy=slow)
+    monkeypatch.setattr(scheduler._stop, "wait", lambda seconds: pauses.append(seconds))
+    scheduler.run_once()
+    assert len(pauses) == 3
+
+
+def test_tidying_stops_between_two_containers(tmp_path, store, clock):
+    started, steps = threading.Event(), []
+
+    def tidy():
+        for step in range(1000):
+            steps.append(step)
+            started.set()
+            time.sleep(0.01)
+            yield
+    scheduler = make(tmp_path, store, clock, tidy=tidy)
+    scheduler.start()
+    assert started.wait(5)
+    scheduler.stop()
+    assert len(steps) < 1000 and row(scheduler, "local", "tidy").failures == 0
 
 
 def test_run_once_ignores_the_schedule_and_can_pick_a_source(tmp_path, store, clock, slack):

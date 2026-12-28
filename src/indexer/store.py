@@ -263,6 +263,11 @@ class SqliteStore:
 
         self._finish_renames()
 
+    def maintain(self, step: Callable[[sqlite3.Connection], None]) -> None:
+        """Run one short step of an index's own upkeep, in a transaction of its own."""
+        with self._transaction() as db:
+            step(db)
+
     def _finish_renames(self) -> None:
         """In small transactions, so others can write in between. After a crash, opening the store resumes."""
         with self._snapshot() as db:
