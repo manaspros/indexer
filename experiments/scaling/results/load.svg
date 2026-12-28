@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 520" width="820" height="520" role="img" aria-label="Time to load everything"><style>:root{--surface:#ffffff;--ink:#191919;--soft:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--sqlite:#257de0;--duckdb-sql:#f47230;--duckdb-fts:#00b894;--ducklake:#f2a600;--lancedb:#ee7fac;}@media (prefers-color-scheme: dark){:root{--surface:#191919;--ink:#efefef;--soft:#9c9c9c;--grid:#303030;--axis:#474747;--sqlite:#338ced;--duckdb-sql:#e76624;--duckdb-fts:#00a888;--ducklake:#d28e05;--lancedb:#e24d8b;}}text{font:12px system-ui,-apple-system,'Segoe UI',sans-serif;fill:var(--soft)}.title{font-size:15px;font-weight:600;fill:var(--ink)}.legend{fill:var(--ink)}</style>
+<rect width="820" height="520" fill="var(--surface)"/>
+<text class="title" x="70" y="22">Time to load everything</text>
+<text x="70" y="40">seconds, log scale. Filled: measured. Hollow, dashed: estimated. Diamond: crossing.</text>
+<rect x="70" y="53" width="14" height="4" rx="2" fill="var(--duckdb-fts)"/><text class="legend" x="90" y="60">duckdb-fts (✗ fails access check)</text>
+<rect x="302" y="53" width="14" height="4" rx="2" fill="var(--duckdb-sql)"/><text class="legend" x="322" y="60">duckdb-sql</text>
+<rect x="534" y="53" width="14" height="4" rx="2" fill="var(--ducklake)"/><text class="legend" x="554" y="60">ducklake</text>
+<rect x="70" y="71" width="14" height="4" rx="2" fill="var(--lancedb)"/><text class="legend" x="90" y="78">lancedb (✗ fails access check)</text>
+<rect x="302" y="71" width="14" height="4" rx="2" fill="var(--sqlite)"/><text class="legend" x="322" y="78">sqlite</text>
+<line x1="70" x2="800" y1="434.0" y2="434.0" stroke="var(--grid)"/><text x="62" y="438.0" text-anchor="end">1</text>
+<line x1="70" x2="800" y1="369.6" y2="369.6" stroke="var(--grid)"/><text x="62" y="373.6" text-anchor="end">10</text>
+<line x1="70" x2="800" y1="305.2" y2="305.2" stroke="var(--grid)"/><text x="62" y="309.2" text-anchor="end">100</text>
+<line x1="70" x2="800" y1="240.8" y2="240.8" stroke="var(--grid)"/><text x="62" y="244.8" text-anchor="end">1k</text>
+<line x1="70" x2="800" y1="176.4" y2="176.4" stroke="var(--grid)"/><text x="62" y="180.4" text-anchor="end">10k</text>
+<line x1="70" x2="800" y1="112.0" y2="112.0" stroke="var(--grid)"/><text x="62" y="116.0" text-anchor="end">100k</text>
+<line x1="70" x2="800" y1="434.0" y2="434.0" stroke="var(--axis)"/>
+<text x="91.2" y="450" text-anchor="middle">4.29k</text>
+<text x="91.2" y="466" text-anchor="middle">1k docs</text>
+<text x="91.2" y="480" text-anchor="middle">~1 person</text>
+<text x="276.7" y="450" text-anchor="middle">42.6k</text>
+<text x="276.7" y="466" text-anchor="middle">10k docs</text>
+<text x="276.7" y="480" text-anchor="middle">~12 people</text>
+<text x="462.7" y="450" text-anchor="middle">426k</text>
+<text x="462.7" y="466" text-anchor="middle">100k docs</text>
+<text x="462.7" y="480" text-anchor="middle">~117 people</text>
+<text x="592.8" y="450" text-anchor="middle">2.13M</text>
+<text x="592.8" y="466" text-anchor="middle">500k docs</text>
+<text x="592.8" y="480" text-anchor="middle">~583 people</text>
+<text x="704.8" y="450" text-anchor="middle">8.51M</text>
+<text x="704.8" y="466" text-anchor="middle">2M docs (made up)</text>
+<text x="704.8" y="480" text-anchor="middle">~2.33k people</text>
+<text x="435" y="508" text-anchor="middle">passages (log scale); documents and rough company size below</text>
+<line x1="91.2" y1="417.6" x2="276.7" y2="357.6" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round"/>
+<line x1="276.7" y1="357.6" x2="462.7" y2="293.7" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="462.7" y1="293.7" x2="592.8" y2="248.7" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="592.8" y1="248.7" x2="704.8" y2="210.0" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="704.8" y1="210.0" x2="778.8" y2="184.3" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="91.2" x2="91.2" y1="419.5" y2="417.0" stroke="var(--duckdb-fts)"/>
+<circle cx="91.2" cy="417.6" r="4.5" fill="var(--duckdb-fts)" stroke="var(--surface)" stroke-width="2"><title>duckdb-fts: 1.8 seconds at 4,287 passages (measured)</title></circle>
+<line x1="276.7" x2="276.7" y1="361.2" y2="355.8" stroke="var(--duckdb-fts)"/>
+<circle cx="276.7" cy="357.6" r="4.5" fill="var(--duckdb-fts)" stroke="var(--surface)" stroke-width="2"><title>duckdb-fts: 15.3 seconds at 42,557 passages (measured)</title></circle>
+<circle cx="462.7" cy="293.7" r="4.5" fill="var(--surface)" stroke="var(--duckdb-fts)" stroke-width="2"><title>duckdb-fts: 151 seconds at 425,570 passages (estimated)</title></circle>
+<circle cx="592.8" cy="248.7" r="4.5" fill="var(--surface)" stroke="var(--duckdb-fts)" stroke-width="2"><title>duckdb-fts: 753 seconds at 2,127,850 passages (estimated)</title></circle>
+<circle cx="704.8" cy="210.0" r="4.5" fill="var(--surface)" stroke="var(--duckdb-fts)" stroke-width="2"><title>duckdb-fts: 3.01k seconds at 8,511,400 passages (estimated)</title></circle>
+<circle cx="778.8" cy="184.3" r="4.5" fill="var(--surface)" stroke="var(--duckdb-fts)" stroke-width="2"><title>duckdb-fts: 7.53k seconds at 21,278,500 passages (estimated)</title></circle>
+<line x1="91.2" y1="392.3" x2="276.7" y2="329.1" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round"/>
+<line x1="276.7" y1="329.1" x2="462.7" y2="264.8" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="462.7" y1="264.8" x2="592.8" y2="219.8" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="592.8" y1="219.8" x2="704.8" y2="181.0" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="704.8" y1="181.0" x2="778.8" y2="155.4" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="91.2" x2="91.2" y1="394.7" y2="390.4" stroke="var(--duckdb-sql)"/>
+<circle cx="91.2" cy="392.3" r="4.5" fill="var(--duckdb-sql)" stroke="var(--surface)" stroke-width="2"><title>duckdb-sql: 4.43 seconds at 4,287 passages (measured)</title></circle>
+<line x1="276.7" x2="276.7" y1="332.0" y2="325.3" stroke="var(--duckdb-sql)"/>
+<circle cx="276.7" cy="329.1" r="4.5" fill="var(--duckdb-sql)" stroke="var(--surface)" stroke-width="2"><title>duckdb-sql: 42.6 seconds at 42,557 passages (measured)</title></circle>
+<circle cx="462.7" cy="264.8" r="4.5" fill="var(--surface)" stroke="var(--duckdb-sql)" stroke-width="2"><title>duckdb-sql: 424 seconds at 425,570 passages (estimated)</title></circle>
+<circle cx="592.8" cy="219.8" r="4.5" fill="var(--surface)" stroke="var(--duckdb-sql)" stroke-width="2"><title>duckdb-sql: 2.12k seconds at 2,127,850 passages (estimated)</title></circle>
+<circle cx="704.8" cy="181.0" r="4.5" fill="var(--surface)" stroke="var(--duckdb-sql)" stroke-width="2"><title>duckdb-sql: 8.48k seconds at 8,511,400 passages (estimated)</title></circle>
+<circle cx="778.8" cy="155.4" r="4.5" fill="var(--surface)" stroke="var(--duckdb-sql)" stroke-width="2"><title>duckdb-sql: 21.2k seconds at 21,278,500 passages (estimated)</title></circle>
+<line x1="91.2" y1="384.8" x2="276.7" y2="326.4" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round"/>
+<line x1="276.7" y1="326.4" x2="462.7" y2="262.6" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="462.7" y1="262.6" x2="592.8" y2="217.7" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="592.8" y1="217.7" x2="704.8" y2="178.9" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="704.8" y1="178.9" x2="778.8" y2="153.3" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="91.2" x2="91.2" y1="388.2" y2="384.0" stroke="var(--ducklake)"/>
+<circle cx="91.2" cy="384.8" r="4.5" fill="var(--ducklake)" stroke="var(--surface)" stroke-width="2"><title>ducklake: 5.82 seconds at 4,287 passages (measured)</title></circle>
+<line x1="276.7" x2="276.7" y1="329.3" y2="322.7" stroke="var(--ducklake)"/>
+<circle cx="276.7" cy="326.4" r="4.5" fill="var(--ducklake)" stroke="var(--surface)" stroke-width="2"><title>ducklake: 46.9 seconds at 42,557 passages (measured)</title></circle>
+<circle cx="462.7" cy="262.6" r="4.5" fill="var(--surface)" stroke="var(--ducklake)" stroke-width="2"><title>ducklake: 459 seconds at 425,570 passages (estimated)</title></circle>
+<circle cx="592.8" cy="217.7" r="4.5" fill="var(--surface)" stroke="var(--ducklake)" stroke-width="2"><title>ducklake: 2.29k seconds at 2,127,850 passages (estimated)</title></circle>
+<circle cx="704.8" cy="178.9" r="4.5" fill="var(--surface)" stroke="var(--ducklake)" stroke-width="2"><title>ducklake: 9.15k seconds at 8,511,400 passages (estimated)</title></circle>
+<circle cx="778.8" cy="153.3" r="4.5" fill="var(--surface)" stroke="var(--ducklake)" stroke-width="2"><title>ducklake: 22.9k seconds at 21,278,500 passages (estimated)</title></circle>
+<line x1="91.2" y1="424.0" x2="276.7" y2="370.0" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round"/>
+<line x1="276.7" y1="370.0" x2="462.7" y2="306.9" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="462.7" y1="306.9" x2="592.8" y2="262.0" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="592.8" y1="262.0" x2="704.8" y2="223.3" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="704.8" y1="223.3" x2="778.8" y2="197.6" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="91.2" x2="91.2" y1="424.2" y2="421.2" stroke="var(--lancedb)"/>
+<circle cx="91.2" cy="424.0" r="4.5" fill="var(--lancedb)" stroke="var(--surface)" stroke-width="2"><title>lancedb: 1.43 seconds at 4,287 passages (measured)</title></circle>
+<line x1="276.7" x2="276.7" y1="378.5" y2="369.0" stroke="var(--lancedb)"/>
+<circle cx="276.7" cy="370.0" r="4.5" fill="var(--lancedb)" stroke="var(--surface)" stroke-width="2"><title>lancedb: 9.84 seconds at 42,557 passages (measured)</title></circle>
+<circle cx="462.7" cy="306.9" r="4.5" fill="var(--surface)" stroke="var(--lancedb)" stroke-width="2"><title>lancedb: 94 seconds at 425,570 passages (estimated)</title></circle>
+<circle cx="592.8" cy="262.0" r="4.5" fill="var(--surface)" stroke="var(--lancedb)" stroke-width="2"><title>lancedb: 468 seconds at 2,127,850 passages (estimated)</title></circle>
+<circle cx="704.8" cy="223.3" r="4.5" fill="var(--surface)" stroke="var(--lancedb)" stroke-width="2"><title>lancedb: 1.87k seconds at 8,511,400 passages (estimated)</title></circle>
+<circle cx="778.8" cy="197.6" r="4.5" fill="var(--surface)" stroke="var(--lancedb)" stroke-width="2"><title>lancedb: 4.68k seconds at 21,278,500 passages (estimated)</title></circle>
+<line x1="91.2" y1="393.8" x2="276.7" y2="316.5" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round"/>
+<line x1="276.7" y1="316.5" x2="462.7" y2="252.2" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="462.7" y1="252.2" x2="592.8" y2="207.2" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="592.8" y1="207.2" x2="704.8" y2="168.4" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="704.8" y1="168.4" x2="778.8" y2="142.8" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="91.2" x2="91.2" y1="395.0" y2="392.4" stroke="var(--sqlite)"/>
+<circle cx="91.2" cy="393.8" r="4.5" fill="var(--sqlite)" stroke="var(--surface)" stroke-width="2"><title>sqlite: 4.21 seconds at 4,287 passages (measured)</title></circle>
+<line x1="276.7" x2="276.7" y1="316.7" y2="316.4" stroke="var(--sqlite)"/>
+<circle cx="276.7" cy="316.5" r="4.5" fill="var(--sqlite)" stroke="var(--surface)" stroke-width="2"><title>sqlite: 66.7 seconds at 42,557 passages (measured)</title></circle>
+<circle cx="462.7" cy="252.2" r="4.5" fill="var(--surface)" stroke="var(--sqlite)" stroke-width="2"><title>sqlite: 665 seconds at 425,570 passages (estimated)</title></circle>
+<circle cx="592.8" cy="207.2" r="4.5" fill="var(--surface)" stroke="var(--sqlite)" stroke-width="2"><title>sqlite: 3.32k seconds at 2,127,850 passages (estimated)</title></circle>
+<circle cx="704.8" cy="168.4" r="4.5" fill="var(--surface)" stroke="var(--sqlite)" stroke-width="2"><title>sqlite: 13.3k seconds at 8,511,400 passages (estimated)</title></circle>
+<circle cx="778.8" cy="142.8" r="4.5" fill="var(--surface)" stroke="var(--sqlite)" stroke-width="2"><title>sqlite: 33.2k seconds at 21,278,500 passages (estimated)</title></circle>
+<path d="M179.9 350.8l6 6l-6 6l-6 -6z" fill="var(--ink)" stroke="var(--ink)" stroke-width="1.5"><title>ducklake overtakes sqlite at about 12,856 passages</title></path>
+</svg>
