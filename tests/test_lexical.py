@@ -482,29 +482,88 @@ def test_tidying_merges_one_container_and_leaves_the_others_alone() -> None:
     assert c.index.untidy(c.db) == ["s:b"]
 
 
+def test_tidying_never_merges_the_segments_of_two_sources() -> None:
+    c = Corpus()
+    for i in range(8):
+        chunk = c.chunk(i, "s:a", "alpha")
+        c.db.execute("UPDATE items SET source = ? WHERE id = ?", ("sg"[i % 2], chunk.item_id))
+        c.add(chunk)
+    c.index.tidy(c.db, "s:a")
+    assert c.db.execute("SELECT source, docs FROM lexical_segments ORDER BY 1").fetchall() \
+        == [("g", 4), ("s", 4)]
+    assert c.ids("alpha", filters=Filters(sources=frozenset({"g"}))) == [1, 3, 5, 7]
+
+
+def test_tidying_waits_until_enough_segments_have_gathered() -> None:
+    c = Corpus()
+    for i in range(lexical.MIN_TIDY - 1):
+        c.add(c.chunk(i, "s:a", "alpha"))
+    assert c.index.untidy(c.db) == []
+    c.index.tidy(c.db, "s:a")
+    assert segment_sizes(c) == [1] * (lexical.MIN_TIDY - 1)
+
+
 def test_tidying_does_not_rewrite_a_large_segment_for_a_few_new_chunks(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lexical, "SMALL_SEGMENT", 10)
     c = Corpus()
     c.add(*[c.chunk(i, "s:a", "alpha") for i in range(40)])
-    for i in range(40, 43):
+    for i in range(40, 44):
         c.add(c.chunk(i, "s:a", "alpha"))
     c.index.tidy(c.db, "s:a")
-    assert segment_sizes(c) == [3, 40]
+    assert segment_sizes(c) == [4, 40]
     assert c.index.untidy(c.db) == []
+
+
+def test_a_trickle_of_new_chunks_is_rewritten_a_few_times_not_every_time(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    c, rewritten = Corpus(), []
+    write = ScopedBM25._write
+
+    def counted(self, db, container, source, **columns):
+        rewritten.append(len(columns["ids"]))
+        write(self, db, container, source, **columns)
+    monkeypatch.setattr(ScopedBM25, "_write", counted)
+    for n in range(300):
+        c.add(*[c.chunk(3 * n + i, "s:a", "alpha") for i in range(3)])
+        for container in c.index.untidy(c.db):
+            c.index.tidy(c.db, container)
+    assert sum(rewritten) < 10 * 900        # with a merge in every round it is about 150 times
+    assert len(segment_sizes(c)) < 16
 
 
 def test_one_tidying_step_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lexical, "MAX_TIDY", 50)
     c = Corpus()
-    for start in range(0, 120, 20):
-        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 20)])
+    for start in range(0, 70, 10):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 10)])
     c.index.tidy(c.db, "s:a")
-    assert segment_sizes(c) == [20, 20, 20, 20, 40]
-    while "s:a" in c.index.untidy(c.db):
-        c.index.tidy(c.db, "s:a")
-    assert segment_sizes(c) == [40, 40, 40]
-    assert c.ids("alpha", limit=1000) == list(range(120))
+    assert segment_sizes(c) == [10, 10, 50]
+    assert c.ids("alpha", limit=1000) == list(range(70))
+
+
+def test_one_write_merges_a_bounded_number_of_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "MAX_MERGE", 30)
+    c = Corpus()
+    for start in range(0, 400, 4):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 4)])
+    assert max(segment_sizes(c)) <= 30 and len(segment_sizes(c)) < 30
+    assert c.ids("alpha", limit=1000) == list(range(400))
+
+
+def test_a_large_segment_shares_its_partition_with_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "MAX_TIDY", 5)
+    c = Corpus()
+    c.add(c.chunk(0, "s:a", "alpha"))
+    c.add(*[c.chunk(i, "s:b", "alpha") for i in range(1, 9)])
+    c.add(c.chunk(20, "s:a", "alpha"))
+    c.add(c.chunk(21, "s:c", "alpha"))
+    partitions = {docs: segment >> lexical.PARTITION_BITS for docs, segment in c.db.execute(
+        "SELECT docs, segment FROM lexical_segments ORDER BY segment")}
+    small = [segment >> lexical.PARTITION_BITS for docs, segment in c.db.execute(
+        "SELECT docs, segment FROM lexical_segments ORDER BY segment") if docs == 1]
+    assert partitions[8] not in small and small[1] == small[2]
+    assert c.ids("alpha", ("s:a", "s:b", "s:c"), limit=50) == [*range(9), 20, 21]
 
 
 def test_large_containers_split_into_bounded_segments(monkeypatch: pytest.MonkeyPatch) -> None:

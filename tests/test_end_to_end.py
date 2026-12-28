@@ -235,7 +235,7 @@ def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_whe
     assert vectors() == 0
 
 
-def test_the_index_is_tidied_after_a_sync_and_a_sync_can_write_in_between(company):
+def test_the_index_is_tidied_after_a_sync_and_a_sync_can_write_in_between(company, monkeypatch):
     app, now = company.app, datetime.now(UTC)
 
     def add(number, container):
@@ -253,21 +253,24 @@ def test_the_index_is_tidied_after_a_sync_and_a_sync_can_write_in_between(compan
     before = {who: company.search(who, "retry note")["results"] for who in (company.asha, company.ben)}
     assert segments(PAYMENTS) > 1 and segments(LEADS) > 1
 
+    opened, read = [], app.store.read
+    monkeypatch.setattr(app.store, "read", lambda: opened.append(read()) or opened[-1])
     steps = app.tidy()
     next(steps)
+    with pytest.raises(sqlite3.ProgrammingError):       # an open snapshot would keep the log from emptying
+        opened[0].execute("SELECT 1")
+    monkeypatch.undo()
     assert sorted([segments(PAYMENTS) == 1, segments(LEADS) == 1]) == [False, True]
     assert {who: company.search(who, "retry note")["results"] for who in before} == before
-    add(200, PAYMENTS)
-    assert list(steps)
-    assert segments(PAYMENTS) == segments(LEADS) == 1
+    for number in range(200, 210):      # a writer that never stops must not keep the run going
+        add(number, PAYMENTS)
+        add(number + 100, LEADS)
+    assert len(list(steps)) == 1
     assert "slack:msg:200" in company.found(company.asha, "retry note 200")
     assert "slack:msg:100" not in company.found(company.ben, "retry note 100", ALL)
 
-    for number in range(300, 303):
-        add(number, PAYMENTS)
-    scheduler = Scheduler(company.config.db_path, app.store, {"slack": lambda: company.slack}, tidy=app.tidy)
-    assert scheduler.run_once() is True
-    assert segments(PAYMENTS) == 1
+    company.scheduler = cli.make_scheduler(app)
+    assert "tidy" in {job.kind for job in company.scheduler.status()}
 
 
 def test_search_goes_on_and_says_so_when_the_reranker_is_on_but_missing(company):

@@ -11,6 +11,7 @@ import random
 import secrets
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -35,7 +36,8 @@ WAITS_PER_METHOD = {"slack"}
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
 HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
 EMBED_BATCH = 256
-TIDY_PAUSE = 0.05                   # seconds between two steps, so that a waiting sync gets its turn
+TIDY_WORK = 0.2                     # after this many seconds, tidying pauses to let a waiting sync write
+TIDY_PAUSE = 0.05
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_jobs (
@@ -72,6 +74,7 @@ class Scheduler:
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
                  sweep_every: timedelta = timedelta(days=1),
+                 tidy_every: timedelta = timedelta(hours=1),
                  clock: Callable[[], datetime] = utc_now,
                  jitter: Callable[[], float] = random.random,
                  tick: float = 1.0) -> None:
@@ -83,7 +86,7 @@ class Scheduler:
         self._embed_batch = embed
         self._tidy_steps = tidy
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
-                       "tidy": content_every, "listen": timedelta(0), "sweep": sweep_every}
+                       "tidy": tidy_every, "listen": timedelta(0), "sweep": sweep_every}
         self._clock = clock
         self._jitter = jitter
         self._tick = tick
@@ -112,11 +115,14 @@ class Scheduler:
         return sum(self._run(source, kind) is not None for source, kind in self._jobs if kind in kinds)
 
     def run_once(self, source: str | None = None, sweep: bool = False) -> bool:
-        """Run jobs now, whatever their schedule. True only if every one ran and succeeded."""
+        """Run jobs now, whatever their schedule. True only if every one ran and succeeded.
+
+        Tidying may be under way in another process: that is no failure, because no data waits for it."""
         skipped = {"listen"} if sweep else {"listen", "sweep"}
         jobs = [job for job in self._jobs
                 if job[1] not in skipped and (source is None or job[0] in (source, "local"))]
-        return all([self._run(*job, force=True) is True for job in jobs])
+        done = [(job, self._run(*job, force=True)) for job in jobs]
+        return all(result or (result is None and job == ("local", "tidy")) for job, result in done)
 
     def start(self) -> None:
         """One thread per job, so a long import cannot delay an access sync."""
@@ -217,8 +223,12 @@ class Scheduler:
 
     def _tidy(self) -> None:
         assert self._tidy_steps is not None
+        started = time.monotonic()
         for _ in self._tidy_steps():
-            if self._stop.wait(TIDY_PAUSE):
+            if time.monotonic() - started >= TIDY_WORK:
+                self._stop.wait(TIDY_PAUSE)
+                started = time.monotonic()
+            if self._stop.is_set():
                 raise _Stopped
 
     # Reporting
@@ -290,6 +300,11 @@ class Scheduler:
         # Counted from the start, so a long import that stopped part-way goes on at once.
         now = self._clock()
         with self._db() as db:
+            if kind == "content":       # the end of a first import, which leaves many small segments
+                db.execute(
+                    """UPDATE sync_jobs SET next_due = 0 WHERE source = 'local' AND kind = 'tidy'
+                       AND EXISTS (SELECT 1 FROM sync_jobs c WHERE c.source = ? AND c.kind = 'content'
+                                   AND c.last_success IS NULL)""", (source,))
             db.execute(
                 """UPDATE sync_jobs SET last_success = ?, failures = 0, last_error = NULL,
                    next_due = max(?, ?), lease_owner = NULL, lease_until = 0

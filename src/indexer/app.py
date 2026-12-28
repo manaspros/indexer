@@ -85,15 +85,14 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
 
 
 def _tidy(store: SqliteStore, lexical: ScopedBM25) -> Iterator[None]:
-    """Merge the small parts of the keyword index, one container after the other."""
-    while True:
-        with closing(store.read()) as db:
-            untidy = lexical.untidy(db)
-        if not untidy:
-            return
-        for container in untidy:
-            store.maintain(partial(lexical.tidy, container=container))
-            yield
+    """Merge small parts of the keyword index: one step for each container that needs it now.
+
+    What a sync adds meanwhile waits for the next run, or a run beside a long import would not end."""
+    with closing(store.read()) as db:
+        untidy = lexical.untidy(db)
+    for container in untidy:
+        store.maintain(partial(lexical.tidy, container=container))
+        yield
 
 
 def _embed(dense: ExactDense, path: Path, limit: int) -> EmbedReport:
