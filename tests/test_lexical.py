@@ -542,6 +542,28 @@ def test_one_tidying_step_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert c.ids("alpha", limit=1000) == list(range(70))
 
 
+def test_one_tidying_step_bounds_stored_docs_when_segments_have_deletions(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    c = Corpus()
+    for start in range(0, 1250, 250):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 250)])
+        c.remove(*range(start, start + 60))
+
+    rewritten: list[int] = []
+    rewrite = ScopedBM25._rewrite
+
+    def counted(self, db, segments):
+        placeholders = ",".join("?" for _ in segments)
+        docs = db.execute(f"SELECT sum(docs) FROM lexical_segments WHERE segment IN ({placeholders})",
+                          segments).fetchone()[0]
+        rewritten.append(docs)
+        rewrite(self, db, segments)
+
+    monkeypatch.setattr(ScopedBM25, "_rewrite", counted)
+    c.index.tidy(c.db, "s:a")
+    assert max(rewritten) <= lexical.MAX_TIDY
+
+
 def test_one_write_merges_a_bounded_number_of_documents(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lexical, "MAX_MERGE", 30)
     c = Corpus()

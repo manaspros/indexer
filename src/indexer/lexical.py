@@ -355,17 +355,18 @@ class ScopedBM25:
         """Per container and source, the smallest segments that fit into one step, if they are enough.
 
         A segment larger than all smaller ones together is left out, unless it is small, so a chunk is
-        rewritten only a few times while a container grows. If even the smallest is over MAX_TIDY / MIN_TIDY,
+        rewritten only a few times while a container grows. The budget counts stored documents, because
+        rewrite() loads dead documents too. If even the smallest is over MAX_TIDY / MIN_TIDY,
         nothing is merged here: _merge_similar_sizes does it when FANOUT of a similar size have gathered."""
         found = []
         for name, segments in self._segments(db, container):
             chosen: list[int] = []
             total = 0
-            for segment, _, live in segments:
-                if total + live > MAX_TIDY or chosen and live > max(SMALL_SEGMENT, total):
+            for segment, docs, _ in segments:
+                if total + docs > MAX_TIDY or chosen and docs > max(SMALL_SEGMENT, total):
                     break
                 chosen.append(segment)
-                total += live
+                total += docs
             if len(chosen) >= MIN_TIDY:
                 found.append((name, chosen))
         return found
