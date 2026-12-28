@@ -10,13 +10,14 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
+from itertools import chain, zip_longest
 from typing import Literal, NamedTuple
 
 from .dense import ExactDense
 from .knowledge import exact_items, text_keys
 from .lexical import holds_phrase
 from .models import Chunk, Filters, Hit, Hits, Scope, SearchPage, SearchRequest
-from .neighbours import Neighbours
+from .neighbours import Splitter, pairs, share
 from .ports import ChunkIndex, Embedder, Reranker, Store
 
 log = logging.getLogger(__name__)
@@ -106,8 +107,7 @@ class SearchPipeline:
         lexical, dense = ([[hit for hit in hits if hit.chunk_id in chunks] for hits in lists]
                           for lists in (lexical, dense))
         first_query = 1 if exact else 0         # the ranking for the exact terms comes before the queries
-        lexical[first_query:] = [self._boost_neighbours(query, hits, chunks)
-                                 for query, hits in zip(queries, lexical[first_query:], strict=False)]
+        lexical[first_query:] = self._boost_neighbours(queries, lexical[first_query:], chunks)
         fused = self._boost_phrases(queries, fuse(lexical, dense, self.config), chunks)
         ranked = [chunks[hit.chunk_id] for hit in fused]
         ranked = self._rerank("\n".join(queries or exact), ranked, degraded)
@@ -213,18 +213,27 @@ class SearchPipeline:
                 if chunk.container_id in scope.containers and chunk.item_id in allowed
                 and chunk.item_id == items.get(id)}
 
-    def _boost_neighbours(self, query: str, hits: list[Hit], chunks: dict[int, Chunk]) -> list[Hit]:
-        """Reads only the chunk itself, so what others hold, readable or not, cannot matter."""
-        neighbours = Neighbours(query)
-        if not self.config.neighbour_boost or not neighbours.pairs:
-            return hits
+    def _boost_neighbours(self, queries: list[str], rankings: list[list[Hit]],
+                          chunks: dict[int, Chunk]) -> list[list[Hit]]:
+        """Reads only the texts of these readable chunks, so what others hold cannot matter."""
+        wanted = [pairs(Splitter().words(query)) for query in queries]
+        if not self.config.neighbour_boost or not any(wanted):
+            return rankings
+        # The best of every ranking first, because splitting texts stops at a fixed amount of work.
+        words: dict[int, list[str]] = {}
+        splitter = Splitter()
+        for hit in chain.from_iterable(zip_longest(*rankings)):
+            if hit is not None and hit.chunk_id not in words:
+                chunk = chunks[hit.chunk_id]
+                words[hit.chunk_id] = splitter.words(f"{chunk.prefix}\n{chunk.text}")
 
-        def boosted(hit: Hit) -> Hit:
-            chunk = chunks[hit.chunk_id]
-            share = neighbours.share(f"{chunk.prefix}\n{chunk.text}")
-            return replace(hit, score=hit.score * (1 + self.config.neighbour_boost * share))
+        def boosted(hit: Hit, mine: frozenset[tuple[str, str]]) -> Hit:
+            return replace(hit, score=hit.score * (
+                1 + self.config.neighbour_boost * share(mine, words[hit.chunk_id])))
 
-        return sorted(map(boosted, hits), key=lambda hit: -hit.score)       # equal scores keep their order
+        # Without rankings there is nothing to pair the queries with. Equal scores keep their order.
+        return [sorted((boosted(hit, mine) for hit in hits), key=lambda hit: -hit.score)
+                for mine, hits in zip(wanted, rankings, strict=False)]
 
     def _boost_phrases(self, queries: list[str], fused: list[Hit], chunks: dict[int, Chunk]) -> list[Hit]:
         phrases = [a or b for query in queries for a, b in _QUOTED.findall(query)]

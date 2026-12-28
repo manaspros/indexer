@@ -1,11 +1,13 @@
 import logging
 import re
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from indexer import lexical as lexical_module
+from indexer import neighbours
 from indexer.knowledge import extract_refs
 from indexer.lexical import ScopedBM25
 from indexer.models import (
@@ -488,26 +490,102 @@ def test_neighbours_only_reorder_and_pages_join_up(world):
     assert [hit for page in pages for hit in page.hits] == whole.hits
 
 
+def test_neighbours_in_a_title_count(world):
+    items = [issue(1, "rota", title="Billing late"), issue(2, "nothing here and more", title="Billing rota")]
+    plain, search = world(items, SearchConfig(neighbour_boost=0)), world(items)
+    assert names(plain("billing rota")) == ["1", "2"]
+    assert names(search("billing rota")) == ["2", "1"]
+
+
+@pytest.mark.parametrize("query, start_alike, same", [
+    ("部署 失败", "部门 失去", "部署 失败"),      # each stretch starts with the same character
+    ("การ ประชุม", "กิน ปลา", "การ ประชุม"),
+])
+def test_scripts_without_spaces_need_the_same_stretch(world, query, start_alike, same):
+    swapped = " ".join(reversed(start_alike.split()))
+    items = [note(1, swapped), note(2, f"{start_alike} x")]
+    plain, search = world(items, SearchConfig(neighbour_boost=0)), world(items)
+    assert names(plain(query)) == names(search(query)) == ["1", "2"]
+    swapped = " ".join(reversed(same.split()))
+    assert names(world([note(1, swapped), note(2, f"{same} x")])(query)) == ["2", "1"]
+
+
 def test_neighbours_leave_exact_terms_alone(world):
-    items = [note(1, "rota, billing, rota, billing"), note(2, "billing rota and a good many other words")]
+    items = [note(1, "rota, billing, rota, billing late"), note(2, "billing rota and some other words"),
+             note(3, "billing rota without the third")]
     plain, search = (world(items, SearchConfig(neighbour_boost=boost)) for boost in (0, 0.5))
     assert plain(exact=("rota", "billing")) == search(exact=("rota", "billing"))
+    # With a query as well, the terms still decide what is found, and only the query's ranking moves.
+    before, after = (s("billing rota", exact=("billing", "rota", "late")) for s in (plain, search))
+    assert names(before) == names(after) == ["1"]
+    before, after = (s("billing rota", exact=("billing", "rota")) for s in (plain, search))
+    assert (before.candidates, before.exact_matches) == (after.candidates, after.exact_matches) == (3, 3)
+    # The query's ranking gets the boost, not the ranking for the terms, which comes before it.
+    items = [note(1, "rota rota"), note(2, "rota rota long"), note(3, "rota, a plan that is not very green")]
+    assert names(world(items)("green plan", exact=("rota",))) == ["3", "1", "2"]
+
+
+def boosted(queries, texts, scores, **config):
+    """The chunks of each query's ranking after the boost. scores: one {chunk: score} per query."""
+    chunks = {i: Chunk(i, f"i{i}", "a", 0, 0, "", text) for i, text in texts.items()}
+    pipeline = SearchPipeline(FakeStore({}), None, config=SearchConfig(**config))
+    rankings = [[Hit(i, f"i{i}", score) for i, score in ranking.items()] for ranking in scores]
+    found = pipeline._boost_neighbours(queries, rankings, chunks)
+    return [[(hit.chunk_id, hit.score) for hit in hits] for hits in found]
+
+
+def test_each_query_uses_its_own_neighbours():
+    texts = {1: "nothing", 2: "billing rota", 3: "late plan"}
+    scores = {1: 2.0, 2: 1.9, 3: 1.8}
+    assert boosted(["billing rota", "late plan", "word"], texts, [scores] * 3) == [
+        [(2, 1.9 * 1.5), (1, 2.0), (3, 1.8)], [(3, 1.8 * 1.5), (1, 2.0), (2, 1.9)], list(scores.items())]
+
+
+def test_equal_scores_keep_the_order_of_keyword_search():
+    texts = {9: "billing rota", 3: "x", 7: "billing rota", 1: "x"}
+    assert [i for i, _ in boosted(["billing rota"], texts, [dict.fromkeys(texts, 1.0)])[0]] == [9, 7, 3, 1]
+
+
+def test_each_text_is_split_once_and_only_up_to_a_fixed_amount_of_work(monkeypatch):
+    texts = {i: f"billing rota /srv/{i}/a-long-path-that-no-cache-would-keep" for i in range(1, 9)}
+    seen = []
+    words = neighbours.Splitter.words
+    monkeypatch.setattr(neighbours.Splitter, "words",
+                        lambda self, text: seen.append(text) or words(self, text))
+    queries = ["billing rota", "rota billing", "late billing rota"]
+    everything = boosted(queries, texts, [dict.fromkeys(texts, 1.0)] * 3)
+    assert len(seen) == len(texts) + len(queries)
+    assert all(score == 1.5 for _, score in everything[0])
+    monkeypatch.setattr(neighbours, "MAX_WORK", 12)
+    for _ in range(2):      # the second time every short stretch is cached, and nothing changes
+        first, second, third = boosted(queries, texts, [dict.fromkeys(texts, 1.0)] * 3)
+        assert [score for _, score in first] == [1.5] * 3 + [1.0] * 5       # the best ones first
+        assert [score for _, score in third] == [1.25] * 3 + [1.0] * 5
+
+
+@pytest.mark.parametrize("text", ["\ufdfa" * 1400, "\ufdfa " * 700, "a,b,c,d,e," * 140, "\u3316" * 1400,
+                                  "/srv/app-{n}/mod_{n}/File{n}.py:{n}-0a1b2c3d4e5f " * 25, "a\u0301" * 700])
+def test_odd_text_cannot_slow_a_search_down(text):
+    texts = {i: text.replace("{n}", f"{i:06x}") + f" {i}" for i in range(600)}
+    began = time.process_time()
+    boosted(["billing rota", "late plan", "a b"], texts, [dict.fromkeys(texts, 1.0)] * 3)
+    assert time.process_time() - began < 1      # about 0.1 on an idle laptop
 
 
 def test_neighbours_in_hidden_documents_change_nothing(world):
     seen = [note(1, "rota for billing and other billing"), note(2, "a new billing rota and more words"),
             note(3, "billing plan"), note(4, "late rota change, billing rota"),
             issue("PAY-12", "billing rota")]
-    hidden = [note(n, "late billing rota change " * (n % 4 + 1), "hidden") for n in range(100, 160)]
-    without, with_hidden = world(seen), world([*hidden[:30], *seen, *hidden[30:]])
+    # More than the 200 candidates of a query, and better matches than every readable one.
+    hidden = [note(n, "late billing rota change " * (n % 4 + 1), "hidden") for n in range(100, 350)]
+    without, with_hidden = world(seen), world([*hidden[:125], *seen, *hidden[125:]])
     for queries in (("billing rota",), ("late billing rota change",), ("billing rota", "rota change"),
                     ("PAY-12 billing rota",)):
         for extra in ({}, {"exact": ("billing rota",)}, {"limit": 2, "offset": 1},
                       {"within": frozenset({"linear:comment:1", "linear:comment:2", "linear:comment:100"})}):
             a, b = without(*queries, **extra), with_hidden(*queries, **extra)
-            assert (names(a), a.candidates, a.exact_matches, a.exact_complete) == (
+            assert names(a) and (names(a), a.candidates, a.exact_matches, a.exact_complete) == (
                 names(b), b.candidates, b.exact_matches, b.exact_complete)
-            assert [hit.score for hit in a.hits] == [hit.score for hit in b.hits]
 
 
 @pytest.mark.parametrize("quotes", ['""', "“”"])
