@@ -20,6 +20,10 @@ Search now ranks a passage higher when words that stand side by side in the ques
 
 An AI agent that did not write it checked it twice and found no leak. 1,894 tests pass and 1 is skipped. The work per search is limited, so with long Chinese passages or much code, results far down the list may miss this step.
 
+## The index tidies itself
+
+The keyword index now merges its small pieces in the background, hourly and after a first import. On a test set of 10,000 documents, a keyword lookup over everything went from 28 to 10 milliseconds, with the same results. Known limit: batches of more than 4,096 passages stay as separate pieces, about 250 for a million passages.
+
 ## Connector fixes since then
 
 The connectors were compared with those of Omni and Onyx, fixed, and reviewed twice more. On the merged code, 1,855 tests pass and 1 is skipped, and the leak suite finds nothing in a small company through the MCP server.
