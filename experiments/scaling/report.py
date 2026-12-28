@@ -100,6 +100,9 @@ def summarise(records: list[dict]) -> dict[tuple[str, int], dict[str, list[float
                 row[f"{key}_p50"].append(r["p50_ms"])
                 row[f"{key}_p95"].append(r["p95_ms"])
                 row[f"{key}_cpu"].append(r["cpu_ms"])
+                if "p95_low_ms" in r:
+                    row[f"{key}_p95low"].append(r["p95_low_ms"])
+                    row[f"{key}_p95high"].append(r["p95_high_ms"])
         elif kind == "upkeep":
             row["upkeep_s"].append(r["seconds"])
             row["upkeep_cpu_s"].append(r["cpu_seconds"])
@@ -129,6 +132,23 @@ def summarise(records: list[dict]) -> dict[tuple[str, int], dict[str, list[float
         row["load_s"] = row.get("index_load_s") or row.get("load_whole_s", [])
         row["disk"] = row.get("index_disk") or row.get("disk_whole", [])
     return rows
+
+
+def latest(records: list[dict]) -> list[dict]:
+    """Only the newest settings, product and packages a design was run with at each size."""
+    newest = {(r["design"], r["size"]): r.get("config") for r in records}
+    return [r for r in records if r.get("config") == newest[r["design"], r["size"]]]
+
+
+def same_price(designs: dict, failing: set[str] = frozenset()) -> list[str]:
+    prices: dict[tuple[int, int], list[str]] = defaultdict(list)
+    for design, sizes in designs.items():
+        for size, v in sizes.items():
+            if design not in failing and v["cost"]["works"]:
+                prices[size, round(v["cost"]["infrastructure"])].append(design)
+    return [f"At {size:,} documents, ${dollars:,} a month: {', '.join(sorted(names))}: same price; choose "
+            "on speed, access and upkeep." for (size, dollars), names in sorted(prices.items())
+            if len(names) > 1]
 
 
 def verdict(values: list) -> str:
@@ -181,7 +201,10 @@ def points(rows: dict, later: list[int], caps: dict | None = None) -> dict[str, 
         values = {key: median(row, key) for key in ("passages", *ESTIMATED)}
         if all(v is not None for v in values.values()):
             spread = {key: (min(row[key]), max(row[key])) for key in ESTIMATED}
-            designs[design][size] = values | {"estimated": False, "spread": spread, "flat": set()}
+            within = {key: (min(row[f"{key[:-4]}_p95low"]), max(row[f"{key[:-4]}_p95high"]))
+                      for key in COST_INPUTS if key.endswith("_p95") and row.get(f"{key[:-4]}_p95low")}
+            designs[design][size] = values | {"estimated": False, "spread": spread, "flat": set(),
+                                              "within": within}
     for design, sizes in designs.items():
         measured = list(sizes.items())
         if len(measured) < 2:
@@ -195,7 +218,8 @@ def points(rows: dict, later: list[int], caps: dict | None = None) -> dict[str, 
                 flat = {key for key, value in found.items() if value is None}
                 found |= {key: last[key] for key in flat}
                 found["memory"] = min(found["memory"], (caps or {}).get(design, math.inf))
-                sizes[size] = found | {"passages": passages, "estimated": True, "spread": {}, "flat": flat}
+                sizes[size] = found | {"passages": passages, "estimated": True, "spread": {}, "flat": flat,
+                                       "within": {}}
     return designs
 
 
@@ -211,6 +235,11 @@ def add_costs(designs: dict, prices: dict, usage: dict, machines: list, threads:
                 passages=v["passages"], documents=size, disk_bytes=v["disk"], memory_bytes=v["memory"],
                 search_cpu_s=cpu, update_cpu_s=v["update_cpu"] / 1000, search_s=typical, p95_s=slow,
                 threads=threads, prices=prices, usage=usage, machines=machines)
+            level = v["cost"]["level"]
+            seen = [v["within"].get(f"search_{s}_{level}_p95") for s in mix]
+            v["p95_at_peak"] = (slow[level], (max(low for low, _ in seen) / 1000,
+                                              max(high for _, high in seen) / 1000)
+                                if all(seen) else None) if level else None
             v["floor"] = bool(v["flat"] & set(COST_INPUTS))
 
 
@@ -259,12 +288,11 @@ def charts(designs: dict, rows: dict, out: Path, usage: dict) -> list[str]:
                  tuple(s * scale for s in v["spread"][key]) if key in v["spread"] else None)
                 for v in drawn]
             if faint_key:
-                beside = [(v["passages"], v[faint_key] * scale) for v in sizes.values()
+                beside = [(v["passages"], v[faint_key] * scale, v["estimated"]) for v in sizes.values()
                           if faint_key not in v["flat"]]
                 # Only where it says something: a design that holds nothing more has one line.
-                if faint_note == AS_LOADED or any(y != x for (_, x), (_, y) in
-                                                  zip([(v["passages"], value(v)) for v in sizes.values()],
-                                                      beside, strict=False)):
+                if faint_note == AS_LOADED or any(y != value(v) for (_, y, _), v in
+                                                  zip(beside, sizes.values(), strict=False)):
                     faint[design] = beside
         marks = []
         names = sorted(series)
@@ -285,7 +313,7 @@ def charts(designs: dict, rows: dict, out: Path, usage: dict) -> list[str]:
                     marks.append((c["x"], c["y"], c["estimated"], text))
                     notes.append(f"{title}: {text}")
                 last = max(a.keys() & b.keys(), default=None)
-                if last and not leader(a[last], b[last]):
+                if name != "cost" and last and not leader(a[last], b[last]):
                     notes.append(f"{title}: {first} and {second} tie at {last:,.0f} passages")
         extra = []
         xs = sorted({x for s in series.values() for x, *_ in s})
@@ -345,6 +373,10 @@ TABLE = [("passages", "passages", 1, 0),
          *((f"processor per search {share}, {state}, ms", f"search_{key}_1_{field}", 1, 1)
            for share, key in (("0.1%", "0.001"), ("10%", "0.1"), ("100%", "1"))
            for state, field in (("after upkeep", "cpu"), ("as loaded", "loaded_cpu"))),
+         *((f"search {share}, 20 at once, p95 of the {word} fifth of a run, ms",
+            f"search_{key}_20_p95{field}", 1, 1)
+           for share, key in (("0.1%", "0.001"), ("10%", "0.1"), ("100%", "1"))
+           for word, field in (("fastest", "low"), ("slowest", "high"))),
          ("read 20 passages, ms", "read_ms", 1, 2), ("update to visible, ms", "update_ms", 1, 0),
          ("item removal, ms", "remove_ms", 1, 0), ("access removal to hidden, ms", "revoke_ms", 1, 0),
          ("search after many small writes, ms", "written_ms", 1, 1),
@@ -369,22 +401,27 @@ def table(rows: dict, size: int) -> str:
 
 def cost_table(designs: dict, usage: dict, threads: int) -> str:
     lines = [f"\nCost per month, one machine and a standby, measured with {threads} threads. A design has a "
-             f"price only if its 95th percentile stays under {usage['p95_limit_s']:g} s at peak load.\n"
+             f"price only if its 95th percentile stays under {usage['p95_limit_s']:g} s at peak load; the "
+             f"standby starts at {usage['standby_from_people']:g} people.\n"
              f"Assumed mix of searches: {usage['reader_share_thousandth']:.0%} by readers of 0.1% of "
              f"containers, {usage['reader_share_tenth']:.0%} of 10%, {usage['reader_share_all']:.0%} of all. "
              "Modelled from these and prices.toml; * = estimated inputs.\n",
-             "| design | documents | passages | people | machine | storage+compute $ | model, short $ | "
-             "model, long $ |", "|---" * 8 + "|"]
+             "| design | documents | passages | people | p95 at the peak, s (lowest-highest fifth) | "
+             "machine | storage+compute $ | model, short $ | model, long $ |", "|---" * 9 + "|"]
     for design, sizes in designs.items():
         for size, v in sizes.items():
             c = v["cost"]
             floor = " (at least)" if v["floor"] else ""
             if c["works"]:
-                machine, price = f"2 x {c['machine']}", f"{c['infrastructure']:,.0f}{floor}"
+                machine, price = f"{c['machines']} x {c['machine']}", f"{c['infrastructure']:,.0f}{floor}"
             else:
                 machine, price = "-", f"does not work at this size: {c['why']}"
+            p95 = "-"
+            if v["p95_at_peak"]:
+                typical, within = v["p95_at_peak"]
+                p95 = f"{typical:.2f}" + (f" ({within[0]:.2f}-{within[1]:.2f})" if within else "")
             lines.append(f"| {design} | {size:,}{'*' if v['estimated'] else ''} | {v['passages']:,.0f} | "
-                         f"{c['people']:,.0f} | {machine} | {price} | {c['llm_short']:,.0f} | "
+                         f"{c['people']:,.0f} | {p95} | {machine} | {price} | {c['llm_short']:,.0f} | "
                          f"{c['llm_long']:,.0f} |")
     return "\n".join(lines)
 
@@ -427,7 +464,7 @@ def main() -> None:
     args = parser.parse_args()
 
     results = Results(args.results)
-    records = sorted(results.finished(), key=lambda r: list(DESIGNS).index(r["design"]))
+    records = sorted(latest(results.finished()), key=lambda r: list(DESIGNS).index(r["design"]))
     rows = summarise(records)
     prices, usage, machines = cost.load()
     caps = {r["design"]: r["settings"]["memory_cap_bytes"] for r in records
@@ -442,6 +479,7 @@ def main() -> None:
         print(table(rows, size))
     print(residue_table(records))
     print(cost_table(designs, usage, threads))
+    print("\n".join(same_price(designs, failing_designs(rows))))
     print(estimate_table(designs))
     for r in results.not_fitting():
         print(f"\ndid not fit: {r['design']} at {r['size']:,} documents: {r['reason']}")

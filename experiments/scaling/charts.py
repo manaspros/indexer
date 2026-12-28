@@ -27,7 +27,7 @@ class Panel:
     failing: set[str]
     extra: list                 # (label, [(x, y)]): the language model's own lines
     ticks: list                 # (x, documents, people)
-    faint: dict = None          # design: [(x, y)], a second figure drawn beside its line
+    faint: dict = None          # design: [(x, y, estimated)], a second figure drawn beside its line
     faint_note: str = ""
 
 
@@ -52,7 +52,7 @@ def write_chart(path: Path, panel: Panel) -> None:
     xs = [x for s in panel.series.values() for x, *_ in s]
     ys = [y for s in panel.series.values() for _, y, _, _ in s] + [y for _, s in panel.extra for _, y in s]
     faint = panel.faint or {}
-    ys += [y for s in faint.values() for _, y in s]
+    ys += [y for s in faint.values() for _, y, _ in s]
     ys = [y for y in ys if y > 0]
     if not ys:
         return
@@ -103,11 +103,14 @@ def write_chart(path: Path, panel: Panel) -> None:
     if any(faint.values()):
         out.append(f'<text x="{LEFT}" y="96">{escape(panel.faint_note)}</text>')
     for name, values in faint.items():
-        line = " ".join(f"{px(x):.1f},{py(y):.1f}" for x, y in sorted(values))
-        out.append(f'<polyline points="{line}" fill="none" stroke="var(--{name})" opacity="0.45" '
-                   'stroke-width="2"/>')
-        for x, y in values:
-            tip = f"{name}: {_number(y)} {panel.unit} at {x:,.0f} passages ({panel.faint_note})"
+        values = sorted(values)
+        for (ax, ay, ae), (bx, by, be) in zip(values, values[1:], strict=False):
+            dash = ' stroke-dasharray="4 4"' if ae or be else ""
+            out.append(f'<line x1="{px(ax):.1f}" y1="{py(ay):.1f}" x2="{px(bx):.1f}" y2="{py(by):.1f}" '
+                       f'stroke="var(--{name})" opacity="0.45" stroke-width="2"{dash}/>')
+        for x, y, estimated in values:
+            tip = f"{name}: {_number(y)} {panel.unit} at {x:,.0f} passages ({panel.faint_note}" + (
+                ", estimated)" if estimated else ")")
             out.append(f'<path d="M{px(x) - 4:.1f} {py(y):.1f}h8" stroke="var(--{name})" opacity="0.6" '
                        f'stroke-width="3"><title>{escape(tip)}</title></path>')
     for name, values in panel.series.items():

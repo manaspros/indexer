@@ -4,7 +4,10 @@ load: build the design from the documents, then grant the readers.
 use:  a cold start, warm searches as loaded and again after upkeep, reads, updates, access removal,
       searches after many small writes, and last the access checks.
 
-The process is held to --threads processor cores, those of the machine the cost is priced on.
+index_only: for a design that stores more than passages, build just the passages and index, to compare.
+
+The process is held to the processor cores given by --cores, and stops by itself if the runner that
+started it is gone.
 """
 from __future__ import annotations
 
@@ -12,8 +15,8 @@ import argparse
 import json
 import os
 import random
-import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,7 +25,7 @@ import psutil
 from base import Doc, Missing, NotBuilt, passages
 from checks import run_access
 from corpus import container_of, documents, queries
-from designs import open_design, settings
+from designs import design_class, open_design, settings
 from limits import folder_bytes
 from residue import probe
 
@@ -30,7 +33,10 @@ SHARES = (0.001, 0.1, 1.0)
 READERS_PER_SHARE = 4
 AT_ONCE = (1, 8, 20)
 LIMIT = 20
-QUERIES, WARMUP, CELL_SECONDS = 60, 5, 45.0
+WARMUP, CELL_SECONDS = 5, 45.0
+TOTAL = {1: 200, 8: 400, 20: 600}      # searches timed, by how many run at once
+BLOCKS = 5                              # parts of a cell whose 95th percentiles show its spread
+ORPHANED = 4                            # the exit code of a worker whose runner is gone
 SAMPLES, SAMPLE_SECONDS = 10, 30.0
 PROCESS = psutil.Process()
 
@@ -75,54 +81,76 @@ def spread_ms(seconds: list[float]) -> dict:
     return {"p50_ms": round(at(0.5), 3), "p95_ms": round(at(0.95), 3), "samples": len(ordered)}
 
 
-def limit_threads(threads: int) -> None:
-    """Hold the process and the libraries' pools to this many cores. Before any design is imported."""
-    os.environ["SCALING_THREADS"] = os.environ["LANCE_CPU_THREADS"] = str(threads)
+def limit_cores(cores: list[int]) -> None:
+    """Hold the process and the libraries' pools to these cores. Before any design is imported."""
+    os.environ["SCALING_THREADS"] = os.environ["LANCE_CPU_THREADS"] = str(len(cores))
     os.environ["LANCE_MEM_POOL_SIZE"] = str(4 * 2**30)
-    cores = PROCESS.cpu_affinity()
-    # Every other logical processor first: neighbours are often two threads of one core.
-    PROCESS.cpu_affinity((cores[::2] + cores[1::2])[:threads])
+    PROCESS.cpu_affinity(cores)
 
 
-def load(args) -> None:
-    design = open_design(args.design, args.folder)
-    waiting = [0.0, 0.0]        # wall and processor seconds spent making documents, not loading them
-    seen = {"docs": 0, "chars": 0, "passages": 0}
+def stop_with(runner: int) -> None:
+    """End this process when the runner's ends: nothing else watches the limits, or wants the result."""
+    try:
+        watched = psutil.Process(runner)
+    except psutil.NoSuchProcess:
+        os._exit(ORPHANED)
 
-    def timed(count: bool = True):
+    def watch() -> None:
+        while watched.is_running():
+            time.sleep(1)
+        os._exit(ORPHANED)
+    threading.Thread(target=watch, daemon=True).start()
+
+
+class Documents:
+    """The documents of a size, batch by batch, with the time spent making them kept apart."""
+
+    def __init__(self, args) -> None:
+        self.args = args
+        self.wall = self.cpu = 0.0
+        self.docs = self.chars = self.passages = 0
+
+    def __iter__(self):
+        args = self.args
         source = documents(args.docs, args.size, args.containers, args.max_chars)
         while True:
             wall, cpu = time.perf_counter(), cpu_seconds()
             batch = next(source, None)
-            if count:
-                seen["passages"] += sum(len(passages(d)) for d in batch or ())     # outside the timing
-            waiting[0] += time.perf_counter() - wall
-            waiting[1] += cpu_seconds() - cpu
+            self.passages += sum(len(passages(d)) for d in batch or ())     # outside the timing
+            self.wall += time.perf_counter() - wall
+            self.cpu += cpu_seconds() - cpu
             if batch is None:
                 return
-            if count:
-                seen["docs"] += len(batch)
-                seen["chars"] += sum(len(d.title) + len(d.body) for d in batch)
+            self.docs += len(batch)
+            self.chars += sum(len(d.title) + len(d.body) for d in batch)
             yield batch
 
+
+def timed_load(build, args) -> tuple[object, Documents, dict]:
+    """What build(batches) returns, and the seconds it took without the making of documents."""
+    made = Documents(args)
     wall, cpu = time.perf_counter(), cpu_seconds()
-    design.load(timed())
-    emit(type="load", seconds=round(time.perf_counter() - wall - waiting[0], 3),
-         cpu_seconds=round(cpu_seconds() - cpu - waiting[1], 3), docs=seen["docs"], text_chars=seen["chars"],
-         passages=seen["passages"],
-         peak_bytes=peak_bytes(), settings=settings(args.design), threads=args.threads)
-    if hasattr(design, "load_index_only"):
-        waiting[:] = 0.0, 0.0
-        part = args.folder.parent / f"{args.folder.name}-index-only"
-        wall, cpu = time.perf_counter(), cpu_seconds()
-        size = design.load_index_only(part, timed(count=False))
-        emit(type="index_only", seconds=round(time.perf_counter() - wall - waiting[0], 3),
-             cpu_seconds=round(cpu_seconds() - cpu - waiting[1], 3), bytes=size)
-        shutil.rmtree(part, ignore_errors=True)
+    built = build(made)
+    return built, made, {"seconds": round(time.perf_counter() - wall - made.wall, 3),
+                         "cpu_seconds": round(cpu_seconds() - cpu - made.cpu, 3)}
+
+
+def load(args) -> None:
+    design = open_design(args.design, args.folder)
+    _, made, took = timed_load(design.load, args)
+    emit(type="load", **took, docs=made.docs, text_chars=made.chars, passages=made.passages,
+         peak_bytes=peak_bytes(), settings=settings(args.design), threads=len(args.cores),
+         cores=args.cores)
     for reader, containers in readers(args.containers, args.seed).items():
         design.grant(reader, containers)
     design.grant("revoked", range(args.containers))
     design.close()
+
+
+def index_only(args) -> None:
+    build = design_class(args.design).load_index_only
+    size, _, took = timed_load(lambda batches: build(args.folder, batches), args)
+    emit(type="index_only", **took, bytes=size)
 
 
 def timed_search(design, reader: str, query: str) -> tuple[float, list]:
@@ -133,27 +161,60 @@ def timed_search(design, reader: str, query: str) -> tuple[float, list]:
 
 
 def cell(design, chosen: list[str], words: list[str], at_once: int) -> dict:
+    """Search times with `at_once` searches running all the time.
+
+    They start together. Each thread begins another search as soon as one ends, also after the last timed
+    one has begun, so that no timed search finishes beside idle threads.
+    """
     for i in range(WARMUP):
         timed_search(design, chosen[i % len(chosen)], words[-1 - i])
-    jobs = [(chosen[i % len(chosen)], q) for i, q in enumerate(words[:QUERIES])]
+    total, least = TOTAL.get(at_once, 30 * at_once), 5 * at_once
+    lock, together = threading.Lock(), threading.Barrier(at_once)
+    found: list[tuple[int, float, int]] = []    # (order begun, seconds, hits)
+    sent = timed = running = 0                  # searches begun, begun and timed, timed and unfinished
+    broken = False
     stop = time.perf_counter() + CELL_SECONDS
 
-    def one(job):
-        if time.perf_counter() > stop:
-            return None
-        return timed_search(design, *job)
+    def person() -> None:
+        nonlocal sent, timed, running, broken
+        together.wait()
+        while True:
+            with lock:
+                more = timed < total and (time.perf_counter() < stop or timed < least)
+                if broken or not (more or running):
+                    return
+                number, sent = sent, sent + 1
+                order = timed if more else None
+                if more:
+                    timed, running = timed + 1, running + 1
+            try:
+                took, hits = timed_search(design, chosen[number % len(chosen)], words[number % len(words)])
+            except BaseException:
+                broken = True
+                raise
+            if order is not None:
+                with lock:
+                    found.append((order, took, len(hits)))
+                    running -= 1
 
     cpu, wall = cpu_seconds(), time.perf_counter()
     if at_once == 1:
-        found = [one(job) for job in jobs]
+        person()
     else:
         with ThreadPoolExecutor(at_once) as pool:
-            found = list(pool.map(one, jobs))
+            for each in [pool.submit(person) for _ in range(at_once)]:
+                each.result()
     wall, cpu = time.perf_counter() - wall, cpu_seconds() - cpu
-    found = [f for f in found if f]
-    return spread_ms([t for t, _ in found]) | {
-        "cpu_ms": round(1000 * cpu / len(found), 3), "per_second": round(len(found) / wall, 2),
-        "mean_hits": round(sum(len(h) for _, h in found) / len(found), 2)}
+    seconds = [took for _, took, _ in sorted(found)]
+    whole = spread_ms(seconds)
+    size = max(1, len(seconds) // BLOCKS)
+    blocks = [spread_ms(seconds[i:i + size])["p95_ms"] for i in range(0, size * BLOCKS, size)
+              if seconds[i:i + size]]
+    return whole | {
+        "p95_low_ms": min(*blocks, whole["p95_ms"]), "p95_high_ms": max(*blocks, whole["p95_ms"]),
+        "max_ms": round(1000 * max(seconds), 3), "cpu_ms": round(1000 * cpu / sent, 3),
+        "per_second": round(sent / wall, 2),
+        "mean_hits": round(sum(h for *_, h in found) / len(found), 2)}
 
 
 def marker(i: int) -> str:
@@ -324,7 +385,7 @@ def check(design, args, all_readers: dict, made: list[tuple[str, int]], removed:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["load", "use", "purge"])
+    parser.add_argument("phase", choices=["load", "use", "purge", "index_only"])
     parser.add_argument("design")
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--docs", type=Path, required=True)
@@ -332,11 +393,14 @@ def main() -> None:
     parser.add_argument("--containers", type=int, required=True)
     parser.add_argument("--max-chars", type=int)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--cores", type=lambda text: [int(c) for c in text.split(",")], required=True)
+    parser.add_argument("--runner", type=int, help="the process to stop with")
     args = parser.parse_args()
-    limit_threads(args.threads)
+    if args.runner:
+        stop_with(args.runner)
+    limit_cores(args.cores)
     try:
-        {"load": load, "use": use, "purge": purge}[args.phase](args)
+        {"load": load, "use": use, "purge": purge, "index_only": index_only}[args.phase](args)
     except (Missing, NotBuilt) as error:
         emit(type="skipped", reason=str(error))
         sys.exit(3)

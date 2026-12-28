@@ -36,7 +36,6 @@ class LanceDesign:
                              "no positions",
                 "scalar_indexes": "cid BITMAP, pid BTREE, item BTREE", "prefilter": True,
                 "after_load": "optimize()", "settle": "optimize()", "statistics": "whole table",
-                "memory_cap_bytes": INDEX_CACHE + METADATA_CACHE,
                 "memory_limit": "session caches: 3 GiB index, 1 GiB metadata; LANCE_MEM_POOL_SIZE 4 GiB "
                                 "(its effect not verified); no limit on the whole process"}
 

@@ -41,6 +41,10 @@ class Results:
     def fail(self, key: dict, reason: str) -> None:
         self._write(key, [{"type": "failed", "reason": reason}])
 
+    def postpone(self, key: dict, reason: str) -> None:
+        """A step put off for a cause that is not the design's."""
+        self._write(key, [{"type": "postponed", "reason": reason}])
+
     def not_fit(self, key: dict, reason: str) -> None:
         self._write(key, [{"type": "did_not_fit", "reason": reason}])
 

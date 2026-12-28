@@ -18,6 +18,7 @@ cpu_usable = { value = 0.6, source = "assumed: share of the cores a search servi
 os_memory_gb = { value = 4, source = "assumed: operating system and server beside the index", date = "2026-12-28" }
 disk_headroom = { value = 1.5, source = "assumed", date = "2026-12-28" }
 min_disk_gb = { value = 30, source = "assumed: smallest volume worth making", date = "2026-12-28" }
+standby_from_people = { value = 100, source = "assumed: a second machine, standing by, from this many people", date = "2026-12-28" }
 p95_limit_s = { value = 1.0, source = "the limit set for this comparison: 95th percentile at peak load on one machine", date = "2026-12-28" }
 reader_share_thousandth = { value = 0.6, source = "assumed: searches by readers who can open 0.1% of containers", date = "2026-12-28" }
 reader_share_tenth = { value = 0.3, source = "assumed: searches by readers who can open 10% of containers", date = "2026-12-28" }

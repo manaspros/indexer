@@ -17,19 +17,19 @@ from pathlib import Path
 from base import Doc, Hit, item_of
 from base import passages as cut
 
+from indexer import app
 from indexer.lexical import ScopedBM25
 from indexer.models import Acl, Caller, Chunk, Container, Grant, Principal, Scope, SyncBatch
 from indexer.store import LOG_LIFETIME, SqliteStore
 
-# Upkeep the product does by itself is what its store offers for that. Today it offers none, and the
-# index's own compact() is something only a benchmark calls.
-UPKEEP_NAMES = ("upkeep", "maintain", "compact")
-UPKEEP = next((n for n in UPKEEP_NAMES if hasattr(SqliteStore, n)), None)
-SETTINGS = {"memory_cap_bytes": 2**31 + 2**26, 
+# The product's own upkeep, the loop its scheduler runs: called, not copied. None where the product has none.
+PRODUCT_UPKEEP = getattr(app, "_tidy", None)
+SETTINGS = {"memory_cap_bytes": 2**31 + 2**26,
             "store": "SqliteStore defaults: WAL, synchronous=NORMAL, cache 64 MB, mmap 2 GB, secure_delete",
             "index": "ScopedBM25(k1=0.9, b=0.4)", "max_reader_list_age": "3650 days (harness only)",
             "write_batch": "the harness's batch of documents per transaction",
-            "settle": f"SqliteStore.{UPKEEP}" if UPKEEP else "nothing: the product does no upkeep by itself"}
+            "settle": ("indexer.app._tidy, without the scheduler's pauses" if PRODUCT_UPKEEP
+                       else "nothing: the product does no upkeep by itself")}
 
 
 def _name(container: int) -> str:
@@ -94,13 +94,16 @@ class SqliteDesign:
         self._set_members(reader, [container], False)
 
     def settle(self) -> None:
-        """The product's own upkeep, and nothing the product would not do without being asked."""
-        for name in UPKEEP_NAMES:
-            if step := getattr(self.store, name, None):
-                step()
-                return
+        """The product's own upkeep until it says nothing is left."""
+        if PRODUCT_UPKEEP:
+            for _ in PRODUCT_UPKEEP(self.store, self.index):    # the one line to change with its signature
+                pass
+        elif hasattr(self.store, "maintain"):
+            raise RuntimeError("the store offers upkeep but indexer.app._tidy is gone: name the product's "
+                               "upkeep in design_sqlite.PRODUCT_UPKEEP")
 
-    def load_index_only(self, folder: Path, batches: Iterable[Sequence[Doc]]) -> int:
+    @staticmethod
+    def load_index_only(folder: Path, batches: Iterable[Sequence[Doc]]) -> int:
         """Build what the other designs hold, passage text and an index over it. Bytes on disk."""
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "index-only.db"

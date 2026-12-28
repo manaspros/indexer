@@ -3,16 +3,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
+import cores
 import limits
+import psutil
 import pytest
 import run
+import worker
 from base import Doc, Hit, Missing
+from charts import Panel, write_chart
 from checks import run_access
 from cost import monthly
 from designs import open_design
-from report import crossings, extend, points, summarise, verdict
+from report import crossings, extend, latest, points, same_price, summarise, verdict
 from residue import holding
 from results import Results
 
@@ -189,7 +197,7 @@ PRICES = {"disk_gb_month": 0.08, "backup_gb_month": 0.023, "answer_short": 0.008
 USAGE = {"passages_per_person": 1000, "questions_per_person_day": 5, "working_days_month": 21,
          "searches_per_question": 6, "working_hours_day": 8, "peak_factor": 5, "cpu_usable": 0.5,
          "os_memory_gb": 4, "disk_headroom": 1.5, "min_disk_gb": 30, "documents_changed_month": 0.05,
-         "p95_limit_s": 1.0}
+         "p95_limit_s": 1.0, "standby_from_people": 100}
 MACHINES = [{"name": "small", "memory_gb": 8, "vcpus": 4, "hour": 0.10},
             {"name": "medium", "memory_gb": 16, "vcpus": 4, "hour": 0.15},
             {"name": "wide", "memory_gb": 64, "vcpus": 8, "hour": 0.40}]
@@ -203,27 +211,36 @@ def cost(**changes):
     return monthly(**inputs, prices=PRICES, usage=USAGE, machines=MACHINES)
 
 
-def test_monthly_cost_is_one_machine_and_a_standby():
-    c = cost()
-    assert c["people"] == pytest.approx(10)
-    assert c["answers"] == pytest.approx(10 * 5 * 21)
-    assert (c["works"], c["machine"]) == (True, "medium")                    # 4 + 10 GB needs 16
+def test_monthly_cost_is_one_machine_and_a_standby_for_a_large_company():
+    c = cost(passages=1_000_000, search_cpu_s=0.001)                        # 1000 people
+    assert (c["works"], c["machine"], c["machines"]) == (True, "medium", 2)  # 4 + 10 GB needs 16
     assert c["compute"] == pytest.approx(2 * 0.15 * 730)
     assert c["disk"] == pytest.approx(2 * 60 * 0.08)                         # 40 GB and headroom
     assert c["backup"] == pytest.approx(40 * 0.023)                          # without headroom
     assert c["infrastructure"] == pytest.approx(c["compute"] + c["disk"] + c["backup"])
-    assert c["llm_short"] == pytest.approx(1050 * 0.008)
-    assert c["llm_long"] == pytest.approx(1050 * 0.055)
+    assert c["llm_short"] == pytest.approx(105_000 * 0.008)
+    assert c["llm_long"] == pytest.approx(105_000 * 0.055)
+
+
+def test_a_small_team_has_no_standby():
+    c = cost()                                                              # 10 people
+    assert c["machines"] == 1 and c["compute"] == pytest.approx(0.15 * 730)
+    assert c["disk"] == pytest.approx(60 * 0.08)
 
 
 def test_a_small_index_still_pays_for_the_smallest_disk_and_machine():
     c = cost(disk_bytes=1e6, memory_bytes=1e8)
-    assert c["machine"] == "small" and c["disk"] == pytest.approx(2 * 30 * 0.08)
+    assert c["machine"] == "small" and c["disk"] == pytest.approx(30 * 0.08)
 
 
-def test_only_machines_with_the_measured_thread_count_are_priced():
-    assert cost(threads=8)["machine"] == "wide"
+def test_no_machine_with_more_cores_than_measured_is_priced():
     assert cost(threads=2)["works"] is False
+
+
+def test_a_smaller_machine_must_meet_the_limit_at_the_slowest_it_could_be():
+    # Measured on 8 cores; on 4 a search takes at most twice as long.
+    assert cost(threads=8)["machine"] == "medium"
+    assert cost(threads=8, p95_s={1: 0.6, 8: 0.7, 20: 0.8})["machine"] == "wide"
 
 
 @pytest.mark.parametrize("changes, why", [
@@ -314,6 +331,30 @@ def test_no_estimate_past_ten_times_the_largest_measured_size():
     assert sorted(found) == [1_000, 10_000, 100_000]
 
 
+def test_designs_that_cost_the_same_are_said_to():
+    def priced(dollars):
+        return {1000: {"cost": {"works": True, "infrastructure": dollars}}}
+    [said] = same_price({"a": priced(68.2), "b": priced(68.4), "c": priced(130.0)})
+    assert "a, b" in said and "c" not in said.split(":")[0].split()
+    assert "same price; choose on speed, access and upkeep" in said
+
+
+def test_only_the_latest_version_of_a_size_is_reported():
+    records = [{"design": "x", "size": 1, "config": "old", "type": "load"},
+               {"design": "x", "size": 2, "config": "old", "type": "load"},
+               {"design": "x", "size": 1, "config": "new", "type": "load"}]
+    assert latest(records) == records[1:]
+
+
+def test_estimated_faint_lines_are_dashed(tmp_path):
+    panel = Panel("t", "ms", {"sqlite": [(10, 1.0, False, None), (100, 2.0, True, None)]}, [], set(), [],
+                  [], {"sqlite": [(10, 3.0, False), (100, 4.0, True)]}, "faint")
+    write_chart(tmp_path / "c.svg", panel)
+    drawn = (tmp_path / "c.svg").read_text("utf-8").splitlines()
+    faint = [line for line in drawn if 'opacity="0.45"' in line]
+    assert faint and all("stroke-dasharray" in line for line in faint)
+
+
 def test_estimated_memory_stops_at_the_configured_limit():
     found = points(rows_for([1_000, 10_000]), [100_000], caps={"lancedb": 5_000.0})["lancedb"]
     assert found[100_000]["memory"] == 5_000.0 and found[10_000]["memory"] == 1_000.0
@@ -357,14 +398,20 @@ def test_expected_need_grows_with_size_and_memory_stops_at_the_limit():
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
     """run.run with the workers, the corpus and the machine replaced. Returns what was called."""
-    calls, state = [], {"stop": set(), "unfit": set()}
+    calls, state = [], {"stop": set(), "unfit": set(), "crowded": {}, "seen": []}
 
     def work(command, cache):
         phase, name, folder = command[2], command[3], Path(command[5])
         calls.append((phase, name))
+        state["seen"].append((phase, sorted(p.name.split("-")[0] for p in folder.parent.iterdir()
+                                            if p.is_dir()), folder.name))
         if (phase, name) in state["stop"]:
             (folder / "index").write_text("half changed")
             raise KeyboardInterrupt
+        if state["crowded"].get((phase, name), 0):
+            state["crowded"][phase, name] -= 1
+            (folder / "index").write_text("half changed")
+            raise run.Crowded("other programs hold the memory")
         if phase == "load":
             (folder / "index").write_text("built")
         elif phase == "use":
@@ -377,9 +424,11 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "prepare", lambda size, cache, source: (tmp_path / "docs", 10**6))
     monkeypatch.setattr(run.limits, "check", lambda *a, **k: None)
     monkeypatch.setattr(run, "why_not", lambda name, *rest:
-                        "no room" if name in state["unfit"] else None)
+                        run.Stopped("no room") if name in state["unfit"] else None)
+    monkeypatch.setattr(run, "PAUSE", 0.0)
     args = argparse.Namespace(sizes=[1000], designs=["sqlite", "lancedb"], reps=1, containers=10,
-                              max_chars=None, seed=7, threads=4, results=tmp_path / "r.jsonl",
+                              max_chars=None, seed=7, threads=4, cores=[0, 1, 2, 3],
+                              results=tmp_path / "r.jsonl",
                               cache=tmp_path / "cache", source=None, keep=False)
     return args, calls, state
 
@@ -459,18 +508,26 @@ def test_ducklake_reads_the_postings_once_and_leaves_an_empty_table_alone(tmp_pa
 
 def test_lancedb_is_given_its_memory_limit(tmp_path):
     design = loaded("lancedb", tmp_path)
-    assert design.SETTINGS["memory_cap_bytes"] == 4 * 2**30 and design.db_session is not None
+    assert "memory_cap_bytes" not in design.SETTINGS and design.db_session is not None
 
 
-def test_sqlite_calls_the_upkeep_the_product_does_and_nothing_else(tmp_path, monkeypatch):
+def test_sqlite_runs_the_products_own_upkeep(tmp_path, monkeypatch):
+    import design_sqlite
     design = loaded("sqlite", tmp_path)
-    called = []
-    monkeypatch.setattr(design.index, "compact", lambda *a: called.append("compact"))
+    done = []
+
+    def upkeep(store, index):
+        done.append((store is design.store, index is design.index))
+        yield
+        done.append("again")
+        yield
+    monkeypatch.setattr(design_sqlite, "PRODUCT_UPKEEP", upkeep)
     design.settle()
-    assert called == []                 # the product runs no upkeep by itself today
-    monkeypatch.setattr(design.store, "upkeep", lambda: called.append("upkeep"), raising=False)
-    design.settle()
-    assert called == ["upkeep"]
+    assert done == [(True, True), "again"]                  # until the product says nothing is left
+    monkeypatch.setattr(design_sqlite, "PRODUCT_UPKEEP", None)
+    monkeypatch.setattr(design.store, "maintain", lambda step: None, raising=False)
+    with pytest.raises(RuntimeError, match="upkeep"):     # not silently measured without it
+        design.settle()
     design.close()
 
 
@@ -481,3 +538,135 @@ def test_sqlite_index_only_leaves_out_what_the_others_do_not_store(tmp_path):
     design.close()
     index_only = design.load_index_only(tmp_path / "part", [many])
     assert 0 < index_only < (tmp_path / "whole" / "index.db").stat().st_size
+
+
+def test_a_design_that_used_the_memory_is_told_from_other_programs():
+    gib = 2**30
+    assert run.own_fault(free_before=10 * gib, used=7 * gib) is True
+    assert run.own_fault(free_before=10 * gib, used=1 * gib) is False
+
+
+def test_low_memory_from_elsewhere_is_waited_out_from_the_clean_copy(harness):
+    args, calls, state = harness
+    state["crowded"] = {("use", "sqlite"): 2}
+    run.run(args)
+    assert calls.count(("use", "sqlite")) == 3 and calls.count(("load", "sqlite")) == 1
+    assert Results(args.results).not_fitting() == []
+
+
+def test_memory_that_stays_low_ends_the_run_and_keeps_the_clean_copy(harness):
+    args, calls, state = harness
+    state["crowded"] = {("use", "sqlite"): 10**6}
+    with pytest.raises(run.Crowded):
+        run.run(args)
+    assert Results(args.results).not_fitting() == []
+    assert any(p.name.endswith("-clean") for p in (args.cache / "built").iterdir())
+    state["crowded"], calls[:] = {}, []
+    run.run(args)
+    assert ("load", "sqlite") not in calls
+
+
+def test_the_index_alone_is_built_after_the_whole_store_is_deleted(harness):
+    args, calls, state = harness
+    run.run(args)
+    [(_, folders, name)] = [s for s in state["seen"] if s[0] == "index_only"]
+    assert folders == ["sqlite"] and name.endswith("-index-only")      # only its own empty folder
+    assert [c for c in calls if c[0] == "index_only"] == [("index_only", "sqlite")]
+
+
+def test_the_full_text_extension_is_left_out_at_500k(harness):
+    args, calls, _ = harness
+    args.sizes, args.designs = [500_000], ["duckdb-fts", "sqlite"]
+    run.run(args)
+    assert ("load", "duckdb-fts") not in calls and ("load", "sqlite") in calls
+
+
+def test_the_resume_key_follows_the_product_and_the_packages(harness, monkeypatch):
+    args, _, _ = harness
+    before = run.resume_key(args)
+    monkeypatch.setattr(run, "product_commit", lambda: "another")
+    changed = run.resume_key(args)
+    monkeypatch.setattr(run, "versions", lambda: {"duckdb": "9"})
+    assert len({before[1], changed[1], run.resume_key(args)[1]}) == 3
+
+
+def test_deleting_is_tried_again_while_a_file_is_held(tmp_path):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    held = (folder / "a").open("w")       # Windows will not delete an open file
+    threading.Timer(0.6, held.close).start()
+    run.remove_tree(folder, pause=0.2)
+    assert not folder.exists()
+
+
+SLEEPER = "import time; time.sleep(60)"
+
+
+def gone(pid: int, within: float = 15) -> bool:
+    until = time.time() + within
+    while time.time() < until:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_stopping_a_worker_stops_what_it_started():
+    code = ("import subprocess, sys, time\n"
+            f"print(subprocess.Popen([sys.executable, '-c', {SLEEPER!r}]).pid, flush=True)\ntime.sleep(60)")
+    parent = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    child = int(parent.stdout.readline())
+    run.kill_tree(parent)
+    assert gone(child) and gone(parent.pid)
+
+
+def test_a_worker_stops_by_itself_when_the_runner_is_gone():
+    runner = subprocess.Popen([sys.executable, "-c", SLEEPER])
+    here = str(Path(__file__).parent)
+    child = subprocess.Popen([sys.executable, "-c", f"import sys, time; sys.path.insert(0, {here!r})\n"
+                              f"import worker; worker.stop_with({runner.pid}); time.sleep(60)"])
+    try:
+        assert child.poll() is None
+        time.sleep(2)
+        runner.kill()
+        runner.wait()
+        assert child.wait(20) == worker.ORPHANED
+    finally:
+        run.kill_tree(child)
+        runner.kill()
+
+
+class Busy:
+    """Counts searches running at once."""
+
+    def __init__(self):
+        self.running, self.lock, self.at_start = 0, threading.Lock(), []
+
+    def readable(self, reader):
+        return frozenset({0})
+
+    def search(self, query, containers, limit):
+        with self.lock:
+            self.running += 1
+            self.at_start.append(self.running)
+        time.sleep(0.002 + 0.004 * (len(self.at_start) % 3))
+        with self.lock:
+            self.running -= 1
+        return []
+
+
+def test_twenty_at_once_keeps_twenty_searches_running():
+    design = Busy()
+    found = worker.cell(design, ["r"], ["q"] * 7, 20)
+    assert found["samples"] >= 600 and max(design.at_start) == 20
+    steady = sorted(design.at_start[worker.WARMUP + 40:worker.WARMUP + 600])
+    assert steady[len(steady) // 20] >= 18
+    assert found["p95_low_ms"] <= found["p95_ms"] <= found["p95_high_ms"] <= found["max_ms"]
+
+
+def test_the_fastest_cores_are_picked_but_not_two_of_one_pair():
+    speeds = {0: 1.0, 1: 1.0, 2: 5.0, 3: 4.9, 4: 4.0, 5: 3.9, 6: 2.0, 7: 0.5}
+    assert cores.fastest(speeds, 3) == [2, 4, 6]

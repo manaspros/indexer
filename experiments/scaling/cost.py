@@ -1,8 +1,8 @@
 """Dollars per month from measured size, memory and processor time. Prices and usage come from prices.toml.
 
-Every design here is self-run, so all are priced alike: one machine that meets the stated limit and one
-standby, each with a disk for the measured files, and a backup of them. A design that misses the limit on
-one machine has no price. The language model's price for reading what a search
+Every design here is self-run, so all are priced alike: one machine that meets the stated limit, a standby
+for larger companies, each with a disk for the measured files, and a backup of them. A design that misses
+the limit on one machine has no price. The language model's price for reading what a search
 returns is kept apart: it does not depend on the storage.
 """
 from __future__ import annotations
@@ -28,11 +28,12 @@ def load(path: Path = PRICES) -> tuple[dict, dict, list[dict]]:
 def monthly(*, passages: float, documents: float, disk_bytes: float, memory_bytes: float,
             search_cpu_s: float, update_cpu_s: float, search_s: float, p95_s: dict[int, float], threads: int,
             prices: dict, usage: dict, machines: list[dict]) -> dict:
-    """One machine and a standby, or `works` False and why.
+    """One machine, with a standby from usage["standby_from_people"], or `works` False and why.
 
     The limit: the 95th percentile under usage["p95_limit_s"] at the peak, on one machine. search_s is a
-    typical search and p95_s the 95th percentile by number of searches at once, both measured with
-    `threads` threads, so only machines with that many are priced.
+    typical search and p95_s the 95th percentile by number of searches at once, both measured on `threads`
+    cores. A machine with fewer is taken to be slower in that proportion, the most it could be; one with
+    more is not priced, as nothing was measured there.
     """
     people = passages / usage["passages_per_person"]
     answers = people * usage["questions_per_person_day"] * usage["working_days_month"]
@@ -43,28 +44,39 @@ def monthly(*, passages: float, documents: float, disk_bytes: float, memory_byte
     at_once = searches / busy_seconds * usage["peak_factor"] * search_s       # Little's law
     level = next((n for n in sorted(p95_s) if n >= at_once), None)
     need = usage["os_memory_gb"] + memory_bytes / GB
-    matching = [m for m in machines if m["vcpus"] == threads]
-    holding = [m for m in matching if m["memory_gb"] >= need]
+    eligible = [m for m in machines if m["vcpus"] <= threads]
+    holding = [m for m in eligible if m["memory_gb"] >= need]
 
+    def slowest(machine: dict) -> float:
+        return p95_s[level] * threads / machine["vcpus"]
+
+    fitting = [] if level is None else [
+        m for m in holding
+        if slowest(m) < usage["p95_limit_s"] and cores <= m["vcpus"] * usage["cpu_usable"]]
     why = None
     if level is None:
         why = f"{at_once:.0f} searches at once at the peak, more than the {max(p95_s)} measured"
-    elif p95_s[level] >= usage["p95_limit_s"]:
-        why = f"95th percentile {p95_s[level]:.2f} s with {level} at once"
-    elif not matching:
-        why = f"no machine with the measured {threads} threads is listed"
+    elif not eligible:
+        why = f"no machine with {threads} cores or fewer is listed"
     elif not holding:
-        why = f"needs {need:.0f} GB of memory, more than any {threads}-thread machine listed"
-    elif cores > threads * usage["cpu_usable"]:
-        why = f"needs {cores:.1f} busy processor cores at the peak, more than one machine gives"
+        why = f"needs {need:.0f} GB of memory, more than any machine of up to {threads} cores holds"
+    elif not fitting:
+        best = max(holding, key=lambda m: m["vcpus"])
+        if slowest(best) >= usage["p95_limit_s"]:
+            why = f"95th percentile {slowest(best):.2f} s with {level} at once"
+        else:
+            why = f"needs {cores:.1f} busy processor cores at the peak, more than one machine gives"
 
+    copies = 2 if people >= usage["standby_from_people"] else 1
     found = {"people": people, "answers": answers, "llm_short": answers * prices["answer_short"],
-             "llm_long": answers * prices["answer_long"], "works": why is None, "why": why,
-             "machine": None, "compute": None, "disk": None, "backup": None, "infrastructure": None}
+             "llm_long": answers * prices["answer_long"], "works": why is None, "why": why, "level": level,
+             "machines": copies, "machine": None, "compute": None, "disk": None, "backup": None,
+             "infrastructure": None}
     if why:
         return found
-    machine = min(holding, key=lambda m: m["hour"])
+    machine = min(fitting, key=lambda m: (m["hour"], -m["vcpus"]))
     disk_gb = max(disk_bytes / GB * usage["disk_headroom"], usage["min_disk_gb"])
-    parts = {"compute": 2 * machine["hour"] * HOURS_MONTH, "disk": 2 * disk_gb * prices["disk_gb_month"],
+    parts = {"compute": copies * machine["hour"] * HOURS_MONTH,
+             "disk": copies * disk_gb * prices["disk_gb_month"],
              "backup": disk_bytes / GB * prices["backup_gb_month"]}
     return found | parts | {"machine": machine["name"], "infrastructure": sum(parts.values())}
