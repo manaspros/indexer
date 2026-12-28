@@ -14,6 +14,12 @@ Every module is merged on `build/v0`. Tags: `bench-before-review` (before three 
 
 Say "no leak found", not "leak-free": the sources were fakes, one kind of request failed at a time, and at the 15,000-record size the 95% upper limit on the leak rate is 0.4% to 3.6%, depending on the category. Timing side channels are not tested. Known limits are in `docs/setup`.
 
+## Search order since then
+
+Search now ranks a passage higher when words that stand side by side in the question stand side by side in it, and shows different items first. On 150 development questions of EnterpriseSaga, an agent's searches together found 91.1% of the needed documents instead of 89.2%. This change was chosen on those same questions, so it still needs a test on questions we have not seen. The median search took 0.17 seconds instead of 0.13, and the 95th percentile, 0.225 seconds, misses our target of 0.2.
+
+An AI agent that did not write it checked it twice and found no leak. 1,894 tests pass and 1 is skipped. The work per search is limited, so with long Chinese passages or much code, results far down the list may miss this step.
+
 ## Connector fixes since then
 
 The connectors were compared with those of Omni and Onyx, fixed, and reviewed twice more. On the merged code, 1,855 tests pass and 1 is skipped, and the leak suite finds nothing in a small company through the MCP server.
