@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 520" width="820" height="520" role="img" aria-label="Size on disk after loading, passages and index only"><style>:root{--surface:#ffffff;--ink:#191919;--soft:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--sqlite:#257de0;--duckdb-sql:#f47230;--duckdb-fts:#00b894;--ducklake:#f2a600;--lancedb:#ee7fac;}@media (prefers-color-scheme: dark){:root{--surface:#191919;--ink:#efefef;--soft:#9c9c9c;--grid:#303030;--axis:#474747;--sqlite:#338ced;--duckdb-sql:#e76624;--duckdb-fts:#00a888;--ducklake:#d28e05;--lancedb:#e24d8b;}}text{font:12px system-ui,-apple-system,'Segoe UI',sans-serif;fill:var(--soft)}.title{font-size:15px;font-weight:600;fill:var(--ink)}.legend{fill:var(--ink)}</style>
+<rect width="820" height="520" fill="var(--surface)"/>
+<text class="title" x="70" y="22">Size on disk after loading, passages and index only</text>
+<text x="70" y="40">MB, log scale. Filled: measured. Hollow, dashed: estimated. Diamond: crossing.</text>
+<rect x="70" y="53" width="14" height="4" rx="2" fill="var(--duckdb-fts)"/><text class="legend" x="90" y="60">duckdb-fts (✗ fails access check)</text>
+<rect x="302" y="53" width="14" height="4" rx="2" fill="var(--duckdb-sql)"/><text class="legend" x="322" y="60">duckdb-sql</text>
+<rect x="534" y="53" width="14" height="4" rx="2" fill="var(--ducklake)"/><text class="legend" x="554" y="60">ducklake</text>
+<rect x="70" y="71" width="14" height="4" rx="2" fill="var(--lancedb)"/><text class="legend" x="90" y="78">lancedb (✗ fails access check)</text>
+<rect x="302" y="71" width="14" height="4" rx="2" fill="var(--sqlite)"/><text class="legend" x="322" y="78">sqlite</text>
+<line x1="70" x2="800" y1="434.0" y2="434.0" stroke="var(--grid)"/><text x="62" y="438.0" text-anchor="end">1</text>
+<line x1="70" x2="800" y1="369.6" y2="369.6" stroke="var(--grid)"/><text x="62" y="373.6" text-anchor="end">10</text>
+<line x1="70" x2="800" y1="305.2" y2="305.2" stroke="var(--grid)"/><text x="62" y="309.2" text-anchor="end">100</text>
+<line x1="70" x2="800" y1="240.8" y2="240.8" stroke="var(--grid)"/><text x="62" y="244.8" text-anchor="end">1k</text>
+<line x1="70" x2="800" y1="176.4" y2="176.4" stroke="var(--grid)"/><text x="62" y="180.4" text-anchor="end">10k</text>
+<line x1="70" x2="800" y1="112.0" y2="112.0" stroke="var(--grid)"/><text x="62" y="116.0" text-anchor="end">100k</text>
+<line x1="70" x2="800" y1="434.0" y2="434.0" stroke="var(--axis)"/>
+<text x="98.4" y="450" text-anchor="middle">4.29k</text>
+<text x="98.4" y="466" text-anchor="middle">1k docs</text>
+<text x="98.4" y="480" text-anchor="middle">~1 person</text>
+<text x="347.1" y="450" text-anchor="middle">42.6k</text>
+<text x="347.1" y="466" text-anchor="middle">10k docs</text>
+<text x="347.1" y="480" text-anchor="middle">~12 people</text>
+<text x="597.2" y="450" text-anchor="middle">428k</text>
+<text x="597.2" y="466" text-anchor="middle">100k docs</text>
+<text x="597.2" y="480" text-anchor="middle">~117 people</text>
+<text x="771.6" y="450" text-anchor="middle">2.14M</text>
+<text x="771.6" y="466" text-anchor="middle">500k docs</text>
+<text x="771.6" y="480" text-anchor="middle">~586 people</text>
+<text x="435" y="508" text-anchor="middle">passages (log scale); documents and rough company size below</text>
+<text x="70" y="96">faint line: the whole store, with documents, access rules and history</text>
+<line x1="98.4" y1="371.2" x2="347.1" y2="306.4" stroke="var(--duckdb-sql)" opacity="0.45" stroke-width="2"/>
+<line x1="347.1" y1="306.4" x2="597.2" y2="250.2" stroke="var(--duckdb-sql)" opacity="0.45" stroke-width="2"/>
+<line x1="597.2" y1="250.2" x2="771.6" y2="205.5" stroke="var(--duckdb-sql)" opacity="0.45" stroke-width="2" stroke-dasharray="4 4"/>
+<path d="M94.4 371.2h8" stroke="var(--duckdb-sql)" opacity="0.6" stroke-width="3"><title>duckdb-sql: 9.45 MB at 4,287 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M343.1 306.4h8" stroke="var(--duckdb-sql)" opacity="0.6" stroke-width="3"><title>duckdb-sql: 96 MB at 42,557 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M593.2 250.2h8" stroke="var(--duckdb-sql)" opacity="0.6" stroke-width="3"><title>duckdb-sql: 715 MB at 427,997 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M767.6 205.5h8" stroke="var(--duckdb-sql)" opacity="0.6" stroke-width="3"><title>duckdb-sql: 3.53k MB at 2,139,985 passages (faint line: the whole store, with documents, access rules and history, estimated)</title></path>
+<line x1="98.4" y1="365.8" x2="347.1" y2="312.5" stroke="var(--ducklake)" opacity="0.45" stroke-width="2"/>
+<line x1="347.1" y1="312.5" x2="597.2" y2="250.5" stroke="var(--ducklake)" opacity="0.45" stroke-width="2"/>
+<line x1="597.2" y1="250.5" x2="771.6" y2="205.7" stroke="var(--ducklake)" opacity="0.45" stroke-width="2" stroke-dasharray="4 4"/>
+<path d="M94.4 365.8h8" stroke="var(--ducklake)" opacity="0.6" stroke-width="3"><title>ducklake: 11.4 MB at 4,287 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M343.1 312.5h8" stroke="var(--ducklake)" opacity="0.6" stroke-width="3"><title>ducklake: 77 MB at 42,557 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M593.2 250.5h8" stroke="var(--ducklake)" opacity="0.6" stroke-width="3"><title>ducklake: 706 MB at 427,997 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M767.6 205.7h8" stroke="var(--ducklake)" opacity="0.6" stroke-width="3"><title>ducklake: 3.51k MB at 2,139,985 passages (faint line: the whole store, with documents, access rules and history, estimated)</title></path>
+<line x1="98.4" y1="341.5" x2="347.1" y2="276.4" stroke="var(--sqlite)" opacity="0.45" stroke-width="2"/>
+<line x1="347.1" y1="276.4" x2="597.2" y2="216.0" stroke="var(--sqlite)" opacity="0.45" stroke-width="2"/>
+<line x1="597.2" y1="216.0" x2="771.6" y2="171.2" stroke="var(--sqlite)" opacity="0.45" stroke-width="2" stroke-dasharray="4 4"/>
+<path d="M94.4 341.5h8" stroke="var(--sqlite)" opacity="0.6" stroke-width="3"><title>sqlite: 27.3 MB at 4,287 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M343.1 276.4h8" stroke="var(--sqlite)" opacity="0.6" stroke-width="3"><title>sqlite: 280 MB at 42,557 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M593.2 216.0h8" stroke="var(--sqlite)" opacity="0.6" stroke-width="3"><title>sqlite: 2.42k MB at 427,997 passages (faint line: the whole store, with documents, access rules and history)</title></path>
+<path d="M767.6 171.2h8" stroke="var(--sqlite)" opacity="0.6" stroke-width="3"><title>sqlite: 12k MB at 2,139,985 passages (faint line: the whole store, with documents, access rules and history, estimated)</title></path>
+<line x1="98.4" y1="377.2" x2="347.1" y2="326.8" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" y1="326.8" x2="597.2" y2="258.6" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round"/>
+<line x1="597.2" y1="258.6" x2="771.6" y2="213.7" stroke="var(--duckdb-fts)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="98.4" x2="98.4" y1="377.2" y2="377.2" stroke="var(--duckdb-fts)"/>
+<circle cx="98.4" cy="377.2" r="4.5" fill="var(--duckdb-fts)" stroke="var(--surface)" stroke-width="2"><title>duckdb-fts: 7.61 MB at 4,287 passages (measured)</title></circle>
+<line x1="347.1" x2="347.1" y1="326.8" y2="326.8" stroke="var(--duckdb-fts)"/>
+<circle cx="347.1" cy="326.8" r="4.5" fill="var(--duckdb-fts)" stroke="var(--surface)" stroke-width="2"><title>duckdb-fts: 46.1 MB at 42,557 passages (measured)</title></circle>
+<line x1="597.2" x2="597.2" y1="258.6" y2="258.6" stroke="var(--duckdb-fts)"/>
+<circle cx="597.2" cy="258.6" r="4.5" fill="var(--duckdb-fts)" stroke="var(--surface)" stroke-width="2"><title>duckdb-fts: 528 MB at 427,997 passages (measured)</title></circle>
+<circle cx="771.6" cy="213.7" r="4.5" fill="var(--surface)" stroke="var(--duckdb-fts)" stroke-width="2"><title>duckdb-fts: 2.64k MB at 2,139,985 passages (estimated)</title></circle>
+<line x1="98.4" y1="371.2" x2="347.1" y2="306.4" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" y1="306.4" x2="597.2" y2="250.2" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round"/>
+<line x1="597.2" y1="250.2" x2="771.6" y2="205.5" stroke="var(--duckdb-sql)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="98.4" x2="98.4" y1="371.2" y2="371.2" stroke="var(--duckdb-sql)"/>
+<circle cx="98.4" cy="371.2" r="4.5" fill="var(--duckdb-sql)" stroke="var(--surface)" stroke-width="2"><title>duckdb-sql: 9.45 MB at 4,287 passages (measured)</title></circle>
+<line x1="347.1" x2="347.1" y1="306.4" y2="306.4" stroke="var(--duckdb-sql)"/>
+<circle cx="347.1" cy="306.4" r="4.5" fill="var(--duckdb-sql)" stroke="var(--surface)" stroke-width="2"><title>duckdb-sql: 96 MB at 42,557 passages (measured)</title></circle>
+<line x1="597.2" x2="597.2" y1="250.2" y2="250.2" stroke="var(--duckdb-sql)"/>
+<circle cx="597.2" cy="250.2" r="4.5" fill="var(--duckdb-sql)" stroke="var(--surface)" stroke-width="2"><title>duckdb-sql: 715 MB at 427,997 passages (measured)</title></circle>
+<circle cx="771.6" cy="205.5" r="4.5" fill="var(--surface)" stroke="var(--duckdb-sql)" stroke-width="2"><title>duckdb-sql: 3.53k MB at 2,139,985 passages (estimated)</title></circle>
+<line x1="98.4" y1="365.8" x2="347.1" y2="312.5" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" y1="312.5" x2="597.2" y2="250.5" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round"/>
+<line x1="597.2" y1="250.5" x2="771.6" y2="205.7" stroke="var(--ducklake)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="98.4" x2="98.4" y1="365.8" y2="365.8" stroke="var(--ducklake)"/>
+<circle cx="98.4" cy="365.8" r="4.5" fill="var(--ducklake)" stroke="var(--surface)" stroke-width="2"><title>ducklake: 11.4 MB at 4,287 passages (measured)</title></circle>
+<line x1="347.1" x2="347.1" y1="312.5" y2="312.5" stroke="var(--ducklake)"/>
+<circle cx="347.1" cy="312.5" r="4.5" fill="var(--ducklake)" stroke="var(--surface)" stroke-width="2"><title>ducklake: 77 MB at 42,557 passages (measured)</title></circle>
+<line x1="597.2" x2="597.2" y1="250.5" y2="250.5" stroke="var(--ducklake)"/>
+<circle cx="597.2" cy="250.5" r="4.5" fill="var(--ducklake)" stroke="var(--surface)" stroke-width="2"><title>ducklake: 706 MB at 427,997 passages (measured)</title></circle>
+<circle cx="771.6" cy="205.7" r="4.5" fill="var(--surface)" stroke="var(--ducklake)" stroke-width="2"><title>ducklake: 3.51k MB at 2,139,985 passages (estimated)</title></circle>
+<line x1="98.4" y1="370.8" x2="347.1" y2="308.8" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" y1="308.8" x2="597.2" y2="245.2" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round"/>
+<line x1="597.2" y1="245.2" x2="771.6" y2="200.2" stroke="var(--lancedb)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="98.4" x2="98.4" y1="370.8" y2="370.8" stroke="var(--lancedb)"/>
+<circle cx="98.4" cy="370.8" r="4.5" fill="var(--lancedb)" stroke="var(--surface)" stroke-width="2"><title>lancedb: 9.57 MB at 4,287 passages (measured)</title></circle>
+<line x1="347.1" x2="347.1" y1="308.8" y2="308.8" stroke="var(--lancedb)"/>
+<circle cx="347.1" cy="308.8" r="4.5" fill="var(--lancedb)" stroke="var(--surface)" stroke-width="2"><title>lancedb: 87.8 MB at 42,557 passages (measured)</title></circle>
+<line x1="597.2" x2="597.2" y1="245.2" y2="245.2" stroke="var(--lancedb)"/>
+<circle cx="597.2" cy="245.2" r="4.5" fill="var(--lancedb)" stroke="var(--surface)" stroke-width="2"><title>lancedb: 854 MB at 427,997 passages (measured)</title></circle>
+<circle cx="771.6" cy="200.2" r="4.5" fill="var(--surface)" stroke="var(--lancedb)" stroke-width="2"><title>lancedb: 4.26k MB at 2,139,985 passages (estimated)</title></circle>
+<line x1="98.4" y1="349.4" x2="347.1" y2="283.7" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" y1="283.7" x2="597.2" y2="224.7" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round"/>
+<line x1="597.2" y1="224.7" x2="771.6" y2="179.9" stroke="var(--sqlite)" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4"/>
+<line x1="98.4" x2="98.4" y1="349.4" y2="349.4" stroke="var(--sqlite)"/>
+<circle cx="98.4" cy="349.4" r="4.5" fill="var(--sqlite)" stroke="var(--surface)" stroke-width="2"><title>sqlite: 20.6 MB at 4,287 passages (measured)</title></circle>
+<line x1="347.1" x2="347.1" y1="283.7" y2="283.7" stroke="var(--sqlite)"/>
+<circle cx="347.1" cy="283.7" r="4.5" fill="var(--sqlite)" stroke="var(--surface)" stroke-width="2"><title>sqlite: 216 MB at 42,557 passages (measured)</title></circle>
+<line x1="597.2" x2="597.2" y1="224.7" y2="224.7" stroke="var(--sqlite)"/>
+<circle cx="597.2" cy="224.7" r="4.5" fill="var(--sqlite)" stroke="var(--surface)" stroke-width="2"><title>sqlite: 1.78k MB at 427,997 passages (measured)</title></circle>
+<circle cx="771.6" cy="179.9" r="4.5" fill="var(--surface)" stroke="var(--sqlite)" stroke-width="2"><title>sqlite: 8.82k MB at 2,139,985 passages (estimated)</title></circle>
+<path d="M214.3 335.0l6 6l-6 6l-6 -6z" fill="var(--ink)" stroke="var(--ink)" stroke-width="1.5"><title>ducklake overtakes duckdb-sql at about 12,497 passages</title></path>
+<text x="800" y="40" text-anchor="end">Equal points hide each other.</text>
+</svg>
