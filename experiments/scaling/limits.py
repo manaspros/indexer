@@ -38,3 +38,24 @@ def check(cache: Path = CACHE, walk: bool = True) -> str | None:
     cache.mkdir(parents=True, exist_ok=True)
     return crossed(folder_bytes(cache) if walk else 0, shutil.disk_usage(cache).free,
                    psutil.virtual_memory().available)
+
+
+def does_not_fit(need_disk: int, need_memory: int, cache: int, disk_free: int,
+                 memory_free: int) -> str | None:
+    """Why a step expected to take this much more would cross a limit, or None."""
+    after = crossed(cache + need_disk, disk_free - need_disk, memory_free - need_memory)
+    if after is None:
+        return None
+    return (f"expected to need {need_disk / 1e9:.1f} GB of disk and {need_memory / 2**30:.1f} GB of memory "
+            f"more, after which {after}")
+
+
+def expected(size: int, disk_per_doc: float, memory_cap: float) -> tuple[int, int]:
+    """(disk, memory) a step on this many documents may take, on the generous side.
+
+    disk_per_doc is what a built design took per document at the largest size measured. A step needs it
+    once for itself and half again for temporary files, upkeep and writes. Memory grows with size until
+    the design's configured limit, with half a gigabyte for the process around it.
+    """
+    disk = int(1.5 * disk_per_doc * size)
+    return disk, int(min(memory_cap, 100e3 * size) + 0.5e9)

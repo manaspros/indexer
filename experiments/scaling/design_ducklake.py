@@ -11,12 +11,13 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from base import Doc
-from design_duckdb import MEMORY_LIMIT, POSTINGS, SqlDesign, Tables, connect, extension
+from design_duckdb import MEMORY_LIMIT, POSTINGS, THREADS, SqlDesign, Tables, connect, extension
 
 
 class DuckLakeDesign(SqlDesign):
     prefix = "lake."
-    SETTINGS = {"memory_limit": MEMORY_LIMIT, "threads": "default (all)", "catalog": "DuckDB file",
+    SETTINGS = {"memory_limit": MEMORY_LIMIT, "memory_cap_bytes": 4e9, "threads": THREADS,
+                "catalog": "DuckDB file", "search": "one scan of the postings for all words",
                 "data": "local Parquet, default compression and target file size",
                 "postings": "SET SORTED BY (term, cid)", "data_inlining_row_limit": "default (10)",
                 "after_load": "ducklake_merge_adjacent_files", "settle": "CHECKPOINT",
@@ -29,8 +30,26 @@ class DuckLakeDesign(SqlDesign):
         self.db.execute(f"ATTACH 'ducklake:{catalog}' AS lake (DATA_PATH '{data}')")
         if self.all("SELECT 1 FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = 'passages'"):
             self.next_id()
+            self._has_recent = bool(self.all("SELECT 1 FROM lake.recent LIMIT 1"))
+
+    def _every_posting(self) -> str:
+        # An empty second table still costs a scan of its own, so it is left out.
+        return super()._every_posting() if self._has_recent else "lake.postings"
+
+    def _matches(self, terms: list[str], weights: list[float]) -> tuple[str, list]:
+        """One scan for all words: every extra scan of Parquet files costs more than skipping saves."""
+        marks = ",".join("?" * len(terms))
+        sql = (f"SELECT t, w, pid, len, tf FROM {self._every_posting()} JOIN "
+               "(SELECT unnest(?::INTEGER[]) AS t, unnest(?::VARCHAR[]) AS term, unnest(?::DOUBLE[]) AS w) "
+               f"USING (term) WHERE term IN ({marks}) AND cid IN (SELECT cid FROM r)")
+        return sql, [list(range(len(terms))), terms, weights, *terms]
+
+    def update(self, docs: Sequence[Doc]) -> None:
+        self._has_recent = True
+        super().update(docs)
 
     def load(self, batches: Iterable[Sequence[Doc]]) -> None:
+        self._has_recent = False
         self._create()
         self.db.execute("ALTER TABLE lake.postings SET SORTED BY (term, cid)")
         self.db.execute(f"CREATE TEMP TABLE staged({POSTINGS})")
@@ -57,6 +76,7 @@ class DuckLakeDesign(SqlDesign):
             self.db.execute("INSERT INTO lake.postings SELECT * FROM lake.recent ORDER BY term, cid, pid")
             self.db.execute("DELETE FROM lake.recent")
             self.db.execute("COMMIT")
+        self._has_recent = False
         self.db.execute("CHECKPOINT lake")
 
     def readable_files(self) -> None:

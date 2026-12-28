@@ -23,6 +23,10 @@ SCHEMA = pa.schema([("pid", pa.int64()), ("cid", pa.int32()), ("item", pa.string
 GRANTS = pa.schema([("reader", pa.string()), ("cid", pa.int32())])
 
 
+GIB = 2**30
+INDEX_CACHE, METADATA_CACHE = 3 * GIB, GIB     # the defaults are 6 GB and 1 GB
+
+
 def _numbers(values: Collection[int]) -> str:
     return ",".join(map(str, sorted(values)))
 
@@ -31,11 +35,16 @@ class LanceDesign:
     SETTINGS = {"fts_index": "create_fts_index defaults: simple tokeniser, English stemming and stopwords, "
                              "no positions",
                 "scalar_indexes": "cid BITMAP, pid BTREE, item BTREE", "prefilter": True,
-                "after_load": "optimize()", "settle": "optimize()", "statistics": "whole table"}
+                "after_load": "optimize()", "settle": "optimize()", "statistics": "whole table",
+                "memory_cap_bytes": INDEX_CACHE + METADATA_CACHE,
+                "memory_limit": "session caches: 3 GiB index, 1 GiB metadata; LANCE_MEM_POOL_SIZE 4 GiB "
+                                "(its effect not verified); no limit on the whole process"}
 
     def __init__(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
-        self.db = lancedb.connect(folder / "lance")
+        self.db_session = lancedb.Session(index_cache_size_bytes=INDEX_CACHE,
+                                          metadata_cache_size_bytes=METADATA_CACHE)
+        self.db = lancedb.connect(folder / "lance", session=self.db_session)
         if "passages" in self.db.list_tables().tables:
             self._open()
             top = self.table.search().select(["pid"]).limit(None).to_arrow()["pid"].to_pylist()

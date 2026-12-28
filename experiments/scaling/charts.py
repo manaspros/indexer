@@ -27,6 +27,8 @@ class Panel:
     failing: set[str]
     extra: list                 # (label, [(x, y)]): the language model's own lines
     ticks: list                 # (x, documents, people)
+    faint: dict = None          # design: [(x, y)], a second figure drawn beside its line
+    faint_note: str = ""
 
 
 def _style() -> str:
@@ -49,6 +51,8 @@ def _decades(low: float, high: float) -> list[float]:
 def write_chart(path: Path, panel: Panel) -> None:
     xs = [x for s in panel.series.values() for x, *_ in s]
     ys = [y for s in panel.series.values() for _, y, _, _ in s] + [y for _, s in panel.extra for _, y in s]
+    faint = panel.faint or {}
+    ys += [y for s in faint.values() for _, y in s]
     ys = [y for y in ys if y > 0]
     if not ys:
         return
@@ -96,6 +100,16 @@ def write_chart(path: Path, panel: Panel) -> None:
                    'stroke-dasharray="6 4"/>')
         x, y = values[0]      # at the left, where the designs' lines are not
         out.append(f'<text x="{px(x):.1f}" y="{py(y) - 6:.1f}">{escape(label)}</text>')
+    if any(faint.values()):
+        out.append(f'<text x="{LEFT}" y="96">{escape(panel.faint_note)}</text>')
+    for name, values in faint.items():
+        line = " ".join(f"{px(x):.1f},{py(y):.1f}" for x, y in sorted(values))
+        out.append(f'<polyline points="{line}" fill="none" stroke="var(--{name})" opacity="0.45" '
+                   'stroke-width="2"/>')
+        for x, y in values:
+            tip = f"{name}: {_number(y)} {panel.unit} at {x:,.0f} passages ({panel.faint_note})"
+            out.append(f'<path d="M{px(x) - 4:.1f} {py(y):.1f}h8" stroke="var(--{name})" opacity="0.6" '
+                       f'stroke-width="3"><title>{escape(tip)}</title></path>')
     for name, values in panel.series.items():
         values = sorted(values)
         for (ax, ay, ae, _), (bx, by, be, _) in zip(values, values[1:], strict=False):

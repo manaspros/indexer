@@ -11,6 +11,7 @@ words (seen with incremental=1).
 """
 from __future__ import annotations
 
+import os
 import threading
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
@@ -28,6 +29,7 @@ except ImportError as error:
     raise Missing("duckdb is not installed") from error
 
 MEMORY_LIMIT = "4GB"
+THREADS = int(os.environ.get("SCALING_THREADS", "4"))   # that of the machine the cost is priced on
 EXTENSIONS = Path.home() / ".cache/indexer-bench/scaling/duckdb-ext"
 # DuckDB's documentation asks for one long-lived process that owns the file; each phase here is one.
 PASSAGES = "pid BIGINT, cid INTEGER, item VARCHAR, prefix VARCHAR, text VARCHAR"
@@ -35,9 +37,11 @@ POSTINGS = "term VARCHAR, cid INTEGER, pid BIGINT, len INTEGER, tf INTEGER"
 
 
 def connect(path: str, folder: Path):
-    """The defaults, except: a memory limit (the default is 80% of the machine) and a place to spill."""
+    """The defaults, except: a memory limit (the default is 80% of the machine), a number of threads (the
+    default is every core) and a place to spill."""
     folder.mkdir(parents=True, exist_ok=True)
-    return duckdb.connect(path, config={"memory_limit": MEMORY_LIMIT, "temp_directory": str(folder / "tmp"),
+    return duckdb.connect(path, config={"memory_limit": MEMORY_LIMIT, "threads": THREADS,
+                                        "temp_directory": str(folder / "tmp"),
                                         "extension_directory": str(EXTENSIONS)})
 
 
@@ -119,8 +123,9 @@ class Tables:
 
 
 class SqlDesign(Tables):
-    SETTINGS = {"memory_limit": MEMORY_LIMIT, "threads": "default (all)", "postings": "sorted by term, cid",
-                "bm25": "k1=0.9 b=0.4, product tokeniser", "statistics": "readable containers only",
+    SETTINGS = {"memory_limit": MEMORY_LIMIT, "memory_cap_bytes": 4e9, "threads": THREADS,
+                "postings": "sorted by term, cid", "bm25": "k1=0.9 b=0.4, product tokeniser",
+                "statistics": "readable containers only",
                 "after_load": "CHECKPOINT", "writes": "new postings in a second table",
                 "settle": "rewrite postings sorted by term, CHECKPOINT"}
 
@@ -195,29 +200,33 @@ class SqlDesign(Tables):
         self._recount(self._delete([item]))
         self.db.execute("COMMIT")
 
+    def _matches(self, terms: list[str], weights: list[float]) -> tuple[str, list]:
+        """SQL giving (t, w, pid, len, tf) for these terms in the containers of r, and its values."""
+        # One scan per term, so that each can skip the parts of the sorted table that can't hold it.
+        scans = " UNION ALL ".join(
+            f"SELECT {i} AS t, ?::DOUBLE AS w, pid, len, tf FROM {self._every_posting()} "
+            "WHERE term = ? AND cid IN (SELECT cid FROM r)" for i in range(len(terms)))
+        return scans, [v for pair in zip(weights, terms, strict=True) for v in pair]
+
     def search(self, query: str, containers: Collection[int], limit: int) -> list[Hit]:
         counts = Counter(tokenize(query))
         terms = [t for t in counts if t not in STOPWORDS] or list(counts)
         if not terms or not containers:
             return []
         p, readable = self.prefix, list(containers)
-        # One scan per term, so that each can skip the parts of the sorted table that can't hold it.
-        scans = " UNION ALL ".join(
-            f"SELECT {i} AS t, ?::DOUBLE AS w, pid, len, tf FROM {self._every_posting()} "
-            "WHERE term = ? AND cid IN (SELECT cid FROM r)" for i in range(len(terms)))
-        values = [readable, *(v for term in terms for v in (counts[term], term))]
+        matches, values = self._matches(terms, [float(counts[t]) for t in terms])
         found = self.all(f"""
             WITH r AS MATERIALIZED (SELECT unnest(?::INTEGER[]) AS cid),
             s AS (SELECT sum(n)::DOUBLE AS n, sum(tokens) / sum(n) AS avg FROM {p}cstats
                   WHERE cid IN (SELECT cid FROM r)),
-            m AS MATERIALIZED ({scans}),
+            m AS MATERIALIZED ({matches}),
             df AS (SELECT t, count(*)::DOUBLE AS df FROM m GROUP BY t),
             best AS (
                 SELECT pid, sum(w * ln(1 + (s.n - df + 0.5) / (df + 0.5))
                                 * tf / (tf + {K1} * ({1 - B} + {B} * len / s.avg))) AS score
                 FROM m JOIN df USING (t) CROSS JOIN s GROUP BY pid ORDER BY score DESC, pid LIMIT ?)
             SELECT best.pid, item, score FROM best JOIN {p}passages USING (pid) ORDER BY score DESC, best.pid
-            """, [*values, limit])
+            """, [readable, *values, limit])
         return [Hit(*row) for row in found]
 
     def settle(self) -> None:
@@ -255,7 +264,7 @@ def copy_database(design) -> None:
 
 
 class FtsDesign(Tables):
-    SETTINGS = {"memory_limit": MEMORY_LIMIT, "threads": "default (all)",
+    SETTINGS = {"memory_limit": MEMORY_LIMIT, "memory_cap_bytes": 4e9, "threads": THREADS,
                 "create_fts_index": "defaults (porter, english, digits dropped), incremental=1",
                 "match_bm25": "defaults k=1.2 b=0.75", "statistics": "whole table",
                 "after_load": "CHECKPOINT"}

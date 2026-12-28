@@ -1,6 +1,8 @@
 """(a) Indexer today: the product's own SQLite store and ScopedBM25, unchanged, with its own settings.
 
 Only the index layer is timed: not the ranking steps above it (item diversity, neighbour boost, fusion).
+The store holds more than the other designs do (whole documents, access rules, history), so it can also
+build the index alone, for a like-for-like load time and size.
 Settings the harness adds: reader lists may be ten years old, so that a long run does not expire them.
 """
 from __future__ import annotations
@@ -9,18 +11,25 @@ import sqlite3
 import time
 from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 
 from base import Doc, Hit, item_of
+from base import passages as cut
 
 from indexer.lexical import ScopedBM25
-from indexer.models import Acl, Caller, Container, Grant, Principal, Scope, SyncBatch
+from indexer.models import Acl, Caller, Chunk, Container, Grant, Principal, Scope, SyncBatch
 from indexer.store import LOG_LIFETIME, SqliteStore
 
-SETTINGS = {"store": "SqliteStore defaults: WAL, synchronous=NORMAL, cache 64 MB, mmap 2 GB, secure_delete",
+# Upkeep the product does by itself is what its store offers for that. Today it offers none, and the
+# index's own compact() is something only a benchmark calls.
+UPKEEP_NAMES = ("upkeep", "maintain", "compact")
+UPKEEP = next((n for n in UPKEEP_NAMES if hasattr(SqliteStore, n)), None)
+SETTINGS = {"memory_cap_bytes": 2**31 + 2**26, 
+            "store": "SqliteStore defaults: WAL, synchronous=NORMAL, cache 64 MB, mmap 2 GB, secure_delete",
             "index": "ScopedBM25(k1=0.9, b=0.4)", "max_reader_list_age": "3650 days (harness only)",
             "write_batch": "the harness's batch of documents per transaction",
-            "settle": "ScopedBM25.compact, container by container"}
+            "settle": f"SqliteStore.{UPKEEP}" if UPKEEP else "nothing: the product does no upkeep by itself"}
 
 
 def _name(container: int) -> str:
@@ -85,15 +94,41 @@ class SqliteDesign:
         self._set_members(reader, [container], False)
 
     def settle(self) -> None:
-        """ScopedBM25's optional compaction, a container at a time. The product does not run it by itself."""
-        db = sqlite3.connect(self._path, isolation_level=None, timeout=30)
+        """The product's own upkeep, and nothing the product would not do without being asked."""
+        for name in UPKEEP_NAMES:
+            if step := getattr(self.store, name, None):
+                step()
+                return
+
+    def load_index_only(self, folder: Path, batches: Iterable[Sequence[Doc]]) -> int:
+        """Build what the other designs hold, passage text and an index over it. Bytes on disk."""
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "index-only.db"
+        db = sqlite3.connect(path, isolation_level=None)
         try:
-            for name in sorted(self._members):
-                db.execute("BEGIN IMMEDIATE")
-                self.index.compact(db, name)
+            for statement in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL",
+                              "PRAGMA cache_size=-65536",
+                              "CREATE TABLE items(id TEXT PRIMARY KEY, source TEXT, kind TEXT, "
+                              "updated_at REAL)",
+                              "CREATE TABLE chunks(id INTEGER PRIMARY KEY, item_id TEXT, "
+                              "container_id TEXT, prefix TEXT, text TEXT)"):
+                db.execute(statement)
+            index, ids = ScopedBM25(), count()
+            index.create(db)
+            for batch in batches:
+                chunks = [Chunk(next(ids), f"erb:{d.id}", _name(d.container), order, 0, prefix, text)
+                          for d in batch for order, (prefix, text) in enumerate(cut(d))]
+                db.execute("BEGIN")
+                db.executemany("INSERT OR IGNORE INTO items VALUES (?, 'erb', 'document', 0)",
+                               [(f"erb:{d.id}",) for d in batch])
+                db.executemany("INSERT INTO chunks VALUES (?, ?, ?, ?, ?)",
+                               [(c.id, c.item_id, c.container_id, c.prefix, c.text) for c in chunks])
+                index.add(db, chunks)
                 db.execute("COMMIT")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             db.close()
+        return path.stat().st_size
 
     # --- reading ------------------------------------------------------------------------------------
 
