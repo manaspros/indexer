@@ -252,6 +252,9 @@ def test_matches_reference_bm25_through_adds_removes_and_compaction(seed: int) -
             assert_same_ranking(got, reference(c.live.values(), readable, query, limit, k1, b))
 
     check()
+    for container in c.index.untidy(c.db):
+        c.index.tidy(c.db, container)
+    check()
     c.index.compact(c.db)
     check()
 
@@ -296,6 +299,9 @@ def test_noninterference_with_forbidden_containers(seed: int) -> None:
     before = results(plain)
     assert any(before)
     assert results(mixed) == before
+    for container in mixed.index.untidy(mixed.db):
+        mixed.index.tidy(mixed.db, container)
+        assert results(mixed) == before
     mixed.index.compact(mixed.db)
     assert results(mixed) == before
     plain.index.compact(plain.db)
@@ -458,6 +464,47 @@ def test_compacting_one_container_leaves_the_others_alone() -> None:
     c.index.compact(c.db, "s:a")
     assert c.db.execute("SELECT container, count(*) FROM lexical_segments GROUP BY 1 ORDER BY 1").fetchall() \
         == [("s:a", 1), ("s:b", 4)]
+
+
+def segment_sizes(c: Corpus, container: str = "s:a") -> list[int]:
+    return [docs for (docs,) in c.db.execute(
+        "SELECT docs FROM lexical_segments WHERE container = ? ORDER BY docs", (container,))]
+
+
+def test_tidying_merges_one_container_and_leaves_the_others_alone() -> None:
+    c = Corpus()
+    for i in range(4):
+        c.add(c.chunk(2 * i, "s:a", "alpha"), c.chunk(2 * i + 1, "s:b", "alpha"))
+    c.add(c.chunk(100, "s:tidy", "alpha"))
+    assert c.index.untidy(c.db) == ["s:a", "s:b"]
+    c.index.tidy(c.db, "s:a")
+    assert (segment_sizes(c, "s:a"), segment_sizes(c, "s:b")) == ([4], [1, 1, 1, 1])
+    assert c.index.untidy(c.db) == ["s:b"]
+
+
+def test_tidying_does_not_rewrite_a_large_segment_for_a_few_new_chunks(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "SMALL_SEGMENT", 10)
+    c = Corpus()
+    c.add(*[c.chunk(i, "s:a", "alpha") for i in range(40)])
+    for i in range(40, 43):
+        c.add(c.chunk(i, "s:a", "alpha"))
+    c.index.tidy(c.db, "s:a")
+    assert segment_sizes(c) == [3, 40]
+    assert c.index.untidy(c.db) == []
+
+
+def test_one_tidying_step_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lexical, "MAX_TIDY", 50)
+    c = Corpus()
+    for start in range(0, 120, 20):
+        c.add(*[c.chunk(i, "s:a", f"alpha w{i}") for i in range(start, start + 20)])
+    c.index.tidy(c.db, "s:a")
+    assert segment_sizes(c) == [20, 20, 20, 20, 40]
+    while "s:a" in c.index.untidy(c.db):
+        c.index.tidy(c.db, "s:a")
+    assert segment_sizes(c) == [40, 40, 40]
+    assert c.ids("alpha", limit=1000) == list(range(120))
 
 
 def test_large_containers_split_into_bounded_segments(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
@@ -35,6 +35,7 @@ class App:
     searcher: Searcher
     glossary: Glossary | None
     embed: Callable[[int], EmbedReport] | None      # None when semantic search is off
+    tidy: Callable[[], Iterator[None]] | None = None    # each step is one short transaction
 
     def embed_pending(self, limit: int) -> int:
         """Embed up to `limit` chunks and return how many still wait. 0 when semantic search is off."""
@@ -79,7 +80,20 @@ def build(config: Config, embedder: Embedder | None = None, reranker: Reranker |
     return App(config, store, SearchPipeline(store, lexical, dense if embedder else None,
                                              reranker=reranker,
                                              config=SearchConfig(rerank_depth=config.rerank_depth)),
-               glossary, partial(_embed, dense, config.db_path) if embedder else None)
+               glossary, partial(_embed, dense, config.db_path) if embedder else None,
+               partial(_tidy, store, lexical))
+
+
+def _tidy(store: SqliteStore, lexical: ScopedBM25) -> Iterator[None]:
+    """Merge the small parts of the keyword index, one container after the other."""
+    while True:
+        with closing(store.read()) as db:
+            untidy = lexical.untidy(db)
+        if not untidy:
+            return
+        for container in untidy:
+            store.maintain(partial(lexical.tidy, container=container))
+            yield
 
 
 def _embed(dense: ExactDense, path: Path, limit: int) -> EmbedReport:

@@ -288,6 +288,39 @@ def test_embedding_that_makes_no_progress_stops(tmp_path, store, clock, slack):
     assert reports == [] and row(scheduler, "local", "embed").failures == 1
 
 
+def test_tidying_runs_after_content_and_again_when_due(tmp_path, store, clock, slack):
+    seen = []
+
+    def tidy():
+        for container in ("a", "b"):
+            seen.append((container, len(store.applied)))
+            yield
+    scheduler = make(tmp_path, store, clock, slack, tidy=tidy)
+    scheduler.run_due()
+    assert seen == [("a", 3), ("b", 3)]         # one access batch and two content batches came first
+    assert row(scheduler, "local", "tidy").last_success == START
+    scheduler.run_due()
+    assert len(seen) == 2
+    clock.advance(minutes=6)
+    scheduler.run_due()
+    assert len(seen) == 4
+
+
+def test_tidying_stops_between_two_containers(tmp_path, store, clock):
+    started, steps = threading.Event(), []
+
+    def tidy():
+        for step in range(1000):
+            steps.append(step)
+            started.set()
+            yield
+    scheduler = make(tmp_path, store, clock, tidy=tidy)
+    scheduler.start()
+    assert started.wait(5)
+    scheduler.stop()
+    assert len(steps) < 1000 and row(scheduler, "local", "tidy").failures == 0
+
+
 def test_run_once_ignores_the_schedule_and_can_pick_a_source(tmp_path, store, clock, slack):
     github = FakeConnector("github", clock)
     scheduler = make(tmp_path, store, clock, github, slack)

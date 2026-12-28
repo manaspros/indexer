@@ -235,6 +235,41 @@ def test_semantic_search_embeds_new_text_and_disconnect_removes_vectors_even_whe
     assert vectors() == 0
 
 
+def test_the_index_is_tidied_after_a_sync_and_a_sync_can_write_in_between(company):
+    app, now = company.app, datetime.now(UTC)
+
+    def add(number, container):
+        app.store.apply(SyncBatch("slack", now, items=[
+            Item(f"slack:msg:{number}", "slack", container, "message", "note", f"retry note {number}",
+                 now, now, ASHA)]))
+
+    def segments(container):
+        with closing(app.store.read()) as db:
+            return db.execute("SELECT count(*) FROM lexical_segments WHERE container = ?",
+                              (container,)).fetchone()[0]
+    for number in range(5):
+        add(number, PAYMENTS)
+        add(100 + number, LEADS)
+    before = {who: company.search(who, "retry note")["results"] for who in (company.asha, company.ben)}
+    assert segments(PAYMENTS) > 1 and segments(LEADS) > 1
+
+    steps = app.tidy()
+    next(steps)
+    assert sorted([segments(PAYMENTS) == 1, segments(LEADS) == 1]) == [False, True]
+    assert {who: company.search(who, "retry note")["results"] for who in before} == before
+    add(200, PAYMENTS)
+    assert list(steps)
+    assert segments(PAYMENTS) == segments(LEADS) == 1
+    assert "slack:msg:200" in company.found(company.asha, "retry note 200")
+    assert "slack:msg:100" not in company.found(company.ben, "retry note 100", ALL)
+
+    for number in range(300, 303):
+        add(number, PAYMENTS)
+    scheduler = Scheduler(company.config.db_path, app.store, {"slack": lambda: company.slack}, tidy=app.tidy)
+    assert scheduler.run_once() is True
+    assert segments(PAYMENTS) == 1
+
+
 def test_search_goes_on_and_says_so_when_the_reranker_is_on_but_missing(company):
     before = company.found(company.ben, "retry")
     assert "degraded" not in company.search(company.ben, "retry", Grant())

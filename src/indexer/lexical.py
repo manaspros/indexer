@@ -5,7 +5,8 @@ term and segment, so a query reads rows of readable segments only and sums docum
 exactly those. Rows are grouped by partition, 32 consecutive segments, then sorted by term: writes stay in
 one small part of the file, and a query over many containers still finds a term's rows side by side.
 Removing a chunk marks it dead at once, which takes it out of results and statistics; its postings go when
-the segment is next rewritten. Small segments are merged as they pile up.
+the segment is next rewritten. Small segments are merged as they pile up, and the scheduler merges what is
+left with tidy(), because a search over many containers takes longer the more segments they have.
 
 Terms are stored as 64-bit hashes, so the index holds no readable text. Two terms sharing a hash would be
 treated as one word, which is improbable and affects ranking only, never access.
@@ -18,7 +19,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from functools import lru_cache
 from hashlib import blake2b
 from itertools import chain, groupby, pairwise, repeat
@@ -31,6 +32,8 @@ from .sql import joined, rows_at_once
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
 PARTITION_BITS = 5          # 32 segments to a partition
 FANOUT = 8                  # merge once this many segments of similar size exist in a container
+SMALL_SEGMENT = 1_000       # documents; tidying always merges segments up to this size
+MAX_TIDY = 8_192            # documents one tidying step may rewrite, which bounds how long it holds the lock
 MAX_QUERY_TERMS = 64        # distinct terms scored; later ones in the query are ignored
 MAX_PHRASE_CHECKS = 5_000   # chunks whose text one query may read to verify phrases, best-scoring first
 
@@ -338,6 +341,35 @@ class ScopedBM25:
                     batch = []
                 batch.append((segment, docs, live))
             self._compact_batch(db, batch)
+
+    def untidy(self, db: sqlite3.Connection) -> list[str]:
+        """Containers that tidy() would change. For the scheduler only: it covers every container."""
+        return list(dict.fromkeys(container for container, _ in self._small_segments(db)))
+
+    def tidy(self, db: sqlite3.Connection, container: str) -> None:
+        """One short step of merging within one container. Results do not change."""
+        for _, segments in list(self._small_segments(db, container)):
+            self._rewrite(db, segments)
+
+    def _small_segments(self, db: sqlite3.Connection,
+                        container: str | None = None) -> Iterator[tuple[str, list[int]]]:
+        """Per container and source, the smallest segments, if there are at least two worth merging.
+
+        A segment larger than all smaller ones together is left alone, unless it is small, so that a few new
+        chunks never cause a large rewrite."""
+        rows = db.execute("SELECT container, source, segment, live FROM lexical_segments "
+                          "WHERE ?1 IS NULL OR container = ?1 ORDER BY container, source, live, segment",
+                          (container,)).fetchall()
+        for (name, _), group in groupby(rows, key=lambda r: r[:2]):
+            chosen: list[int] = []
+            total = 0
+            for *_, segment, live in group:
+                if total + live > MAX_TIDY or live > max(SMALL_SEGMENT, total):
+                    break
+                chosen.append(segment)
+                total += live
+            if len(chosen) > 1:
+                yield name, chosen
 
     def _compact_batch(self, db: sqlite3.Connection, batch: list[tuple[int, int, int]]) -> None:
         if len(batch) > 1 or any(docs != live for _, docs, live in batch):

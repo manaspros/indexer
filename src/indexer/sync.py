@@ -1,4 +1,4 @@
-"""Runs content sync, access sync and embedding on their own schedules.
+"""Runs content sync, access sync, embedding and tidying of the index on their own schedules.
 
 Access sync protects people, content sync only adds to the index, so they never wait for each other.
 Hiding stale content is the store's job: it judges each container by when its readers were last read.
@@ -35,6 +35,7 @@ WAITS_PER_METHOD = {"slack"}
 SWEEP_AT_LEAST_EVERY = {"linear": timedelta(hours=1)}
 HEARTBEAT = 30.0                    # seconds between renewals of a running job's lease
 EMBED_BATCH = 256
+TIDY_PAUSE = 0.05                   # seconds between two steps, so that a waiting sync gets its turn
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_jobs (
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS sync_jobs (
 @dataclass(frozen=True)
 class JobStatus:
     source: str
-    kind: str                       # access, content, sweep, listen, embed
+    kind: str                       # access, content, sweep, listen, embed, tidy
     last_attempt: datetime | None
     last_success: datetime | None
     failures: int
@@ -67,6 +68,7 @@ class Scheduler:
     def __init__(self, path: Path, store: Store, connectors: Mapping[str, Callable[[], Connector]], *,
                  listen: Iterable[str] = (),
                  embed: Callable[[int], EmbedReport] | None = None,
+                 tidy: Callable[[], Iterator[None]] | None = None,
                  content_every: timedelta = timedelta(minutes=5),
                  access_every: timedelta = timedelta(minutes=15),
                  sweep_every: timedelta = timedelta(days=1),
@@ -79,8 +81,9 @@ class Scheduler:
         self._built: dict[str, Connector] = {}
         self._build_lock = threading.Lock()
         self._embed_batch = embed
+        self._tidy_steps = tidy
         self._every = {"access": access_every, "content": content_every, "embed": content_every,
-                       "listen": timedelta(0), "sweep": sweep_every}
+                       "tidy": content_every, "listen": timedelta(0), "sweep": sweep_every}
         self._clock = clock
         self._jitter = jitter
         self._tick = tick
@@ -93,6 +96,8 @@ class Scheduler:
         self._jobs += [(source, "listen") for source in listen]
         if embed is not None:
             self._jobs.append(("local", "embed"))
+        if tidy is not None:
+            self._jobs.append(("local", "tidy"))
         with self._db() as db:
             db.execute(SCHEMA)
             # Everything is due at once except the sweep: a first import has no lost deletions to repair.
@@ -102,7 +107,7 @@ class Scheduler:
 
     # Running
 
-    def run_due(self, kinds: Sequence[str] = ("access", "content", "sweep", "embed")) -> int:
+    def run_due(self, kinds: Sequence[str] = ("access", "content", "sweep", "embed", "tidy")) -> int:
         """Run every job that is due, one after another. Returns how many ran."""
         return sum(self._run(source, kind) is not None for source, kind in self._jobs if kind in kinds)
 
@@ -148,6 +153,8 @@ class Scheduler:
             with self._heartbeat(source, kind):
                 if kind == "embed":
                     self._embed(source, kind)
+                elif kind == "tidy":
+                    self._tidy()
                 else:
                     self._sync(source, kind)
         except _Stopped:
@@ -208,6 +215,12 @@ class Scheduler:
             if not self._renew(source, kind) or self._stop.is_set():
                 raise _Stopped
 
+    def _tidy(self) -> None:
+        assert self._tidy_steps is not None
+        for _ in self._tidy_steps():
+            if self._stop.wait(TIDY_PAUSE):
+                raise _Stopped
+
     # Reporting
 
     def status(self) -> list[JobStatus]:
@@ -234,7 +247,7 @@ class Scheduler:
                 """UPDATE sync_jobs SET lease_owner = :owner, lease_until = :until, last_attempt = :now
                    WHERE source = :source AND kind = :kind AND lease_until <= :now
                      AND (:force OR next_due <= :now)
-                     AND (kind IN ('access', 'embed') OR EXISTS (
+                     AND (kind IN ('access', 'embed', 'tidy') OR EXISTS (
                            SELECT 1 FROM sync_jobs a WHERE a.source = :source AND a.kind = 'access'
                            AND (a.last_success IS NOT NULL OR a.failures > 0)))""",
                 {"owner": self._owner, "until": now + LEASE.total_seconds(), "now": now,

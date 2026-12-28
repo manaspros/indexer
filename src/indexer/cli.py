@@ -61,7 +61,7 @@ def make_scheduler(app: App) -> Scheduler:
     factories = {source: factory(source) for source in config.enabled_sources()}
     listening = {"slack"} & set(factories) if config.secret("slack_app") else set()
     return Scheduler(
-        config.db_path, app.store, factories, listen=listening, embed=app.embed,
+        config.db_path, app.store, factories, listen=listening, embed=app.embed, tidy=app.tidy,
         content_every=timedelta(minutes=config.content_minutes),
         access_every=timedelta(minutes=config.access_minutes))
 
