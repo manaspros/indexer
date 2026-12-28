@@ -525,6 +525,14 @@ def test_neighbours_leave_exact_terms_alone(world):
     assert names(world(items)("green plan", exact=("rota",))) == ["3", "1", "2"]
 
 
+def test_neighbours_count_for_the_query_when_exact_terms_are_given(world):
+    items = [note(1, "rota plan green"), note(2, "rota green plan again"),
+             note(3, "rota plan then green green green and some more words")]
+    plain, search = (world(items, SearchConfig(neighbour_boost=boost)) for boost in (0, 0.5))
+    assert names(plain("green plan", exact=("rota",)))[0] == "1"
+    assert names(search("green plan", exact=("rota",)))[0] == "2"
+
+
 def boosted(queries, texts, scores, **config):
     """The chunks of each query's ranking after the boost. scores: one {chunk: score} per query."""
     chunks = {i: Chunk(i, f"i{i}", "a", 0, 0, "", text) for i, text in texts.items()}
@@ -544,6 +552,14 @@ def test_each_query_uses_its_own_neighbours():
 def test_equal_scores_keep_the_order_of_keyword_search():
     texts = {9: "billing rota", 3: "x", 7: "billing rota", 1: "x"}
     assert [i for i, _ in boosted(["billing rota"], texts, [dict.fromkeys(texts, 1.0)])[0]] == [9, 7, 3, 1]
+
+
+def test_the_best_of_every_query_is_read_before_the_work_runs_out(monkeypatch):
+    texts = {i: f"billing rota late plan number{i}" for i in range(1, 9)}
+    rankings = [dict.fromkeys(ids, 1.0) for ids in ((1, 2, 3, 4), (5, 6, 7, 8))]
+    monkeypatch.setattr(neighbours, "MAX_WORK", 12)
+    for found in boosted(["billing rota", "late plan"], texts, rankings):
+        assert found[0][1] == 1.5 and found[-1][1] == 1.0
 
 
 def test_each_text_is_split_once_and_only_up_to_a_fixed_amount_of_work(monkeypatch):
