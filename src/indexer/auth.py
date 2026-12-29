@@ -6,6 +6,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -89,6 +90,7 @@ class AgentTokens:
         self._path = path
         self._server_id = server_id
         self._clock = clock
+        self._revocation_callbacks: list[Callable[[str], None] | weakref.WeakMethod] = []
         with self._db() as db:
             db.execute(SCHEMA)
 
@@ -134,7 +136,23 @@ class AgentTokens:
         with self._db() as db:
             done = db.execute("UPDATE auth_agents SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
                               (self._clock().timestamp(), agent_id))
-            return done.rowcount == 1
+            revoked = done.rowcount == 1
+        if revoked:
+            live = []
+            for registered in self._revocation_callbacks:
+                callback = registered() if isinstance(registered, weakref.WeakMethod) else registered
+                if callback is not None:
+                    callback(agent_id)
+                    live.append(registered)
+            self._revocation_callbacks = live
+        return revoked
+
+    def on_revoke(self, callback: Callable[[str], None]) -> None:
+        """Call `callback` after a token is revoked in this process."""
+        if getattr(callback, "__self__", None) is not None:
+            self._revocation_callbacks.append(weakref.WeakMethod(callback))
+        else:
+            self._revocation_callbacks.append(callback)
 
     def list(self) -> list[Agent]:
         with self._db() as db:

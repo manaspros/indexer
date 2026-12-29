@@ -102,7 +102,7 @@ async def test_https_cookie_is_secure_and_llm_needs_admin_opt_in(web, tmp_path):
 
 @pytest.mark.anyio
 async def test_ask_uses_fake_provider_and_does_not_return_uncited_claims(tmp_path, monkeypatch):
-    import indexer.web as web_module
+    import indexer.web_ask as provider_module
 
     config = Config(tmp_path, server_id="fake-provider", web_enabled=True, web_send_company_text=True,
                     web_llm_provider="openai-compatible", web_llm_base_url="https://fake.invalid/chat",
@@ -137,7 +137,7 @@ async def test_ask_uses_fake_provider_and_does_not_return_uncited_claims(tmp_pat
             return FakeResponse()
 
     monkeypatch.setenv("INDEXER_LLM_API_KEY", "fake-company-key")
-    monkeypatch.setattr(web_module, "httpx", SimpleNamespace(AsyncClient=FakeClient,
+    monkeypatch.setattr(provider_module, "httpx", SimpleNamespace(AsyncClient=FakeClient,
                                                               Timeout=httpx.Timeout))
     app = http_app(config, store, FakeSearcher(store), tokens)
     response = await request((app, tokens), "POST", "/api/login", json={"token": token})

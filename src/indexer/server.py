@@ -4,6 +4,7 @@ Every call works out who is asking from its token, so revoking a token takes eff
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
@@ -132,6 +133,27 @@ class ContextRunner:
             log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
                      caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
 
+    async def run_async(self, name: str, caller: Session | None, work: Callable[[Session], T]) -> T:
+        started = time.monotonic()
+        if caller is None:
+            raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
+                              "the server for a new one.")
+        if wait := self.limit.wait(caller.agent_id):
+            raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
+        outcome = "ok"
+        try:
+            result = work(caller)
+            return await result if inspect.isawaitable(result) else result
+        except ToolFailure:
+            outcome = "refused"
+            raise
+        except Exception as error:
+            outcome = type(error).__name__
+            raise ToolFailure("The server could not complete this call. Try again.") from None
+        finally:
+            log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
+                     caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
+
 
 def token_session(tokens: AgentTokens, token: Callable[[], str | None],
                   only: frozenset[str] | None = None) -> SessionSource:
@@ -146,11 +168,12 @@ def token_session(tokens: AgentTokens, token: Callable[[], str | None],
 
 
 def build_server(config: Config, store: Store, searcher: Searcher, session: SessionSource, *,
+                 runner: ContextRunner | None = None,
                  show_text: dict[str, ShowText] | None = None, glossary: Glossary | None = None,
                  **mcp_options: Any) -> MCPServer:
     tools = ContextTools(store, searcher, show_text=show_text, glossary=glossary,
                          long_passages=config.long_passages, short_passage_chars=config.short_passage_chars)
-    runner = ContextRunner(config)
+    runner = runner or ContextRunner(config)
     server = MCPServer("indexer", title="Company context", instructions=INSTRUCTIONS, log_level=None,
                        **mcp_options)
     read_only = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
@@ -235,7 +258,9 @@ def http_app(config: Config, store: Store, searcher: Searcher, tokens: AgentToke
     # No resource_server_url: that would advertise an OAuth login this server does not have.
     # The verifier itself checks that a token was issued here.
     auth = AuthSettings(issuer_url=AnyHttpUrl(public), resource_server_url=None)
-    server = build_server(config, store, searcher, token_session(tokens, current_token), show_text=show_text,
+    runner = ContextRunner(config)
+    server = build_server(config, store, searcher, token_session(tokens, current_token), runner=runner,
+                          show_text=show_text,
                           glossary=glossary, token_verifier=_Verifier(tokens), auth=auth)
     netloc = urlsplit(public).netloc
     local = [f"{host}:{config.port}" for host in ("127.0.0.1", "localhost", "[::1]")]
@@ -249,5 +274,5 @@ def http_app(config: Config, store: Store, searcher: Searcher, tokens: AgentToke
         add_web_routes(app, config, tokens, ContextTools(
             store, searcher, show_text=show_text, glossary=glossary,
             long_passages=config.long_passages, short_passage_chars=config.short_passage_chars),
-            ContextRunner(config), public)
+            runner, public)
     return app

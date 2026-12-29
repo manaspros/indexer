@@ -10,6 +10,8 @@ web_enabled = true
 
 Or start the server with `uv run indexer serve --web`. Open the server address in a browser and sign in with an existing `idx_...` agent token. The browser keeps a session cookie; it checks that token again on every request, so expiry and revocation take effect right away. Use HTTPS when people connect through a proxy.
 
+To make a browser token, run `uv run indexer agent add "Browser" --person you@company.com --show`. Add `--private` only if that person should also search private channels, repositories, teams and direct messages they can open. Paste the one-time token into the browser sign-in box.
+
 Search and open a whole thread work without an LLM key. To enable Ask, set an admin chosen provider and base URL:
 
 ```toml

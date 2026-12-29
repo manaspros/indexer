@@ -1,6 +1,7 @@
 """Settings in one TOML file, and secrets kept apart from it."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -170,6 +171,16 @@ class Config:
             raise ConfigError("web_llm_model is required when Ask is enabled")
         if self.web_llm_base_url and urlsplit(self.web_llm_base_url).scheme not in ("http", "https"):
             raise ConfigError("web_llm_base_url must use http or https")
+        if self.web_llm_base_url:
+            provider_url = urlsplit(self.web_llm_base_url)
+            hostname = provider_url.hostname or ""
+            loopback = hostname.lower() == "localhost"
+            try:
+                loopback = loopback or ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                pass
+            if provider_url.scheme == "http" and not loopback:
+                raise ConfigError("web_llm_base_url must use https except for a loopback host")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.web_llm_key_env):
             raise ConfigError("web_llm_key_env must be an environment variable name")
         api = urlsplit(self.github_api)
