@@ -202,10 +202,10 @@ async def test_provider_tool_calls_are_capped_and_bad_answers_not_logged(setup_w
     }
     calls = fake_provider(monkeypatch, [many])
     response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "QUESTIONSECRET"})
-    assert response.status_code == 400
-    assert response.json()["error"]
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Not found in the readable sources."
     assert "QUESTIONSECRET" not in caplog.text and "INDEXER_LLM_API_KEY" not in caplog.text
-    assert len(calls) == 1
+    assert len(calls) == 4
 
 
 @pytest.mark.anyio
@@ -219,9 +219,9 @@ async def test_tool_call_cap_applies_across_all_provider_turns(setup_web, monkey
     calls = fake_provider(monkeypatch, [four_calls, four_calls, four_calls, one_call])
     with caplog.at_level(logging.INFO):
         response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "q"})
-    assert response.status_code == 400
-    assert caplog.text.count("search_context agent=") == 12
+    assert response.status_code == 200
     assert len(calls) == 4
+    assert caplog.text.count("search_context agent=") == 12
 
 
 @pytest.mark.anyio
@@ -442,6 +442,11 @@ async def test_citations_only_include_complete_evidence_sent_to_provider(setup_w
         return {"results": synthetic, "result_id": "fake", "matches": {"ranked": len(synthetic)}}
 
     monkeypatch.setattr(ContextTools, "search_context", search)
+    monkeypatch.setattr(
+        ContextTools,
+        "read_source",
+        lambda self, session, ref, **kwargs: {"ref": ref, "parts": [{"ref": ref}]},
+    )
     app = http_app(config, store, FakeSearcher(store), tokens)
     _, token = tokens.issue("asha", "browser")
     cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
@@ -546,3 +551,168 @@ async def test_browser_and_mcp_share_rate_limit(setup_web):
             )
     assert mcp.status_code == 200
     assert mcp.json()["result"]["isError"] is True
+
+
+@pytest.mark.anyio
+async def test_session_identity_is_returned_and_cross_tab_signout_clears_all_content(setup_web):
+    _, _, tokens, app = setup_web
+    _, token = tokens.issue("asha", "browser")
+    login = await request(app, "POST", "/api/login", body={"token": token})
+    cookie = login.cookies.get("indexer_session")
+    identity = await request(app, "GET", "/api/session", cookie=cookie)
+    searched = await request(app, "POST", "/api/search", cookie=cookie, body={"queries": ["retry"]})
+    script = (await request(app, "GET", "/assets/app.js")).text
+    assert identity.json().get("session_id")
+    assert searched.headers.get("x-indexer-session") == identity.json()["session_id"]
+    assert "BroadcastChannel" in script and "addEventListener('storage'" in script
+    assert "addEventListener('focus'" in script and "visibilitychange" in script
+    assert "clearPage" in script and "$('source').replaceChildren()" in script
+    assert "source').replaceChildren()" in script.split("ask-form")[1]
+
+
+@pytest.mark.anyio
+async def test_long_evidence_is_cut_to_fit_the_model_budget(setup_web, monkeypatch):
+    config, store, tokens, _ = setup_web
+    searcher = FakeSearcher(store)
+    large = {"ref": "slack:msg:large", "title": "Large report", "source": "slack", "kind": "document",
+             "author": "Asha", "created": "2026-12-28", "text": "Useful evidence " + "x" * 76_000}
+
+    def search(self, *args, **kwargs):
+        return {"results": [large], "result_id": "large-result", "matches": {"ranked": 1}}
+
+    monkeypatch.setattr(ContextTools, "search_context", search)
+    monkeypatch.setattr(
+        ContextTools,
+        "read_source",
+        lambda self, session, ref, **kwargs: {"ref": ref, "parts": [{"ref": ref}]},
+    )
+    app = http_app(config, store, searcher, tokens)
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    tool = {"choices": [{"message": {"tool_calls": [{"function": {
+        "name": "search_context", "arguments": '{"queries":["useful"]}'}}]}}]}
+    final = {"choices": [{"message": {"content": "The report has evidence."}}]}
+    calls = fake_provider(monkeypatch, [tool, final])
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "what?"})
+    evidence = json.dumps(calls[-1][1]["json"])
+    assert len(evidence) <= 60_000
+    assert "Useful evidence" in evidence
+    assert response.json()["answer"] == "The report has evidence."
+
+
+@pytest.mark.anyio
+async def test_personal_key_hidden_rule_overrides_label_styles(setup_web):
+    _, _, _, app = setup_web
+    css = (await request(app, "GET", "/assets/app.css")).text
+    assert "[hidden]{display:none!important}" in css.replace(" ", "")
+
+
+@pytest.mark.anyio
+async def test_access_removed_during_ask_removes_answer_and_citations(setup_web, monkeypatch):
+    config, store, tokens, _ = setup_web
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    search = {"choices": [{"message": {"tool_calls": [{"function": {
+        "name": "search_context", "arguments": '{"queries":["retry"]}'}}]}}]}
+    final = {"choices": [{"message": {"content": "Private answer: retry storm."}}]}
+
+    def remove_access(call_number):
+        if call_number == 2:
+            store.readers["slack:channel:payments"].discard("asha")
+
+    fake_provider(monkeypatch, [search, final], remove_access)
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "private?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Not found in the readable sources."
+    assert response.json()["citations"] == []
+
+
+@pytest.mark.anyio
+async def test_fourth_round_search_cannot_add_unseen_citations(setup_web, monkeypatch):
+    config, store, tokens, _ = setup_web
+    index = [0]
+
+    def search(self, *args, **kwargs):
+        index[0] += 1
+        row = {"ref": f"slack:msg:{index[0]}", "title": f"Report {index[0]}", "source": "slack",
+               "kind": "document", "author": "Asha", "created": "2026-12-28", "text": f"evidence-{index[0]}"}
+        return {"results": [row], "matches": {"ranked": 1}}
+
+    monkeypatch.setattr(ContextTools, "search_context", search)
+    monkeypatch.setattr(
+        ContextTools,
+        "read_source",
+        lambda self, session, ref, **kwargs: {"ref": ref, "parts": [{"ref": ref}]},
+    )
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    repeated = {"choices": [{"message": {"tool_calls": [{"function": {
+        "name": "search_context", "arguments": '{"queries":["evidence"]}'}}]}}]}
+    calls = fake_provider(monkeypatch, [repeated] * 4)
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "q"})
+    assert len(calls) == 4
+    citations = [citation["ref"] for citation in response.json()["citations"]]
+    assert citations == ["slack:msg:1", "slack:msg:2", "slack:msg:3"]
+
+
+@pytest.mark.anyio
+async def test_five_parallel_model_tools_run_only_the_per_turn_cap(setup_web, monkeypatch):
+    config, store, tokens, _ = setup_web
+    searcher = FakeSearcher(store)
+    app = http_app(config, store, searcher, tokens)
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    one = {"function": {"name": "search_context", "arguments": '{"queries":["retry"]}'}}
+    five = {"choices": [{"message": {"tool_calls": [one] * 5}}]}
+    final = {"choices": [{"message": {"content": "Found it."}}]}
+    calls = fake_provider(monkeypatch, [five, final])
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "q"})
+    assert response.status_code == 200
+    assert len(calls) == 2
+    assert len(searcher.requests) == 4
+
+
+@pytest.mark.anyio
+async def test_logout_removes_the_session_and_signout_clears_results(setup_web):
+    _, _, tokens, app = setup_web
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    logout = await request(app, "POST", "/api/logout", cookie=cookie, body={})
+    assert logout.status_code == 200
+    assert (await request(app, "GET", "/api/session", cookie=cookie)).status_code == 401
+    script = (await request(app, "GET", "/assets/app.js")).text
+    assert "$('sign-out').onclick=async()=>{signedOut()" in script
+    assert "function signedOut(){clearPage()" in script
+
+
+@pytest.mark.anyio
+async def test_cli_revocation_is_swept_from_session_memory(setup_web, monkeypatch):
+    import indexer.web as web_module
+
+    config, store, tokens, _ = setup_web
+    instances = []
+
+    class CapturedSessions(web_module.WebSessions):
+        def __init__(self):
+            super().__init__()
+            instances.append(self)
+
+    monkeypatch.setattr(web_module, "WebSessions", CapturedSessions)
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    agent, token = tokens.issue("asha", "browser")
+    login = await request(app, "POST", "/api/login", body={"token": token, "personal_key": "private-key"})
+    cookie = login.cookies.get("indexer_session")
+    external = AgentTokens(config.db_path, config.server_id)
+    assert external.revoke(agent.id)
+    assert (await request(app, "GET", "/api/session", cookie=cookie)).status_code == 401
+    assert not instances[0]._tokens
+
+
+@pytest.mark.anyio
+async def test_citation_labels_use_human_metadata_without_raw_refs(setup_web):
+    _, _, _, app = setup_web
+    script = (await request(app, "GET", "/assets/app.js")).text
+    assert "[${c.ref}]" not in script
+    assert "${title(c)}" in script and "c.author" in script and "c.created" in script

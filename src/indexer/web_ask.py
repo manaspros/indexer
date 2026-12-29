@@ -33,6 +33,7 @@ async def ask(
     reverify: Callable[[], Session | None],
 ) -> dict:
     citations: dict[str, dict[str, str]] = {}
+    last_sent_citations: dict[str, dict[str, str]] = {}
     evidence = ""
     deadline = time.monotonic() + ASK_TOTAL_SECONDS
     total_calls = 0
@@ -64,9 +65,27 @@ async def ask(
 
     def append_evidence(label: str, item: dict) -> bool:
         nonlocal evidence
-        block = f"\n{label}\n" + json.dumps(item, ensure_ascii=False)
+        prefix = f"\n{label}\n"
+        block = prefix + json.dumps(item, ensure_ascii=False)
         if len(evidence) + len(block) > MAX_EVIDENCE_CHARS:
-            return False
+            text = item.get("text")
+            if not isinstance(text, str):
+                return False
+            maximum = MAX_EVIDENCE_CHARS - len(evidence)
+            low, high = 1, len(text)
+            candidate = None
+            while low <= high:
+                middle = (low + high) // 2
+                shortened = dict(item, text=text[:middle].rstrip() + " [cut]")
+                trial = prefix + json.dumps(shortened, ensure_ascii=False)
+                if len(trial) <= maximum:
+                    candidate = trial
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            if candidate is None:
+                return False
+            block = candidate
         evidence += block
         return True
 
@@ -83,9 +102,25 @@ async def ask(
         except TimeoutError:
             raise ToolFailure("The answer service took too long. Try again later.") from None
 
+    async def check_citations(source: dict[str, dict[str, str]]) -> list[dict[str, str]]:
+        checked = []
+        for ref, citation in source.items():
+            try:
+                result = await run_tool(
+                    "read_source",
+                    lambda caller, source_ref=ref: tools.read_source(caller, source_ref, lines=1),
+                )
+            except ToolFailure:
+                return []
+            if result.get("ref") != ref or not result.get("parts"):
+                return []
+            checked.append(citation)
+        return checked
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=5)) as client:
         for _ in range(4):
             current()
+            last_sent_citations = dict(citations)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ToolFailure("The answer service took too long. Try again later.")
@@ -175,17 +210,17 @@ async def ask(
             current()
             if not response.is_success:
                 raise ToolFailure("The answer service is unavailable. Try again later.")
-            if len(calls) > MAX_TOOL_CALLS_PER_TURN or total_calls + len(calls) > MAX_TOOL_CALLS_PER_QUESTION:
-                raise ToolFailure("The answer service requested too many searches. Try a shorter question.")
             if not calls:
-                active = current()
-                del active
-                safe_citations = list(citations.values())
                 answer = answer[:20_000]
+                safe_citations = await check_citations(last_sent_citations)
+                current()
                 return {
                     "answer": answer if answer and safe_citations else "Not found in the readable sources.",
                     "citations": safe_citations,
                 }
+            calls = calls[: min(MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_CALLS_PER_QUESTION - total_calls)]
+            if not calls:
+                break
 
             for call in calls:
                 total_calls += 1
@@ -239,5 +274,6 @@ async def ask(
                             }
                 else:
                     raise ToolFailure("The answer service requested an unsupported tool.")
+    safe_citations = await check_citations(last_sent_citations)
     current()
-    return {"answer": "Not found in the readable sources.", "citations": list(citations.values())}
+    return {"answer": "Not found in the readable sources.", "citations": safe_citations}

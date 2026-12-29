@@ -34,18 +34,23 @@ _HTML = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 <form id="ask-form"><label>Ask <input id="question" maxlength="1000"></label><button>Ask</button></form>
 <p id="message" role="status"></p><div id="results"></div><section id="source"></section></section>
 </main><script src="/assets/app.js" defer></script></html>"""
-_JS = """const $=id=>document.getElementById(id);const headers={'Content-Type':'application/json'};let authEpoch=0;
+_JS = """const $=id=>document.getElementById(id);const headers={'Content-Type':'application/json'};let authEpoch=0;let sessionId=null;
+const sessionChannel='BroadcastChannel' in window?new BroadcastChannel('indexer-session'):null;
 function clearPage(){authEpoch++;$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='';$('query').value='';$('question').value=''}
-function signedOut(){clearPage();$('login').hidden=false;$('search').hidden=true;$('login-message').textContent='';$('token').value='';$('personal-key').value=''}
-async function api(path,data){const epoch=authEpoch;const r=await fetch(path,{method:'POST',headers,body:JSON.stringify(data),cache:'no-store'});let b={};try{b=await r.json()}catch{}if(epoch!==authEpoch)throw Error('Session changed');if(r.status===401)signedOut();if(!r.ok)throw Error(b.error||'Request failed');return b}
+function signedOut(){clearPage();sessionId=null;$('login').hidden=false;$('search').hidden=true;$('login-message').textContent='';$('token').value='';$('personal-key').value=''}
+function switchSession(next){if(next===sessionId)return;clearPage();sessionId=next||null;if(sessionId){$('login').hidden=true;$('search').hidden=false}else signedOut()}
+function announceSession(next){const message={id:next||null,at:Date.now()};if(sessionChannel)sessionChannel.postMessage(message);try{localStorage.setItem('indexer-session-change',JSON.stringify(message))}catch{}}
+function remoteSession(message){const next=message&&message.id||null;if(next===sessionId)return;signedOut();if(next)check()}
+if(sessionChannel)sessionChannel.onmessage=e=>remoteSession(e.data);window.addEventListener('storage',e=>{if(e.key==='indexer-session-change'&&e.newValue){try{remoteSession(JSON.parse(e.newValue))}catch{signedOut()}}});window.addEventListener('focus',()=>check());document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
+async function api(path,data){const epoch=authEpoch;const r=await fetch(path,{method:'POST',headers,body:JSON.stringify(data),cache:'no-store'});let b={};try{b=await r.json()}catch{}if(epoch!==authEpoch)throw Error('Session changed');const next=r.headers.get('X-Indexer-Session');if(path!=='/api/login'&&next&&sessionId&&next!==sessionId){switchSession(next);throw Error('Session changed')}if(r.status===401){signedOut();announceSession(null)}if(!r.ok)throw Error(b.error||'Request failed');return b}
 function text(tag,value){const n=document.createElement(tag);n.textContent=value||'';return n}
 function title(r){return r.title||r.thread_title||`${r.source||'Source'} ${r.kind||'item'}`}
-async function check(){try{const r=await fetch('/api/session',{cache:'no-store'});if(!r.ok)throw Error();$('login').hidden=true;$('search').hidden=false}catch{signedOut()}}
-document.addEventListener('DOMContentLoaded',()=>{check();$('login-form').onsubmit=async e=>{e.preventDefault();clearPage();try{await api('/api/login',{token:$('token').value,personal_key:$('personal-key').value||null});$('token').value='';$('personal-key').value='';$('login-message').textContent='Signed in';check()}catch(e){$('login-message').textContent=e.message}};
-$('sign-out').onclick=async()=>{signedOut();try{await api('/api/logout',{})}catch{}};
+async function check(){const epoch=authEpoch;try{const r=await fetch('/api/session',{cache:'no-store'});if(!r.ok)throw Error();const b=await r.json();if(epoch!==authEpoch)return;if(sessionId&&sessionId!==b.session_id)clearPage();sessionId=b.session_id;$('login').hidden=true;$('search').hidden=false}catch{if(epoch===authEpoch)signedOut()}}
+document.addEventListener('DOMContentLoaded',()=>{check();$('login-form').onsubmit=async e=>{e.preventDefault();clearPage();try{const b=await api('/api/login',{token:$('token').value,personal_key:$('personal-key').value||null});sessionId=b.session_id;announceSession(sessionId);$('token').value='';$('personal-key').value='';$('login-message').textContent='Signed in';check()}catch(e){$('login-message').textContent=e.message}};
+$('sign-out').onclick=async()=>{signedOut();announceSession(null);try{await api('/api/logout',{})}catch{}};
 $('search-form').onsubmit=async e=>{e.preventDefault();$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='Searching…';try{const b=await api('/api/search',{queries:[$('query').value]});$('message').textContent=b.message||`${b.results.length} results`;for(const r of b.results){const card=document.createElement('article');card.append(text('h2',title(r)),text('p',[r.author,r.created,r.source].filter(Boolean).join(' · ')),text('p',r.text));if(r.url){const a=text('a','Open source');a.href=r.url;a.rel='noreferrer';card.append(a)}const open=document.createElement('button');open.textContent='Open thread';open.onclick=async()=>{try{$('source').replaceChildren();let offset=1,d;do{d=await api('/api/read',{ref:r.ref,thread:true,offset,lines:400});for(const p of d.parts){const block=document.createElement('article');block.append(text('h3',title(p)),text('pre',p.text));$('source').append(block)}offset=d.next_offset||0}while(offset);$('source').scrollIntoView({block:'start'})}catch(err){$('message').textContent=err.message}};card.append(open);$('results').append(card)}}catch(err){$('message').textContent=err.message}};
-$('ask-form').onsubmit=async e=>{e.preventDefault();$('message').textContent='Asking…';try{const b=await api('/api/ask',{question:$('question').value});$('results').replaceChildren(text('p',b.answer));for(const c of b.citations){const p=document.createElement('p');p.append(text('span',`[${c.ref}] ${title(c)} `));if(c.author||c.created)p.append(text('span',[c.author,c.created].filter(Boolean).join(' · ')));if(c.url){const a=text('a','Open source');a.href=c.url;a.rel='noreferrer';p.append(a)}$('results').append(p)}}catch(err){$('message').textContent=err.message}finally{if($('message').textContent==='Asking…')$('message').textContent=''}}});"""
-_CSS = "body{font:16px system-ui,sans-serif;max-width:55rem;margin:2rem auto;padding:0 1rem;color:#17202a}label{display:block;margin:.8rem 0}input{font:inherit;max-width:100%;padding:.4rem}button{font:inherit;padding:.35rem .7rem}article{border-top:1px solid #bbb;padding:.5rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{display:inline-block;margin:.5rem}"
+$('ask-form').onsubmit=async e=>{e.preventDefault();$('source').replaceChildren();$('message').textContent='Asking…';try{const b=await api('/api/ask',{question:$('question').value});$('results').replaceChildren(text('p',b.answer));for(const [i,c] of b.citations.entries()){const p=document.createElement('p');p.append(text('span',`[${i+1}] ${title(c)} `));if(c.author||c.created)p.append(text('span',[c.author,c.created].filter(Boolean).join(' · ')));if(c.url){const a=text('a','Open source');a.href=c.url;a.rel='noreferrer';p.append(a)}$('results').append(p)}}catch(err){$('message').textContent=err.message}finally{if($('message').textContent==='Asking…')$('message').textContent=''}}});"""
+_CSS = "body{font:16px system-ui,sans-serif;max-width:55rem;margin:2rem auto;padding:0 1rem;color:#17202a}label{display:block;margin:.8rem 0}[hidden]{display:none!important}input{font:inherit;max-width:100%;padding:.4rem}button{font:inherit;padding:.35rem .7rem}article{border-top:1px solid #bbb;padding:.5rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{display:inline-block;margin:.5rem}"
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -97,14 +102,23 @@ async def _json_body(request: Request) -> object:
 
 class WebSessions:
     def __init__(self) -> None:
-        self._tokens: dict[str, tuple[str, str | None, str, float]] = {}
+        self._tokens: dict[str, tuple[str, str | None, str, float, str]] = {}
         self._lock = threading.Lock()
 
-    def create(self, token: str, personal_key: str | None, agent_id: str, expires_at: float) -> str:
+    def create(self, token: str, personal_key: str | None, agent_id: str, expires_at: float) -> tuple[str, str]:
         key = secrets.token_urlsafe(32)
+        public_id = secrets.token_urlsafe(12)
         with self._lock:
-            self._tokens[key] = (token, personal_key, agent_id, expires_at)
-        return key
+            self._tokens[key] = (token, personal_key, agent_id, expires_at, public_id)
+        return key, public_id
+
+    def public_id(self, key: str | None) -> str | None:
+        if not key:
+            return None
+        self.prune_expired()
+        with self._lock:
+            value = self._tokens.get(key)
+            return value[4] if value else None
 
     def token(self, key: str | None) -> str | None:
         if not key:
@@ -128,6 +142,14 @@ class WebSessions:
             expired = [key for key, entry in self._tokens.items() if entry[3] <= now]
             for key in expired:
                 self._tokens.pop(key, None)
+
+    def sweep(self, tokens: AgentTokens) -> None:
+        self.prune_expired()
+        with self._lock:
+            credentials = {entry[0] for entry in self._tokens.values()}
+        invalid = {token for token in credentials if tokens.verify(token) is None}
+        for token in invalid:
+            self.remove_token(token)
 
     def remove(self, key: str | None) -> None:
         if key:
@@ -158,18 +180,20 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
                f"http://[::1]:{config.port}"}
 
     def safe(request: Request, changing: bool = False) -> bool:
-        sessions.prune_expired()
+        sessions.sweep(tokens)
         host = request.headers.get("host", "").lower()
         origin = request.headers.get("origin")
         return host in allowed_hosts and (origin is None and not changing or origin in origins)
 
-    def headers(response: Response) -> Response:
+    def headers(response: Response, session_id: str | None = None) -> Response:
         response.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'self'; script-src 'self'; "
                                                         "connect-src 'self'; base-uri 'none'; form-action 'self'; "
                                                         "frame-ancestors 'none'; object-src 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store, private"
+        if session_id:
+            response.headers["X-Indexer-Session"] = session_id
         return response
 
     def session(request: Request) -> Session | None:
@@ -198,7 +222,10 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         if not safe(request):
             return headers(Response(status_code=421))
         who = session(request)
-        return headers(JSONResponse({"signed_in": True}) if who else JSONResponse({"error": "Sign in again."}, 401))
+        session_id = sessions.public_id(request.cookies.get("indexer_session")) if who else None
+        response = JSONResponse({"signed_in": True, "session_id": session_id}) if who else JSONResponse(
+            {"error": "Sign in again."}, 401)
+        return headers(response, session_id)
 
     async def login(request: Request) -> Response:
         if not safe(request, True):
@@ -219,20 +246,22 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         if personal is not None and (not config.web_allow_personal_key or not isinstance(personal, str)
                                      or len(personal) > 500):
             return headers(JSONResponse({"error": "Personal API keys are not enabled."}, 400))
-        key = sessions.create(token, personal, agent.id, agent.expires_at.timestamp())
-        response = JSONResponse({"signed_in": True})
+        key, session_id = sessions.create(token, personal, agent.id, agent.expires_at.timestamp())
+        response = JSONResponse({"signed_in": True, "session_id": session_id})
         response.set_cookie("indexer_session", key, httponly=True, samesite="strict", secure=public_parts.scheme == "https",
                             path="/", max_age=12 * 60 * 60)
-        return headers(response)
+        return headers(response, session_id)
 
     async def logout(request: Request) -> Response:
         if not safe(request, True):
             return headers(JSONResponse({"error": "Request refused."}, 403))
-        sessions.remove(request.cookies.get("indexer_session"))
+        key = request.cookies.get("indexer_session")
+        session_id = sessions.public_id(key)
+        sessions.remove(key)
         response = JSONResponse({"signed_in": False})
         response.delete_cookie("indexer_session", path="/", httponly=True, samesite="strict",
                               secure=public_parts.scheme == "https")
-        return headers(response)
+        return headers(response, session_id)
 
     async def invoke(request: Request, name: str, work: Callable[[Session], object]) -> Response:
         if not safe(request, True):
@@ -240,20 +269,21 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         who = session(request)
         if who is None:
             return headers(JSONResponse({"error": "Sign in again."}, 401))
+        session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:
             data = await _json_body(request)
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
             result = await anyio.to_thread.run_sync(lambda: runner.run(name, who, lambda current: work(current, data)))
-            return headers(JSONResponse(result))
+            return headers(JSONResponse(result), session_id)
         except _LargeBody:
-            return headers(JSONResponse({"error": "Request body is too large."}, 413))
+            return headers(JSONResponse({"error": "Request body is too large."}, 413), session_id)
         except _BadBody:
-            return headers(JSONResponse({"error": "Invalid request body."}, 400))
+            return headers(JSONResponse({"error": "Invalid request body."}, 400), session_id)
         except ToolFailure as error:
-            return headers(JSONResponse({"error": str(error)}, 400))
+            return headers(JSONResponse({"error": str(error)}, 400), session_id)
         except (ValueError, TypeError, KeyError):
-            return headers(JSONResponse({"error": "Invalid request."}, 400))
+            return headers(JSONResponse({"error": "Invalid request."}, 400), session_id)
 
     async def search(request: Request) -> Response:
         def run_search(who: Session, data: dict) -> object:
@@ -298,22 +328,23 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         who = session(request)
         if who is None:
             return headers(JSONResponse({"error": "Sign in again."}, 401))
+        session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:
             data = await _json_body(request)
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
             result = await runner.run_async("ask", who, lambda current: answer(current, data))
-            return headers(JSONResponse(result))
+            return headers(JSONResponse(result), session_id)
         except _SessionExpired:
-            return headers(JSONResponse({"error": "Sign in again."}, 401))
+            return headers(JSONResponse({"error": "Sign in again."}, 401), session_id)
         except _LargeBody:
-            return headers(JSONResponse({"error": "Request body is too large."}, 413))
+            return headers(JSONResponse({"error": "Request body is too large."}, 413), session_id)
         except _BadBody:
-            return headers(JSONResponse({"error": "Invalid request body."}, 400))
+            return headers(JSONResponse({"error": "Invalid request body."}, 400), session_id)
         except ToolFailure as error:
-            return headers(JSONResponse({"error": str(error)}, 400))
+            return headers(JSONResponse({"error": str(error)}, 400), session_id)
         except Exception:
-            return headers(JSONResponse({"error": "The server could not complete this call."}, 502))
+            return headers(JSONResponse({"error": "The server could not complete this call."}, 502), session_id)
 
     app.router.routes.extend([
         Route("/", page, methods=["GET"]),
