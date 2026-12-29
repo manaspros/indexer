@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import httpx
 import pytest
 from server_fakes import FakeSearcher, FakeStore, item
@@ -96,3 +98,52 @@ async def test_https_cookie_is_secure_and_llm_needs_admin_opt_in(web, tmp_path):
                                  "Cookie": f"indexer_session={cookie}"})
     assert ask.status_code == 400
     assert "administrator allows" in ask.json()["error"]
+
+
+@pytest.mark.anyio
+async def test_ask_uses_fake_provider_and_does_not_return_uncited_claims(tmp_path, monkeypatch):
+    import indexer.web as web_module
+
+    config = Config(tmp_path, server_id="fake-provider", web_enabled=True, web_send_company_text=True,
+                    web_llm_provider="openai-compatible", web_llm_base_url="https://fake.invalid/chat",
+                    web_llm_model="fake-model")
+    store = FakeStore({"slack:channel:payments": ["asha"]},
+                      [item("slack:msg:1", "slack:channel:payments", "retry storm")])
+    tokens = AgentTokens(config.db_path, config.server_id)
+    _, token = tokens.issue("asha", "web")
+    calls = []
+
+    class FakeResponse:
+        is_success = True
+
+        @staticmethod
+        def json():
+            return {"choices": [{"message": {"content": "Unsupported claim from fake provider."}}]}
+
+    class FakeClient:
+        timeout = None
+
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs["headers"]["Authorization"]))
+            return FakeResponse()
+
+    monkeypatch.setenv("INDEXER_LLM_API_KEY", "fake-company-key")
+    monkeypatch.setattr(web_module, "httpx", SimpleNamespace(AsyncClient=FakeClient,
+                                                              Timeout=httpx.Timeout))
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    response = await request((app, tokens), "POST", "/api/login", json={"token": token})
+    cookie = response.cookies.get("indexer_session")
+    result = await request((app, tokens), "POST", "/api/ask", json={"question": "When?"},
+                           cookies={"indexer_session": cookie})
+    assert result.status_code == 200
+    assert result.json() == {"answer": "Not found in the readable sources.", "citations": []}
+    assert calls == [(config.web_llm_base_url, "Bearer fake-company-key")]
