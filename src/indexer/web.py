@@ -37,7 +37,7 @@ _HTML = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 _JS = """const $=id=>document.getElementById(id);const headers={'Content-Type':'application/json'};let authEpoch=0;let sessionId=null;
 const sessionChannel='BroadcastChannel' in window?new BroadcastChannel('indexer-session'):null;
 function clearPage(){authEpoch++;$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='';$('query').value='';$('question').value=''}
-function signedOut(){clearPage();sessionId=null;$('login').hidden=false;$('search').hidden=true;$('login-message').textContent='';$('token').value='';$('personal-key').value=''}
+function signedOut(){if(sessionId){clearPage();$('login-message').textContent='';$('token').value='';$('personal-key').value=''}sessionId=null;$('login').hidden=false;$('search').hidden=true}
 function switchSession(next){if(next===sessionId)return;clearPage();sessionId=next||null;if(sessionId){$('login').hidden=true;$('search').hidden=false}else signedOut()}
 function announceSession(next){const message={id:next||null,at:Date.now()};if(sessionChannel)sessionChannel.postMessage(message);try{localStorage.setItem('indexer-session-change',JSON.stringify(message))}catch{}}
 function remoteSession(message){const next=message&&message.id||null;if(next===sessionId)return;signedOut();if(next)check()}
@@ -104,6 +104,7 @@ class WebSessions:
     def __init__(self) -> None:
         self._tokens: dict[str, tuple[str, str | None, str, float, str]] = {}
         self._lock = threading.Lock()
+        self._last_sweep = 0.0
 
     def create(self, token: str, personal_key: str | None, agent_id: str, expires_at: float) -> tuple[str, str]:
         key = secrets.token_urlsafe(32)
@@ -151,6 +152,14 @@ class WebSessions:
         for token in invalid:
             self.remove_token(token)
 
+    def sweep_if_due(self, tokens: AgentTokens, interval: float = 5.0) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_sweep < interval:
+                return
+            self._last_sweep = now
+        self.sweep(tokens)
+
     def remove(self, key: str | None) -> None:
         if key:
             with self._lock:
@@ -180,7 +189,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
                f"http://[::1]:{config.port}"}
 
     def safe(request: Request, changing: bool = False) -> bool:
-        sessions.sweep(tokens)
+        sessions.sweep_if_due(tokens)
         host = request.headers.get("host", "").lower()
         origin = request.headers.get("origin")
         return host in allowed_hosts and (origin is None and not changing or origin in origins)

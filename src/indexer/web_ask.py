@@ -106,9 +106,9 @@ async def ask(
         checked = []
         for ref, citation in source.items():
             try:
-                result = await run_tool(
-                    "read_source",
-                    lambda caller, source_ref=ref: tools.read_source(caller, source_ref, lines=1),
+                active = current()
+                result = await anyio.to_thread.run_sync(
+                    lambda caller=active, source_ref=ref: tools.read_source(caller, source_ref, lines=1)
                 )
             except ToolFailure:
                 return []

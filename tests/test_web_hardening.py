@@ -684,7 +684,7 @@ async def test_logout_removes_the_session_and_signout_clears_results(setup_web):
     assert (await request(app, "GET", "/api/session", cookie=cookie)).status_code == 401
     script = (await request(app, "GET", "/assets/app.js")).text
     assert "$('sign-out').onclick=async()=>{signedOut()" in script
-    assert "function signedOut(){clearPage()" in script
+    assert "function signedOut(){if(sessionId){clearPage()" in script
 
 
 @pytest.mark.anyio
@@ -716,3 +716,59 @@ async def test_citation_labels_use_human_metadata_without_raw_refs(setup_web):
     script = (await request(app, "GET", "/assets/app.js")).text
     assert "[${c.ref}]" not in script
     assert "${title(c)}" in script and "c.author" in script and "c.created" in script
+
+
+@pytest.mark.anyio
+async def test_focus_check_keeps_unsent_login_form_and_error(setup_web):
+    _, _, _, app = setup_web
+    script = (await request(app, "GET", "/assets/app.js")).text
+    assert "function signedOut(){if(sessionId){clearPage()" in script
+
+
+@pytest.mark.anyio
+async def test_citation_access_recheck_does_not_consume_rate_limit(setup_web, monkeypatch):
+    config, store, tokens, _ = setup_web
+    config.calls_per_minute = 2
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    _, token = tokens.issue("asha", "browser")
+    cookie = (await request(app, "POST", "/api/login", body={"token": token})).cookies.get("indexer_session")
+    search = {"choices": [{"message": {"tool_calls": [{"function": {
+        "name": "search_context", "arguments": '{"queries":["retry"]}'}}]}}]}
+    final = {"choices": [{"message": {"content": "The retry storm was caused by a timeout."}}]}
+    fake_provider(monkeypatch, [search, final])
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "why?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == "The retry storm was caused by a timeout."
+    assert response.json()["citations"]
+
+
+@pytest.mark.anyio
+async def test_unauthenticated_requests_do_not_sweep_all_sessions_each_time(setup_web, monkeypatch):
+    config, store, tokens, app = setup_web
+    for index in range(20):
+        _, token = tokens.issue("asha", f"worker-{index}")
+        response = await request(app, "POST", "/api/login", body={"token": token})
+        assert response.status_code == 200
+    calls = []
+    verify = tokens.verify
+
+    def counted(token):
+        calls.append(token)
+        return verify(token)
+
+    monkeypatch.setattr(tokens, "verify", counted)
+    calls.clear()
+    first = await request(app, "GET", "/")
+    second = await request(app, "GET", "/assets/app.css")
+    assert first.status_code == second.status_code == 200
+    assert len(calls) <= 20
+
+
+@pytest.mark.anyio
+async def test_cross_tab_session_notification_uses_both_channels(setup_web):
+    _, _, _, app = setup_web
+    script = (await request(app, "GET", "/assets/app.js")).text
+    assert "new BroadcastChannel('indexer-session')" in script
+    assert "sessionChannel.postMessage(message)" in script
+    assert "addEventListener('storage'" in script
+    assert "indexer-session-change" in script
