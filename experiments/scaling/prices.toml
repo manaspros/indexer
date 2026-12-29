@@ -1,0 +1,106 @@
+# Prices are from the sources named. Usage values are assumptions, marked "assumed": change them freely.
+# Not checked here against the price pages: these are a researcher's readings of them.
+
+[prices]        # US dollars
+disk_gb_month = { value = 0.08, source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EBS gp3", date = "2026-12-28" }
+backup_gb_month = { value = 0.023, source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: S3 Standard", date = "2026-12-28" }
+answer_short = { value = 0.008, source = "language model per answer with short results: a trial of only 10 questions", date = "2026-12-28" }
+answer_long = { value = 0.055, source = "language model per answer with long results: a trial of only 10 questions", date = "2026-12-28" }
+
+[usage]
+questions_per_person_day = { value = 5, source = "assumed: the middle case", date = "2026-12-28" }
+passages_per_person = { value = 3650, source = "assumed: a researcher's middle company over 24 months, about 10,500 items a person", date = "2026-12-28" }
+working_days_month = { value = 21, source = "assumed", date = "2026-12-28" }
+working_hours_day = { value = 8, source = "assumed", date = "2026-12-28" }
+searches_per_question = { value = 6, source = "assumed, from a researcher's model", date = "2026-12-28" }
+peak_factor = { value = 5, source = "assumed: busiest rate over the working-day average", date = "2026-12-28" }
+cpu_usable = { value = 0.6, source = "assumed: share of the cores a search service can keep busy", date = "2026-12-28" }
+os_memory_gb = { value = 4, source = "assumed: operating system and server beside the index", date = "2026-12-28" }
+disk_headroom = { value = 1.5, source = "assumed", date = "2026-12-28" }
+min_disk_gb = { value = 30, source = "assumed: smallest volume worth making", date = "2026-12-28" }
+standby_from_people = { value = 100, source = "assumed: a second machine, standing by, from this many people", date = "2026-12-28" }
+p95_limit_s = { value = 1.0, source = "the limit set for this comparison: 95th percentile at peak load on one machine", date = "2026-12-28" }
+reader_share_thousandth = { value = 0.6, source = "assumed: searches by readers who can open 0.1% of containers", date = "2026-12-28" }
+reader_share_tenth = { value = 0.3, source = "assumed: searches by readers who can open 10% of containers", date = "2026-12-28" }
+reader_share_all = { value = 0.1, source = "assumed: searches by readers who can open every container", date = "2026-12-28" }
+documents_changed_month = { value = 0.054, source = "assumed: 1.3 changes per document over 24 months, from a researcher's model", date = "2026-12-28" }
+
+[[machines]]
+name = "m8g.large"
+memory_gb = 8
+vcpus = 2    # assumed from the size name; not in the research file
+hour = 0.08976
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "m8g.xlarge"
+memory_gb = 16
+vcpus = 4    # assumed from the size name; not in the research file
+hour = 0.17952
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "m8g.2xlarge"
+memory_gb = 32
+vcpus = 8    # assumed from the size name; not in the research file
+hour = 0.35904
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.large"
+memory_gb = 16
+vcpus = 2    # assumed from the size name; not in the research file
+hour = 0.11782
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.xlarge"
+memory_gb = 32
+vcpus = 4    # assumed from the size name; not in the research file
+hour = 0.23564
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.2xlarge"
+memory_gb = 64
+vcpus = 8    # assumed from the size name; not in the research file
+hour = 0.47128
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.4xlarge"
+memory_gb = 128
+vcpus = 16    # assumed from the size name; not in the research file
+hour = 0.94256
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.8xlarge"
+memory_gb = 256
+vcpus = 32    # assumed from the size name; not in the research file
+hour = 1.88512
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.12xlarge"
+memory_gb = 384
+vcpus = 48    # assumed from the size name; not in the research file
+hour = 2.82768
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
+
+[[machines]]
+name = "r8g.16xlarge"
+memory_gb = 512
+vcpus = 64    # assumed from the size name; not in the research file
+hour = 3.77024
+source = "AWS us-east-1 price lists, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/ (published 2026-12-10..24), collected by a researcher: EC2 on demand"
+date = "2026-12-28"
