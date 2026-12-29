@@ -106,6 +106,33 @@ class RateLimit:
             return 0
 
 
+class ContextRunner:
+    """Shared access, rate limit and error handling for MCP and browser calls."""
+
+    def __init__(self, config: Config) -> None:
+        self.limit = RateLimit(config.calls_per_minute)
+
+    def run(self, name: str, caller: Session | None, work: Callable[[Session], T]) -> T:
+        started = time.monotonic()
+        if caller is None:
+            raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
+                              "the server for a new one.")
+        if wait := self.limit.wait(caller.agent_id):
+            raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
+        outcome = "ok"
+        try:
+            return work(caller)
+        except ToolFailure:
+            outcome = "refused"
+            raise
+        except Exception as error:
+            outcome = type(error).__name__
+            raise ToolFailure("The server could not complete this call. Try again.") from None
+        finally:
+            log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
+                     caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
+
+
 def token_session(tokens: AgentTokens, token: Callable[[], str | None],
                   only: frozenset[str] | None = None) -> SessionSource:
     """Who the current token belongs to, looked up afresh each time. `only` limits the session's sources."""
@@ -123,33 +150,17 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
                  **mcp_options: Any) -> MCPServer:
     tools = ContextTools(store, searcher, show_text=show_text, glossary=glossary,
                          long_passages=config.long_passages, short_passage_chars=config.short_passage_chars)
-    limit = RateLimit(config.calls_per_minute)
+    runner = ContextRunner(config)
     server = MCPServer("indexer", title="Company context", instructions=INSTRUCTIONS, log_level=None,
                        **mcp_options)
     read_only = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
                                 open_world_hint=False)
 
     def run(name: str, work: Callable[[Session], T]) -> T:
-        started = time.monotonic()
-        caller = session()
-        if caller is None:
-            raise ToolError("This agent's token is missing, expired or revoked. Ask the person who runs the "
-                            "server for a new one.")
-        if wait := limit.wait(caller.agent_id):
-            raise ToolError(f"Too many calls. Try again in {wait} seconds.")
-        outcome = "ok"
         try:
-            return work(caller)
+            return runner.run(name, session(), work)
         except ToolFailure as failure:
-            outcome = "refused"
             raise ToolError(str(failure)) from None
-        except Exception as error:
-            # The message could hold source text, so only its type leaves this function.
-            outcome = type(error).__name__
-            raise ToolError("The server could not complete this call. Try again.") from None
-        finally:
-            log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id, caller.caller.person_id,
-                     outcome, (time.monotonic() - started) * 1000)
 
     @server.tool(description=SEARCH, annotations=read_only)
     def search_context(
@@ -228,8 +239,15 @@ def http_app(config: Config, store: Store, searcher: Searcher, tokens: AgentToke
                           glossary=glossary, token_verifier=_Verifier(tokens), auth=auth)
     netloc = urlsplit(public).netloc
     local = [f"{host}:{config.port}" for host in ("127.0.0.1", "localhost", "[::1]")]
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         stateless_http=True, json_response=True, host=config.host,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[netloc, *local],
             allowed_origins=[public, *(f"http://{host}" for host in local)]))
+    if config.web_enabled:
+        from .web import add_web_routes
+        add_web_routes(app, config, tokens, ContextTools(
+            store, searcher, show_text=show_text, glossary=glossary,
+            long_passages=config.long_passages, short_passage_chars=config.short_passage_chars),
+            ContextRunner(config), public)
+    return app

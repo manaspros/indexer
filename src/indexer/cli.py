@@ -472,6 +472,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     from .server import token_session
     config = Config.load(args.home)
+    if args.web:
+        config.web_enabled = True
     if args.host:
         config.host = args.host
     if args.port:
@@ -696,6 +698,7 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     serve.add_argument("--no-sync", action="store_true", help="another process keeps the index up to date")
+    serve.add_argument("--web", action="store_true", help="also serve the browser search page")
 
     add("demo", cmd_demo, "Show two people getting different answers, with invented data and no accounts")
 

@@ -153,6 +153,7 @@ The last command prints what to paste into your MCP client. `--private` lets the
 | [Getting started](docs/setup/getting-started.md) | All steps, with the checks after each one |
 | [GitHub](docs/setup/github.md), [Linear](docs/setup/linear.md), [Slack](docs/setup/slack.md) | Making the token, and what is copied. Slack has open questions about its terms |
 | [Share it with a team](docs/setup/team.md) | One server for several people |
+| [Search in a browser](docs/setup/web.md) | Optional browser page for people |
 | [Commands](docs/commands.md), [settings](docs/setup/settings.md) | Reference |
 
 ## Compared with

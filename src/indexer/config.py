@@ -54,6 +54,13 @@ class Config:
     port: int = 8765
     public_url: str = ""                        # required when host is not this machine
     extra_tools: bool = False                   # get_entity and get_history
+    web_enabled: bool = False
+    web_allow_personal_key: bool = False
+    web_send_company_text: bool = False
+    web_llm_provider: str = ""
+    web_llm_base_url: str = ""
+    web_llm_key_env: str = "INDEXER_LLM_API_KEY"
+    web_llm_model: str = ""
     calls_per_minute: int = 120                 # per agent
     content_minutes: int = 5
     access_minutes: int = 15
@@ -155,6 +162,16 @@ class Config:
                                   "See `indexer containers`.")
         if self.public_url and not re.fullmatch(r"https?://[^/\s]+", self.public_url):
             raise ConfigError("public_url must look like https://context.example.com, with no path")
+        if self.web_llm_provider not in ("", "anthropic", "openai-compatible"):
+            raise ConfigError("web_llm_provider must be anthropic or openai-compatible")
+        if self.web_llm_provider and not self.web_llm_base_url:
+            raise ConfigError("web_llm_base_url is required when Ask is enabled")
+        if self.web_llm_provider and not self.web_llm_model:
+            raise ConfigError("web_llm_model is required when Ask is enabled")
+        if self.web_llm_base_url and urlsplit(self.web_llm_base_url).scheme not in ("http", "https"):
+            raise ConfigError("web_llm_base_url must use http or https")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.web_llm_key_env):
+            raise ConfigError("web_llm_key_env must be an environment variable name")
         api = urlsplit(self.github_api)
         if api.scheme != "https" and api.hostname not in LOOPBACK:
             raise ConfigError("github_api must start with https://, because the token is sent to it")
