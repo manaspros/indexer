@@ -92,10 +92,10 @@ async def test_https_cookie_is_secure_and_llm_needs_admin_opt_in(web, tmp_path):
     login = await request(secure_web, "POST", "/api/login", json={"token": tokens.issue("asha", "a")[1]},
                           headers={"Host": "context.example", "Origin": "https://context.example"})
     assert "secure" in login.headers["set-cookie"].lower()
-    cookie = login.cookies.get("indexer_session")
+    cookie = login.cookies.get("__Host-indexer_session")
     ask = await request(secure_web, "POST", "/api/ask", json={"question": "what happened?"},
                         headers={"Host": "context.example", "Origin": "https://context.example",
-                                 "Cookie": f"indexer_session={cookie}"})
+                                 "Cookie": f"__Host-indexer_session={cookie}"})
     assert ask.status_code == 400
     assert "administrator allows" in ask.json()["error"]
 

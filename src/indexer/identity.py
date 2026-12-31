@@ -88,6 +88,27 @@ def person_for_email(db: sqlite3.Connection, email: str) -> str | None:
     return people.pop() if len(people) == 1 else None
 
 
+def person_to_sign_in(db: sqlite3.Connection, email: str, seen_since: float) -> str | None:
+    """Like person_for_email, for someone who only shows that the address is theirs today.
+
+    A token is given to a person by hand. An address can pass to somebody else, so here an account of a
+    source, listed by it since `seen_since`, must still hold it: a person added by hand, or a record the
+    source has not confirmed lately, is not enough. Nor is an address that a deactivated or second account
+    has held.
+    """
+    normal = _normal(email)
+    if _unsafe(db, normal):
+        return None
+    person = person_for_email(db, email)
+    seen = db.execute(
+        "SELECT pp.person_id, p.email FROM email_holders h JOIN principals p ON p.id = h.principal_id"
+        " JOIN person_principals pp ON pp.principal_id = p.id"
+        " WHERE h.email = ? AND p.active AND p.email_verified AND p.source != ? AND p.observed_at >= ?",
+        (normal, LOCAL_SOURCE, seen_since),
+    )
+    return person if any(owner == person and _normal(held) == normal for owner, held in seen) else None
+
+
 def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
     """The person with this email, or a new one. The administrator vouches for the email.
 
