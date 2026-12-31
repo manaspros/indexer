@@ -355,6 +355,11 @@ class SqliteStore:
         with self._snapshot() as db:
             return identity.person_for_email(db, email)
 
+    def email_in_doubt(self, email: str) -> bool:
+        """Whether the address may have changed hands, going by what the sources show or showed."""
+        with self._snapshot() as db:
+            return identity.email_in_doubt(db, email)
+
     def person_of(self, principal_id: str) -> str | None:
         with self._snapshot() as db:
             return identity.person_of(db, principal_id)

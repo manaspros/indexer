@@ -88,6 +88,11 @@ def person_for_email(db: sqlite3.Connection, email: str) -> str | None:
     return people.pop() if len(people) == 1 else None
 
 
+def email_in_doubt(db: sqlite3.Connection, email: str) -> bool:
+    """A deactivated or second account of one source has held it, so it may be someone else's by now."""
+    return _unsafe(db, _normal(email))
+
+
 def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
     """The person with this email, or a new one. The administrator vouches for the email.
 

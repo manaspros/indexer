@@ -4,29 +4,37 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import anyio
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from .auth import AgentTokens
 from .config import Config
+from .models import Caller, Grant
 from .server import ContextRunner, Session, token_session
 from .tools import ContextTools, ToolFailure, for_display
 from .web_ask import SessionExpired as _SessionExpired
 from .web_ask import ask as _ask
+from .web_oidc import ATTEMPT_SECONDS, Oidc, Refused
+from .web_oidc import PATH as CALLBACK_PATH
+
+log = logging.getLogger("indexer.web")
+SESSION_SECONDS = 12 * 60 * 60
 
 _HTML = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Company context</title><link rel="stylesheet" href="/assets/app.css"><main>
 <h1>Company context</h1><p>Search sources you can open. Source text is shown as plain text.</p>
-<section id="login"><form id="login-form"><label>Indexer token <input id="token" type="password" autocomplete="off"></label>
+<section id="login"><!--company--><form id="login-form"><label>Indexer token <input id="token" type="password" autocomplete="off"></label>
 <label id="personal-key-row" hidden>Personal API key (optional) <input id="personal-key" type="password" autocomplete="off"></label>
 <button id="sign-in">Sign in</button><p id="login-message" role="status"></p></form></section>
 <section id="search" hidden><button id="sign-out">Sign out</button><form id="search-form">
@@ -34,6 +42,10 @@ _HTML = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 <form id="ask-form"><label>Ask <input id="question" maxlength="1000"></label><button>Ask</button></form>
 <p id="message" role="status"></p><div id="results"></div><section id="source"></section></section>
 </main><script src="/assets/app.js" defer></script></html>"""
+_COMPANY = '<p><a href="/auth/start">Sign in with your company account</a></p>'
+_FAILED = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>Company context</title>'
+           '<link rel="stylesheet" href="/assets/app.css"><main><h1>Sign-in failed</h1>'
+           '<p>Ask the person who runs this server if it keeps failing.</p><p><a href="/">Back</a></p></main></html>')
 _JS = """const $=id=>document.getElementById(id);const headers={'Content-Type':'application/json'};let authEpoch=0;let sessionId=null;
 const sessionChannel='BroadcastChannel' in window?new BroadcastChannel('indexer-session'):null;
 function clearPage(){authEpoch++;$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='';$('query').value='';$('question').value=''}
@@ -110,13 +122,20 @@ async def _json_body(request: Request) -> object:
     return value
 
 
+@dataclass(frozen=True)
+class SignedIn:
+    """Who company sign-in vouched for. Checked against the store again on every request."""
+    email: str
+    person_id: str
+
+
 class WebSessions:
     def __init__(self) -> None:
-        self._tokens: dict[str, tuple[str, str | None, str, float, str]] = {}
+        self._tokens: dict[str, tuple[str | SignedIn, str | None, str, float, str]] = {}
         self._lock = threading.Lock()
         self._last_sweep = 0.0
 
-    def create(self, token: str, personal_key: str | None, agent_id: str, expires_at: float) -> tuple[str, str]:
+    def create(self, token: str | SignedIn, personal_key: str | None, agent_id: str, expires_at: float) -> tuple[str, str]:
         key = secrets.token_urlsafe(32)
         public_id = secrets.token_urlsafe(12)
         with self._lock:
@@ -137,7 +156,15 @@ class WebSessions:
         self.prune_expired()
         with self._lock:
             value = self._tokens.get(key)
-            return value[0] if value else None
+            return value[0] if value and isinstance(value[0], str) else None
+
+    def signed_in(self, key: str | None) -> SignedIn | None:
+        if not key:
+            return None
+        self.prune_expired()
+        with self._lock:
+            value = self._tokens.get(key)
+            return value[0] if value and isinstance(value[0], SignedIn) else None
 
     def personal_key(self, key: str | None) -> str | None:
         if not key:
@@ -157,7 +184,7 @@ class WebSessions:
     def sweep(self, tokens: AgentTokens) -> None:
         self.prune_expired()
         with self._lock:
-            credentials = {entry[0] for entry in self._tokens.values()}
+            credentials = {entry[0] for entry in self._tokens.values() if isinstance(entry[0], str)}
         invalid = {token for token in credentials if tokens.verify(token) is None}
         for token in invalid:
             self.remove_token(token)
@@ -191,6 +218,7 @@ class WebSessions:
 def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools,
                    runner: ContextRunner, public: str) -> None:
     sessions = WebSessions()
+    oidc = Oidc(config, public) if config.web_oidc_issuer else None
     tokens.on_revoke(sessions.remove_agent)
     public_parts = urlsplit(public)
     allowed_hosts = {public_parts.netloc.lower(), f"127.0.0.1:{config.port}",
@@ -215,8 +243,19 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             response.headers["X-Indexer-Session"] = session_id
         return response
 
+    def person_signing_in(email: str) -> str | None:
+        """The one person with this verified email, unless it may have passed on to someone else."""
+        # A token was given to a person by hand. An email has to still be theirs, so be stricter here.
+        return None if tools.store.email_in_doubt(email) else tools.store.person_for_email(email)
+
     def session(request: Request) -> Session | None:
         key = request.cookies.get("indexer_session")
+        if who := sessions.signed_in(key):
+            if person_signing_in(who.email) != who.person_id:
+                sessions.remove(key)
+                return None
+            return Session(f"sso:{who.person_id}",
+                           Caller(who.person_id, Grant(private=config.web_oidc_private)))
         raw = sessions.token(key)
         if raw and tokens.verify(raw) is None:
             sessions.remove_token(raw)
@@ -227,6 +266,10 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         if not safe(request):
             return headers(Response(status_code=421))
         html = _HTML
+        if oidc:
+            html = html.replace("<!--company-->", _COMPANY)
+        if not config.web_token_sign_in:
+            html = html.replace('<form id="login-form">', '<form id="login-form" hidden>')
         if config.web_allow_personal_key:
             html = html.replace('id="personal-key-row" hidden', 'id="personal-key-row"')
         return headers(HTMLResponse(html))
@@ -249,6 +292,9 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
     async def login(request: Request) -> Response:
         if not safe(request, True):
             return headers(JSONResponse({"error": "Request refused."}, 403))
+        if not config.web_token_sign_in:
+            runner.audit.refused("sign_in")
+            return headers(JSONResponse({"error": "Token sign-in is turned off."}, 403))
         try:
             data = await _json_body(request)
             token = data.get("token") if isinstance(data, dict) else None
@@ -268,9 +314,58 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Personal API keys are not enabled."}, 400))
         key, session_id = sessions.create(token, personal, agent.id, agent.expires_at.timestamp())
         response = JSONResponse({"signed_in": True, "session_id": session_id})
-        response.set_cookie("indexer_session", key, httponly=True, samesite="strict", secure=public_parts.scheme == "https",
-                            path="/", max_age=12 * 60 * 60)
+        set_session(response, key)
         return headers(response, session_id)
+
+    def set_session(response: Response, key: str) -> None:
+        response.set_cookie("indexer_session", key, httponly=True, samesite="strict", secure=public_parts.scheme == "https",
+                            path="/", max_age=SESSION_SECONDS)
+
+    def refused_sign_in(why: str) -> Response:
+        log.warning("company sign-in refused: %s", why)
+        runner.audit.refused("sign_in")
+        return HTMLResponse(_FAILED, 403)
+
+    async def start_sign_in(request: Request) -> Response:
+        if not safe(request):
+            return headers(Response(status_code=421))
+        # The provider sends the browser back to the public address, so the cookie has to be set there.
+        if request.headers["host"].lower() != public_parts.netloc.lower():
+            return headers(RedirectResponse(public + "/auth/start", 303))
+        try:
+            url, binding = await oidc.start()
+        except Refused as why:
+            return headers(refused_sign_in(str(why)))
+        response = RedirectResponse(url, 303)
+        # Lax, not Strict: the way back from the provider is a navigation from another site.
+        response.set_cookie("indexer_oidc", binding, httponly=True, samesite="lax",
+                            secure=public_parts.scheme == "https", path=CALLBACK_PATH, max_age=ATTEMPT_SECONDS)
+        return headers(response)
+
+    async def finish_sign_in(request: Request) -> Response:
+        if not safe(request):
+            return headers(Response(status_code=421))
+        query = request.query_params
+        try:
+            if len(query.multi_items()) != len(query):
+                raise Refused("a parameter is repeated")
+            email = await oidc.finish(request.cookies.get("indexer_oidc"), query)
+            person = await anyio.to_thread.run_sync(person_signing_in, email)
+            if person is None:
+                raise Refused("no single person has this email")
+        except Refused as why:
+            response = refused_sign_in(str(why))
+        except Exception as error:
+            response = refused_sign_in(type(error).__name__)    # its message could quote the request
+        else:
+            sessions.remove(request.cookies.get("indexer_session"))
+            key, _ = sessions.create(SignedIn(email, person), None, f"sso:{person}", time.time() + SESSION_SECONDS)
+            runner.audit.record("sign_in", None, person, None, None, "ok")
+            response = RedirectResponse("/", 303)
+            set_session(response, key)
+        response.delete_cookie("indexer_oidc", path=CALLBACK_PATH, httponly=True, samesite="lax",
+                              secure=public_parts.scheme == "https")
+        return headers(response)
 
     async def logout(request: Request) -> Response:
         if not safe(request, True):
@@ -379,3 +474,8 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
         Route("/api/read", read, methods=["POST"]),
         Route("/api/ask", ask, methods=["POST"]),
     ])
+    if oidc:
+        app.router.routes.extend([
+            Route("/auth/start", start_sign_in, methods=["GET"]),
+            Route(CALLBACK_PATH, finish_sign_in, methods=["GET"]),
+        ])
