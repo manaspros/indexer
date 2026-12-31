@@ -22,6 +22,9 @@ Settings are in `config.toml` in the home folder (`~/.indexer`, or `INDEXER_HOME
 | `github_include` | `[]` | Owners or `owner/repo` to index. Empty means all the token sees |
 | `github_api` | `"https://api.github.com"` | Another address for the GitHub API, such as a fake one for testing. For GitHub Enterprise Server give `https://HOST/api/v3`; GraphQL is then asked at `https://HOST/api/graphql`. Never tried on a live server |
 | `slack_direct_messages` | `false` | Index direct messages too |
+| `audit_log` | `true` | Record who searched and read what. See [below](#audit-log) |
+| `audit_days` | `90` | Audit records older than this are deleted. At least 1 |
+| `audit_queries` | `true` | Keep the text of queries and questions in the audit log |
 | `server_id` | random | Ties agent tokens to this server. Changing it cancels every token |
 | `[sources]` | | Which sources are connected |
 
@@ -44,6 +47,16 @@ It needs an Intel GPU to be usable. Measured on a Core Ultra 9 185H laptop that 
 | CPU | 30 | About 50 s, so leave it off |
 
 Without a GPU it falls back to the CPU, and `indexer doctor` says so. It handles one search at a time, so people searching at once wait for each other. If the model is missing or fails, search goes on without it and lists `reranker` under `degraded`. It finds better results in our tests ([numbers](../benchmarks/README.md#reranker)), but whether agents then answer better is not measured yet. That is why it is off by default.
+
+## Audit log
+
+Records are in `audit.db` in the home folder, readable only by you. Read them with [`indexer audit`](../commands.md#audit-log).
+
+- **Never kept:** source text, answers, Indexer tokens and API keys. A key pasted into a query is blanked if it looks like one of ours, GitHub's, Linear's, Slack's, Google's (`AIza`), Groq's (`gsk_`) or an `sk-` key. Other kinds are not recognised.
+- **Kept:** what was asked. A query can itself quote private text, and Ask's model writes its own queries from what it has read. `audit_queries = false` leaves out queries, exact terms and questions, and keeps a ref asked for only if the call returned that ref.
+- **If a record can't be written** (a full disk, say), the call is still answered and an error is logged. Check the server's log if the audit must be complete.
+- **Refusals** are limited, so that they can't fill the disk. Refused sign-ins are recorded at most 60 times a minute, other calls without a valid token at most 60 times a minute, and calls over the rate limit at most 60 times a minute for each agent. A request from the browser page with no session cookie, or one rejected as malformed, is not recorded.
+- **Retention:** old records are deleted when the next one is written or the log is read. `audit_log = false` stops recording and keeps what is there; delete `audit.db` to remove it. `indexer disconnect` doesn't touch it.
 
 **Approved terms.** Put company terms your team has reviewed in `terms.json` in the same folder. `read_source`, `get_entity` and `get_history` then accept a term as a name for the items it links to that the caller can read. Restart the server after changing the file.
 

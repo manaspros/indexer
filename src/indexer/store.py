@@ -355,6 +355,11 @@ class SqliteStore:
         with self._snapshot() as db:
             return identity.person_for_email(db, email)
 
+    def person_to_sign_in(self, email: str) -> str | None:
+        """The person a sign-in by this email is, or None. Stricter than person_for_email: see identity."""
+        with self._snapshot() as db:
+            return identity.person_to_sign_in(db, email, self._oldest_allowed()["members"])
+
     def person_of(self, principal_id: str) -> str | None:
         with self._snapshot() as db:
             return identity.person_of(db, principal_id)

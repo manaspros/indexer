@@ -62,6 +62,12 @@ class Config:
     web_llm_base_url: str = ""
     web_llm_key_env: str = "INDEXER_LLM_API_KEY"
     web_llm_model: str = ""
+    web_token_sign_in: bool = True              # sign in to the browser page by pasting an agent token
+    web_oidc_issuer: str = ""                   # company sign-in: on when these three are set
+    web_oidc_client_id: str = ""
+    web_oidc_secret_env: str = ""               # the environment variable holding the client secret
+    web_oidc_domains: frozenset[str] = frozenset()  # email domains that may sign in; empty means any
+    web_oidc_private: bool = False              # let signed-in people search their private containers
     calls_per_minute: int = 120                 # per agent
     content_minutes: int = 5
     access_minutes: int = 15
@@ -77,6 +83,9 @@ class Config:
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
     github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
+    audit_log: bool = True                      # who searched and read what, see audit.py
+    audit_days: int = 90                        # records older than this are deleted
+    audit_queries: bool = True                  # false leaves out the text of queries and questions
     sources: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -144,7 +153,8 @@ class Config:
 
     def _validate(self) -> None:
         for name in ("port", "calls_per_minute", "content_minutes", "access_minutes",
-                     "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth"):
+                     "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth",
+                     "audit_days"):
             if getattr(self, name) < 1:
                 raise ConfigError(f"{name} must be at least 1")
         if self.long_passages < 0:
@@ -183,11 +193,33 @@ class Config:
                 raise ConfigError("web_llm_base_url must use https except for a loopback host")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.web_llm_key_env):
             raise ConfigError("web_llm_key_env must be an environment variable name")
+        self._validate_sign_in()
         api = urlsplit(self.github_api)
         if api.scheme != "https" and api.hostname not in LOOPBACK:
             raise ConfigError("github_api must start with https://, because the token is sent to it")
         if unknown := sorted(set(self.sources) - set(SOURCES)):
             raise ConfigError(f"Unknown sources: {', '.join(unknown)}")
+
+    def _validate_sign_in(self) -> None:
+        given = [self.web_oidc_issuer, self.web_oidc_client_id, self.web_oidc_secret_env]
+        if not any(given):
+            if not self.web_token_sign_in:
+                raise ConfigError("web_token_sign_in = false needs company sign-in, or nobody can sign in")
+            return
+        if not all(given):
+            raise ConfigError("Company sign-in needs web_oidc_issuer, web_oidc_client_id and "
+                              "web_oidc_secret_env together")
+        issuer = self.web_oidc_issuer
+        if not safe_web_address(issuer) or "?" in issuer:
+            raise ConfigError("web_oidc_issuer must be an https address with no query")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.web_oidc_secret_env):
+            raise ConfigError("web_oidc_secret_env must be an environment variable name, not the secret")
+        for domain in sorted(self.web_oidc_domains):
+            if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", domain):
+                raise ConfigError(f"web_oidc_domains: {domain} is not a domain such as example.com")
+        if urlsplit(issuer).hostname == "accounts.google.com" and not self.web_oidc_domains:
+            raise ConfigError("With Google, set web_oidc_domains to your Workspace domains: "
+                              "otherwise any Google account could try to sign in")
 
     def save(self) -> None:
         self._validate()
@@ -234,6 +266,18 @@ class Config:
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         restrict(path)
         path.write_text(value, "utf-8")
+
+
+def safe_web_address(url: str) -> bool:
+    """https, or plain http to this machine only. No user name, password or fragment."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    plain = parts.scheme == "http" and parts.hostname in LOOPBACK
+    return ((parts.scheme == "https" or plain) and bool(parts.hostname) and "@" not in parts.netloc
+            and "#" not in url and url.isascii() and url.isprintable() and " " not in url)
 
 
 def _checked(name: str, value: object, default: object) -> object:

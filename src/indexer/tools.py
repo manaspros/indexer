@@ -213,9 +213,9 @@ _EMOJI_STYLE = re.compile(r"(?<=.)\ufe0f", re.DOTALL)
 _ODD_EMOJI = frozenset("\u203c\u2049\u2194\u25fb\u25fc\u25fd\u25fe\u3030")
 # Characters drawn as nothing or as a blank, outside the control and format categories.
 _BLANK = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0")
-_ACTIVE_TAG = re.compile(
-    r"<(?=/?(?:img|script|iframe|object|embed|video|audio|source|svg|link|style|meta|base|form|input)\b)",
-    re.IGNORECASE)
+_TAGS = r"(?=/?(?:img|script|iframe|object|embed|video|audio|source|svg|link|style|meta|base|form|input)\b)"
+_ACTIVE_TAG = re.compile("<" + _TAGS, re.IGNORECASE)
+_STOPPED_TAG = re.compile("&lt;" + _TAGS, re.IGNORECASE)
 _CHANNEL_REF = re.compile(r"<#[A-Z0-9]*(?:\|[^>\n]*)?>?")
 HIDDEN_CHANNEL = "#unknown-channel"
 
@@ -226,6 +226,11 @@ def clean(text: str) -> str:
     if unseen := {c for c in set(text) if _hidden(c)}:
         text = _without(text, unseen)
     return _ACTIVE_TAG.sub("&lt;", text.replace("![", "[image: "))
+
+
+def for_display(text: str) -> str:
+    """Undo `clean`'s escaping of markup, only for a page that shows the result as plain text."""
+    return _STOPPED_TAG.sub("<", text)
 
 
 def _without(text: str, unseen: set[str]) -> str:
