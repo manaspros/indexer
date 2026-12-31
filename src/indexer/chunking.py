@@ -38,7 +38,9 @@ class Piece(NamedTuple):
 
 def chunk_item(item: Item, container_name: str, thread_root: Item | None = None) -> list[Piece]:
     """`thread_root` is ignored unless it is in the item's own container: its readers may differ."""
-    body = item.body.translate(_OWN_MARKS)
+    # translate() looks up every character, so only a body that holds a mark pays for it.
+    marked = _REF_START in item.body or _REF_REST in item.body
+    body = item.body.translate(_OWN_MARKS) if marked else item.body
     text = item.body
     if item.source == "slack":
         body = _CHANNEL_REF.sub(lambda m: _REF_START + _REF_REST * (len(m[0]) - 1), body)

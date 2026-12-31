@@ -27,7 +27,7 @@ from itertools import chain, groupby, pairwise, repeat
 import numpy as np
 
 from .models import Chunk, Filters, Hit, Hits, Scope
-from .sql import joined, rows_at_once
+from .sql import joined
 
 MAX_SEGMENT = 65_536        # documents; a posting stores its document number in 16 bits
 PARTITION_BITS = 5          # 32 segments to a partition
@@ -556,15 +556,21 @@ class _ScopeView:
 
     def __init__(self, db: sqlite3.Connection, scope: Scope) -> None:
         self.db = db
-        rows = sorted(rows_at_once(db, "segment, source, docs, live, tokens", "FROM lexical_segments "
-                                   f"WHERE container {_IN}", (json.dumps(list(scope.containers)),)))
-        self.sources = [row[1] for row in rows]
-        self.sizes = np.array([row[2] for row in rows], np.int64)
-        self.live = sum(row[3] for row in rows)
-        self.tokens = sum(row[4] for row in rows)
+        # A column at a time: a list per segment would be built while holding the interpreter lock.
+        segments, sources, sizes, live, tokens = db.execute(
+            "SELECT json_group_array(segment), json_group_array(source), json_group_array(docs), "
+            f"total(live), total(tokens) FROM lexical_segments WHERE container {_IN}",
+            (json.dumps(list(scope.containers)),)).fetchone()
+        segments = np.array(json.loads(segments), np.int64)
+        order = np.argsort(segments)        # segment numbers are unique
+        self.segments = segments[order]
+        sources = json.loads(sources)
+        self.sources = [sources[i] for i in order.tolist()]
+        self.sizes = np.array(json.loads(sizes), np.int64)[order]
+        self.live = int(live)
+        self.tokens = int(tokens)
         self.docs = int(self.sizes.sum())
         self.starts = np.cumsum(self.sizes) - self.sizes
-        self.segments = np.array([row[0] for row in rows], np.int64)
         self.lengths = np.full(self.docs, DEAD, np.int32)
         self.matched: list[int] = []
 

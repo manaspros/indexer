@@ -2,6 +2,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -54,6 +55,9 @@ class FakeStore:
         db.executemany("INSERT INTO chunks VALUES (?,?,?)", [(i, r[0], r[1]) for i, r in self.rows.items()])
         self.connections.append(db)
         return db
+
+    def snapshot(self):
+        return closing(self.read())
 
     def chunks(self, scope, ids):
         return {i: Chunk(i, *self.rows[i][:2], i, 0, f"title {self.rows[i][0]}", self.rows[i][2])

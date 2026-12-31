@@ -85,3 +85,51 @@ def test_visible_text_is_not_checked_character_by_character(monkeypatch):
     text = "Déploiement terminé 👍\n" * 1000
     assert clean(text) == text
     assert len(checked) <= len(set(text))
+
+
+def test_a_later_search_reuses_the_connection_and_still_sees_what_changed(tmp_path, monkeypatch):
+    """Opening a connection maps the file again, which costs more than much of a search."""
+    readers = Acl("restricted", frozenset({"slack:user:1"}), NOW)
+    box = Container("slack:channel:1", "slack", "channel", "c", readers)
+    hers = Principal("slack:user:1", "slack", "user", "Asha")
+
+    def message(n):
+        return Item(f"slack:msg:{n}", "slack", box.id, "message", "", "retry", NOW, NOW, author_id=hers.id)
+
+    with SqliteStore(tmp_path / "s.db", [ScopedBM25()]) as store:
+        store.apply(SyncBatch("slack", NOW, containers=[box], items=[message(1)], principals=[hers]))
+        tools = ContextTools(store, SearchPipeline(store, ScopedBM25()))
+        who = Session("agent", Caller(store.person_of(hers.id), Grant(private=True)))
+
+        def found():
+            return len(tools.search_context(who, ["retry"])["results"])
+
+        assert found() == 1
+        opened, connect = [], sqlite3.connect
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a) or connect(*a, **k))
+        store.apply(SyncBatch("slack", NOW, items=[message(2)]))
+        assert found() == 2
+        shut = Container(box.id, "slack", "channel", "c", Acl("restricted", frozenset(), datetime.now(UTC)))
+        store.apply(SyncBatch("slack", datetime.now(UTC), containers=[shut]))
+        assert found() == 0
+        assert not opened
+
+
+def test_only_one_search_connection_is_kept_and_closing_the_store_closes_it(tmp_path):
+    """Each connection keeps what it has read mapped, so many idle ones make searching slower."""
+    with SqliteStore(tmp_path / "s.db", [ScopedBM25()]) as store:
+        with store.snapshot() as first, store.snapshot() as second:
+            pass
+        kept = []
+        for db in (first, second):
+            try:
+                db.execute("SELECT 1")
+                kept.append(db)
+            except sqlite3.ProgrammingError:
+                pass
+        assert len(kept) == 1
+        with store.snapshot() as again:
+            assert again is kept[0]
+    with pytest.raises(sqlite3.ProgrammingError):
+        again.execute("SELECT 1")
+

@@ -8,7 +8,6 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
-from contextlib import closing
 from dataclasses import dataclass, replace
 from itertools import chain, zip_longest
 from typing import Literal, NamedTuple
@@ -142,7 +141,7 @@ class SearchPipeline:
         matches: list[Hit] | None = None
         only: Collection[int] | None = None
         complete = True
-        with closing(self.store.read()) as db:
+        with self.store.snapshot() as db:
 
             def find(query: str, limit: int) -> Hits:
                 nonlocal complete
