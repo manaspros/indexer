@@ -261,7 +261,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Invalid request body."}, 400))
         agent = tokens.verify(token) if isinstance(token, str) and len(token) <= 200 else None
         if agent is None:
-            runner.audit.refused("sign_in")
+            await anyio.to_thread.run_sync(runner.audit.refused, "sign_in")
             return headers(JSONResponse({"error": "That token is not active."}, 401))
         if personal is not None and (not config.web_allow_personal_key or not isinstance(personal, str)
                                      or len(personal) > 500):
@@ -283,12 +283,17 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
                               secure=public_parts.scheme == "https")
         return headers(response, session_id)
 
+    async def refused(request: Request, name: str) -> None:
+        # With no session cookie nothing was refused but a stranger's post, which is not worth a record.
+        if request.cookies.get("indexer_session"):
+            await anyio.to_thread.run_sync(runner.audit.refused, name)
+
     async def invoke(request: Request, name: str, work: Callable[[Session], object]) -> Response:
         if not safe(request, True):
             return headers(JSONResponse({"error": "Request refused."}, 403))
         who = session(request)
         if who is None:
-            runner.audit.refused(name)
+            await refused(request, name)
             return headers(JSONResponse({"error": "Sign in again."}, 401))
         session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:
@@ -349,7 +354,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Request refused."}, 403))
         who = session(request)
         if who is None:
-            runner.audit.refused("ask")
+            await refused(request, "ask")
             return headers(JSONResponse({"error": "Sign in again."}, 401))
         session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:

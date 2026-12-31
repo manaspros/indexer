@@ -26,14 +26,17 @@ from .config import Config
 
 log = logging.getLogger("indexer.audit")
 
-# Anyone who can reach the server can be refused, so those records are limited.
+# Anyone who can reach the server can be refused, and a refused caller can keep calling, so those records
+# are limited.
 REFUSALS_A_MINUTE = 60
 _LONGEST = 1000
 _TEXT = ("queries", "exact", "question")    # left out when audit_queries is off
 _ASKED = (*_TEXT, "ref", "entity")          # nothing else of a request is ever stored
 # Keys people paste by mistake, by the prefixes of this server and the services around it.
-_KEY = re.compile(r"(?<![A-Za-z0-9])(?:idx_|gh[pousr]_|github_pat_|lin_api_|lin_oauth_|xox[a-z]-|xapp-|sk-)"
-                  r"[A-Za-z0-9_\-]{8,}")
+# Matched wherever they start, since encoded text can run into a key. Only `sk-` also ends ordinary words.
+_KEY = re.compile(r"(?:idx_|gh[pousr]_|github_pat_|lin_api_|lin_oauth_|xox[a-z]-|xapp-|AIza|gsk_"
+                  r"|(?<![A-Za-z0-9])sk-)[A-Za-z0-9_\-]{8,}")
+_WRITING = threading.Lock()     # many writers waiting on SQLite's own lock can time out
 _SCHEMA = """CREATE TABLE IF NOT EXISTS audit(
     id INTEGER PRIMARY KEY, at REAL NOT NULL, agent TEXT, person TEXT, tool TEXT NOT NULL,
     asked TEXT, returned TEXT NOT NULL, outcome TEXT NOT NULL)"""
@@ -46,19 +49,30 @@ def path(config: Config) -> Path:
 class Audit:
     def __init__(self, config: Config) -> None:
         self._config = config
-        self._refusals: deque[float] = deque()
+        self._refusals: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
     def refused(self, tool: str, agent: str | None = None, person: str | None = None) -> None:
         """A sign-in or a call without a valid token. What it asked for is not kept."""
+        # Sign-ins have their own limit, so that other refused calls cannot hide them.
+        if self._room("sign_in" if tool == "sign_in" else "call"):
+            self.record(tool, agent, person, None, None, "refused")
+
+    def limited(self, tool: str, agent: str, person: str, asked: Mapping[str, Any] | None) -> None:
+        """A call over the rate limit. Each agent's are limited."""
+        if self._room(f"agent {agent}"):
+            self.record(tool, agent, person, asked, None, "refused")
+
+    def _room(self, kind: str) -> bool:
         now = time.monotonic()
         with self._lock:
-            while self._refusals and self._refusals[0] <= now - 60:
-                self._refusals.popleft()
-            if len(self._refusals) >= REFUSALS_A_MINUTE:
-                return
-            self._refusals.append(now)
-        self.record(tool, agent, person, None, None, "refused")
+            times = self._refusals.setdefault(kind, deque())
+            while times and times[0] <= now - 60:
+                times.popleft()
+            if len(times) >= REFUSALS_A_MINUTE:
+                return False
+            times.append(now)
+            return True
 
     def record(self, tool: str, agent: str | None, person: str | None, asked: Mapping[str, Any] | None,
                result: object, outcome: str) -> None:
@@ -66,11 +80,12 @@ class Audit:
         if not self._config.audit_log:
             return
         try:
-            kept = _asked(asked or {}, self._config.audit_queries)
-            with _open(self._config) as db:
+            returned = _returned(result)
+            kept = _asked(asked or {}, self._config.audit_queries, returned)
+            with _WRITING, _open(self._config) as db:
                 db.execute("INSERT INTO audit VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)",
                            (time.time(), agent, person, tool, json.dumps(kept) if kept else None,
-                            json.dumps(_returned(result)), outcome))
+                            json.dumps(returned), outcome))
         except Exception as error:
             # Only the kind of error: its message could quote what was asked.
             log.error("could not write the audit log, so this call is not in it: %s", type(error).__name__)
@@ -101,7 +116,7 @@ def _open(config: Config) -> Iterator[sqlite3.Connection]:
     # mode covers other systems. Not `restrict`: it fails in the bare environment MCP clients start us in.
     if not file.exists():
         os.close(os.open(file, os.O_WRONLY | os.O_CREAT, 0o600))
-    with closing(sqlite3.connect(file, timeout=2)) as db, db:
+    with closing(sqlite3.connect(file, timeout=10)) as db, db:
         db.execute("PRAGMA secure_delete = ON")     # deleted queries do not stay in the file
         db.execute(_SCHEMA)
         db.execute("CREATE INDEX IF NOT EXISTS audit_at ON audit(at)")
@@ -109,7 +124,7 @@ def _open(config: Config) -> Iterator[sqlite3.Connection]:
         yield db
 
 
-def _asked(arguments: Mapping[str, Any], with_text: bool) -> dict[str, Any]:
+def _asked(arguments: Mapping[str, Any], with_text: bool, returned: list[str] = ()) -> dict[str, Any]:
     def safe(value: str) -> str:
         return _KEY.sub("[removed]", value)[:_LONGEST]
 
@@ -117,6 +132,9 @@ def _asked(arguments: Mapping[str, Any], with_text: bool) -> dict[str, Any]:
     for name in _ASKED:
         value = arguments.get(name)
         if not value or (name in _TEXT and not with_text):
+            continue
+        # A ref or entity is free text too: without query text, only a ref the call returned is kept.
+        if not with_text and value not in returned:
             continue
         if isinstance(value, str):
             kept[name] = safe(value)
