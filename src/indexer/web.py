@@ -19,7 +19,7 @@ from starlette.routing import Route
 from .auth import AgentTokens
 from .config import Config
 from .server import ContextRunner, Session, token_session
-from .tools import ContextTools, ToolFailure
+from .tools import ContextTools, ToolFailure, for_display
 from .web_ask import SessionExpired as _SessionExpired
 from .web_ask import ask as _ask
 
@@ -48,10 +48,20 @@ function title(r){return r.title||r.thread_title||`${r.source||'Source'} ${r.kin
 async function check(){const epoch=authEpoch;try{const r=await fetch('/api/session',{cache:'no-store'});if(!r.ok)throw Error();const b=await r.json();if(epoch!==authEpoch)return;if(sessionId&&sessionId!==b.session_id)clearPage();sessionId=b.session_id;$('login').hidden=true;$('search').hidden=false}catch{if(epoch===authEpoch)signedOut()}}
 document.addEventListener('DOMContentLoaded',()=>{check();$('login-form').onsubmit=async e=>{e.preventDefault();clearPage();try{const b=await api('/api/login',{token:$('token').value,personal_key:$('personal-key').value||null});sessionId=b.session_id;announceSession(sessionId);$('token').value='';$('personal-key').value='';$('login-message').textContent='Signed in';check()}catch(e){$('login-message').textContent=e.message}};
 $('sign-out').onclick=async()=>{signedOut();announceSession(null);try{await api('/api/logout',{})}catch{}};
-$('search-form').onsubmit=async e=>{e.preventDefault();$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='Searching…';try{const b=await api('/api/search',{queries:[$('query').value]});$('message').textContent=b.message||`${b.results.length} results`;for(const r of b.results){const card=document.createElement('article');card.append(text('h2',title(r)),text('p',[r.author,r.created,r.source].filter(Boolean).join(' · ')),text('p',r.text));if(r.url){const a=text('a','Open source');a.href=r.url;a.rel='noreferrer';card.append(a)}const open=document.createElement('button');open.textContent='Open thread';open.onclick=async()=>{try{$('source').replaceChildren();let offset=1,d;do{d=await api('/api/read',{ref:r.ref,thread:true,offset,lines:400});for(const p of d.parts){const block=document.createElement('article');block.append(text('h3',title(p)),text('pre',p.text));$('source').append(block)}offset=d.next_offset||0}while(offset);$('source').scrollIntoView({block:'start'})}catch(err){$('message').textContent=err.message}};card.append(open);$('results').append(card)}}catch(err){$('message').textContent=err.message}};
-$('ask-form').onsubmit=async e=>{e.preventDefault();$('source').replaceChildren();$('message').textContent='Asking…';try{const b=await api('/api/ask',{question:$('question').value});$('results').replaceChildren(text('p',b.answer));for(const [i,c] of b.citations.entries()){const p=document.createElement('p');p.append(text('span',`[${i+1}] ${title(c)} `));if(c.author||c.created)p.append(text('span',[c.author,c.created].filter(Boolean).join(' · ')));if(c.url){const a=text('a','Open source');a.href=c.url;a.rel='noreferrer';p.append(a)}$('results').append(p)}}catch(err){$('message').textContent=err.message}finally{if($('message').textContent==='Asking…')$('message').textContent=''}}});"""
+$('search-form').onsubmit=async e=>{e.preventDefault();$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='Searching…';try{const b=await api('/api/search',{queries:[$('query').value]});$('message').textContent=b.message||`${b.results.length} results`;for(const r of b.results){const card=document.createElement('article');card.append(text('h2',title(r)),text('p',[r.author,r.created,r.source].filter(Boolean).join(' · ')),text('p',r.text));if(r.url){const a=text('a','Open source');a.href=r.url;a.rel='noreferrer';card.append(a)}const open=document.createElement('button');open.textContent='Open thread';open.onclick=async()=>{try{$('source').replaceChildren();let offset=1,d;do{d=await api('/api/read',{ref:r.ref,thread:true,offset,lines:400});for(const p of d.parts){const block=document.createElement('article');block.append(text('h3',title({source:d.source,...p})),text('p',[p.author,p.created].filter(Boolean).join(' · ')),text('pre',p.text));$('source').append(block)}offset=d.next_offset||0}while(offset);$('source').scrollIntoView({block:'start'})}catch(err){$('message').textContent=err.message}};card.append(open);$('results').append(card)}}catch(err){$('message').textContent=err.message}};
+$('ask-form').onsubmit=async e=>{e.preventDefault();$('results').replaceChildren();$('source').replaceChildren();$('message').textContent='Asking…';try{const b=await api('/api/ask',{question:$('question').value});$('results').replaceChildren(text('p',b.answer));if(b.citations.length)$('results').append(text('h2',b.cited?'Sources cited in the answer':'Sources looked at, not necessarily used'));for(const c of b.citations){const p=document.createElement('p');p.append(text('span',`[${c.label}] ${title(c)} `));if(c.author||c.created)p.append(text('span',[c.author,c.created].filter(Boolean).join(' · ')));if(c.url){const a=text('a','Open source');a.href=c.url;a.rel='noreferrer';p.append(a)}$('results').append(p)}}catch(err){$('message').textContent=err.message}finally{if($('message').textContent==='Asking…')$('message').textContent=''}}});"""
 _CSS = "body{font:16px system-ui,sans-serif;max-width:55rem;margin:2rem auto;padding:0 1rem;color:#17202a}label{display:block;margin:.8rem 0}[hidden]{display:none!important}input{font:inherit;max-width:100%;padding:.4rem}button{font:inherit;padding:.35rem .7rem}article{border-top:1px solid #bbb;padding:.5rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{display:inline-block;margin:.5rem}"
 MAX_BODY_BYTES = 64 * 1024
+
+
+def _shown(value: object) -> object:
+    """A reply as a person should read it. The page puts these fields on screen with textContent only."""
+    if isinstance(value, list):
+        return [_shown(child) for child in value]
+    if not isinstance(value, dict):
+        return value
+    return {name: for_display(child) if name in ("title", "thread_title", "author", "text", "answer")
+            and isinstance(child, str) else _shown(child) for name, child in value.items()}
 
 
 class _BadBody(Exception):
@@ -284,7 +294,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
             result = await anyio.to_thread.run_sync(lambda: runner.run(name, who, lambda current: work(current, data)))
-            return headers(JSONResponse(result), session_id)
+            return headers(JSONResponse(_shown(result)), session_id)
         except _LargeBody:
             return headers(JSONResponse({"error": "Request body is too large."}, 413), session_id)
         except _BadBody:
@@ -343,7 +353,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
             result = await runner.run_async("ask", who, lambda current: answer(current, data))
-            return headers(JSONResponse(result), session_id)
+            return headers(JSONResponse(_shown(result)), session_id)
         except _SessionExpired:
             return headers(JSONResponse({"error": "Sign in again."}, 401), session_id)
         except _LargeBody:

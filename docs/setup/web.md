@@ -22,4 +22,4 @@ web_llm_model = "your-model-name"
 
 Set `INDEXER_LLM_API_KEY` (or the variable named by `web_llm_key_env`) for the company's key. Company source text is sent to that service only when `web_send_company_text = true`. To let a person provide a key at sign-in, set `web_allow_personal_key = true`; that key is held in server memory for the session and is forgotten at sign-out or restart. Ask does not keep conversation history.
 
-The LLM can request only search and source reads under the signed-in token. The server adds citations from the sources those tools returned. Treat indexed text as untrusted; the page displays it as text.
+The LLM can request only search and source reads under the signed-in token. The server builds the source list from what those tools returned, and checks again that you can open each one before showing it. If the answer names sources by number, only those are listed. If it names none, the list says "Sources looked at, not necessarily used". The numbers are the model's own claim, so open a source before relying on it. Treat indexed text as untrusted; the page displays it as text.

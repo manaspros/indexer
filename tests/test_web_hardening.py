@@ -249,7 +249,8 @@ async def test_model_cannot_send_unbounded_query_lists(setup_web, monkeypatch):
     }
     fake_provider(monkeypatch, [huge])
     response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "q"})
-    assert response.status_code == 400
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Not found in the readable sources."
     assert not searcher.requests
 
 
