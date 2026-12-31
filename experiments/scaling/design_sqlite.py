@@ -145,8 +145,11 @@ class SqliteDesign:
         return Scope(Caller("harness"), frozenset(map(_name, containers)), 0)
 
     def search(self, query: str, containers: Collection[int], limit: int) -> list[Hit]:
-        with self.store.snapshot() as db:       # as the product's search does
+        db = self.store.read()
+        try:
             hits = self.index.search(db, self._scope(containers), query, limit)
+        finally:
+            db.close()
         return [Hit(h.chunk_id, h.item_id, h.score) for h in hits]
 
     def read(self, passages: Sequence[object], containers: Collection[int]) -> dict[object, str]:

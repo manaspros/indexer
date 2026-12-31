@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import re
 import shutil
 import sqlite3
@@ -16,7 +15,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
@@ -214,7 +213,6 @@ class SqliteStore:
         self._log_timer: threading.Timer | None = None
         self._closed = False
         self._idle_readers: list[sqlite3.Connection] = []
-        self._idle_searcher: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(1)
         self.rejected: tuple[str, ...] = ()
         self._db = sqlite3.connect(
             self._path, isolation_level=None, check_same_thread=False, timeout=_BUSY_TIMEOUT
@@ -234,7 +232,8 @@ class SqliteStore:
         self._finish_renames()
 
     def close(self) -> None:
-        self._close_idle()
+        while self._idle_readers:
+            self._idle_readers.pop().close()
         with self._lock:
             if self._log_timer:
                 self._log_timer.cancel()
@@ -319,7 +318,8 @@ class SqliteStore:
                 )
             # Windows cannot shrink a file that a connection has mapped. If another process has, the file
             # stays long, so overwrite the deleted text first: a checkpoint skips pages past the new end.
-            self._close_idle()
+            while self._idle_readers:
+                self._idle_readers.pop().close()
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._db.execute("VACUUM")
             [(blocked, _, _)] = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -528,36 +528,6 @@ class SqliteStore:
         db = self._open_reader()
         _start_snapshot(db)
         return db
-
-    @contextmanager
-    def snapshot(self) -> Iterator[sqlite3.Connection]:
-        """Like read(), but one connection is kept for the next search: a new one maps the file again, which
-        costs more than much of a search. Never more than one, because each keeps the pages it has touched
-        mapped, and several doing so made searches at the same time several times slower."""
-        try:
-            db = self._idle_searcher.get_nowait()
-        except queue.Empty:
-            db = self._open_reader()
-        try:
-            _start_snapshot(db)
-            yield db
-            db.execute("COMMIT")
-        except BaseException:
-            db.close()
-            raise
-        if self._closed:
-            db.close()
-            return
-        try:
-            self._idle_searcher.put_nowait(db)
-        except queue.Full:
-            db.close()
-
-    def _close_idle(self) -> None:
-        while self._idle_readers:
-            self._idle_readers.pop().close()
-        with suppress(queue.Empty):
-            self._idle_searcher.get_nowait().close()
 
     def _open_reader(self) -> sqlite3.Connection:
         uri = self._path.as_uri() + "?mode=ro"

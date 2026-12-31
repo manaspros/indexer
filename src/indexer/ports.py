@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Protocol
 
@@ -117,10 +116,6 @@ class Store(Protocol):
 
     def read(self) -> sqlite3.Connection:
         """A read-only connection holding one snapshot, for index searches."""
-        ...
-
-    def snapshot(self) -> AbstractContextManager[sqlite3.Connection]:
-        """The same, for as long as the block runs. The connection may be used again afterwards."""
         ...
 
 
