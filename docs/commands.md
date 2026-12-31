@@ -16,5 +16,12 @@
 | `indexer reset-vectors` | Embeds everything again after changing the embedding model |
 | `indexer estimate [PROFILE] [--people N]` | Estimated costs per profile. Quality is shown only where a recorded benchmark run measured it |
 | `indexer doctor` | Checks the local setup, without contacting any source |
+| `indexer audit [--person P] [--agent ID] [--since DATE] [--limit N] [--json]` | Who searched and read what. For the administrator |
 
 Tokens are never accepted as command-line arguments, where other programs could see them. You can type them, pipe them in, or set `INDEXER_GITHUB_TOKEN`, `INDEXER_LINEAR_TOKEN` or `INDEXER_SLACK_TOKEN`. All settings are explained in [docs/setup/settings.md](setup/settings.md).
+
+## Audit log
+
+`indexer audit` shows every search, source read and Ask made through MCP and the browser page: time (UTC), agent id, person id, tool, the query or ref asked for, the ids returned, and `ok`, `refused` or `error`. Refused tokens appear too, without the token. `--since` is a date or time in UTC. `--limit` keeps the newest N, 100 unless you use `--json`, which exports everything that matches.
+
+It runs on the server's machine, on a file only you can read. No agent tool or web page shows it. [Settings](setup/settings.md#audit-log) say what is kept and for how long.

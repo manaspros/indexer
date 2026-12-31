@@ -89,7 +89,7 @@ async def ask(
         evidence += block
         return True
 
-    async def run_tool(name: str, work: Callable[[Session], object]) -> object:
+    async def run_tool(name: str, asked: dict, work: Callable[[Session], object]) -> object:
         active = current()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -97,7 +97,7 @@ async def ask(
         try:
             async with asyncio.timeout(remaining):
                 return await anyio.to_thread.run_sync(
-                    lambda: runner.run(name, active, work), abandon_on_cancel=True
+                    lambda: runner.run(name, active, work, asked), abandon_on_cancel=True
                 )
         except TimeoutError:
             raise ToolFailure("The answer service took too long. Try again later.") from None
@@ -237,6 +237,7 @@ async def ask(
                         )
                     result = await run_tool(
                         "search_context",
+                        args,
                         lambda caller, tool_args=args: tools.search_context(
                             caller, tool_args.get("queries", []), limit=12
                         ),
@@ -259,6 +260,7 @@ async def ask(
                     ref = args["ref"].strip()
                     result = await run_tool(
                         "read_source",
+                        {"ref": ref},
                         lambda caller, source_ref=ref, tool_args=args: tools.read_source(
                             caller, source_ref, thread=bool(tool_args.get("thread", False))
                         ),

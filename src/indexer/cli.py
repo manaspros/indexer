@@ -19,6 +19,7 @@ from pathlib import Path
 from threading import Thread
 from typing import Any
 
+from . import audit
 from .app import App, build
 from .auth import AgentTokens, utc_now
 from .config import LOOPBACK, SOURCES, Config, ConfigError, Secret, default_home, readable_by_others
@@ -476,6 +477,34 @@ def cmd_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    """For the administrator only: this shows what everyone asked."""
+    config = Config.load(args.home)
+    person, since = args.person, None
+    if person and "@" in person:
+        with closing(build(config)) as app:
+            person = _person(app.store, person)
+    if args.since:
+        try:
+            since = datetime.fromisoformat(args.since)
+        except ValueError:
+            raise ConfigError("--since must be a date or time like YYYY-MM-DD, read as UTC.") from None
+        since = since.replace(tzinfo=since.tzinfo or UTC)
+    limit = args.limit if args.limit is not None or args.json else 100
+    records = audit.read(config, person, args.agent, since, limit)
+    if args.json:
+        print(json.dumps(records, indent=2))
+        return 0
+    for r in records:
+        # As JSON, so that nothing a caller typed can control the terminal.
+        print(f"{r['time']}  {r['outcome']:<7}  {r['tool']}  agent={r['agent'] or '-'}  "
+              f"person={r['person'] or '-'}  asked={json.dumps(r['asked'])}  "
+              f"returned={json.dumps(r['returned'])}")
+    if not records:
+        print("No records." if config.audit_log else "No records. audit_log is off.")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from .server import token_session
     config = Config.load(args.home)
@@ -496,7 +525,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if session() is None:
             agent = next((a for a in tokens.list() if a.id == args.agent), None)
             if agent and (state := agent.state(utc_now())) != "active":
+                audit.Audit(config).refused("sign_in", agent.id, agent.person_id)
                 raise ConfigError(f"Agent {agent.id} is {state}. Run `indexer agent add` to make a new one.")
+            audit.Audit(config).refused("sign_in")
             raise ConfigError("No valid agent token. Run `indexer agent add NAME --person EMAIL`, then "
                               "`indexer serve --stdio --agent ID`, or set INDEXER_AGENT_TOKEN.")
     elif only or args.agent:
@@ -706,6 +737,13 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int)
     serve.add_argument("--no-sync", action="store_true", help="another process keeps the index up to date")
     serve.add_argument("--web", action="store_true", help="also serve the browser search page")
+
+    record = add("audit", cmd_audit, "Show who searched and read what. For the administrator")
+    record.add_argument("--person", help="email or person id")
+    record.add_argument("--agent", help="agent id")
+    record.add_argument("--since", metavar="YYYY-MM-DD", help="from this date or time, UTC")
+    record.add_argument("--limit", type=int, help="the newest N records (default: 100, or all with --json)")
+    record.add_argument("--json", action="store_true", help="export as JSON")
 
     add("demo", cmd_demo, "Show two people getting different answers, with invented data and no accounts")
 

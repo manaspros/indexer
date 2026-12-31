@@ -251,6 +251,7 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Invalid request body."}, 400))
         agent = tokens.verify(token) if isinstance(token, str) and len(token) <= 200 else None
         if agent is None:
+            runner.audit.refused("sign_in")
             return headers(JSONResponse({"error": "That token is not active."}, 401))
         if personal is not None and (not config.web_allow_personal_key or not isinstance(personal, str)
                                      or len(personal) > 500):
@@ -277,13 +278,14 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Request refused."}, 403))
         who = session(request)
         if who is None:
+            runner.audit.refused(name)
             return headers(JSONResponse({"error": "Sign in again."}, 401))
         session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:
             data = await _json_body(request)
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
-            result = await anyio.to_thread.run_sync(lambda: runner.run(name, who, lambda current: work(current, data)))
+            result = await anyio.to_thread.run_sync(lambda: runner.run(name, who, lambda current: work(current, data), data))
             return headers(JSONResponse(result), session_id)
         except _LargeBody:
             return headers(JSONResponse({"error": "Request body is too large."}, 413), session_id)
@@ -336,13 +338,14 @@ def add_web_routes(app, config: Config, tokens: AgentTokens, tools: ContextTools
             return headers(JSONResponse({"error": "Request refused."}, 403))
         who = session(request)
         if who is None:
+            runner.audit.refused("ask")
             return headers(JSONResponse({"error": "Sign in again."}, 401))
         session_id = sessions.public_id(request.cookies.get("indexer_session"))
         try:
             data = await _json_body(request)
             if not isinstance(data, dict):
                 raise ToolFailure("Invalid request.")
-            result = await runner.run_async("ask", who, lambda current: answer(current, data))
+            result = await runner.run_async("ask", who, lambda current: answer(current, data), data)
             return headers(JSONResponse(result), session_id)
         except _SessionExpired:
             return headers(JSONResponse({"error": "Sign in again."}, 401), session_id)
