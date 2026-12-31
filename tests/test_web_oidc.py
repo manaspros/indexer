@@ -120,10 +120,10 @@ class World:
     def person(self, account: str = "slack:user:asha") -> str:
         return self.store.person_of(account)
 
-    def browser(self) -> httpx.AsyncClient:
+    def browser(self, site: str = SITE) -> httpx.AsyncClient:
         """One browser. It applies no SameSite rules; those are asserted on the headers."""
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=SITE,
-                                 headers={"Origin": SITE})
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=site,
+                                 headers={"Origin": site})
 
 
 class _Chunks:
@@ -256,8 +256,6 @@ async def test_wrong_state_and_wrong_browser_are_refused(world):
     async with world.browser() as browser, world.browser() as victim:
         back = world.idp.authorize(await begin(browser))
         refused(world, await get(browser, "/auth/callback", code=back["code"], state="wrong"), browser)
-        # the attempt is used up, even with the right state
-        refused(world, await get(browser, "/auth/callback", **back), browser)
         # another browser, with no cookie or with its own
         back = world.idp.authorize(await begin(browser))
         refused(world, await get(victim, "/auth/callback", **back), victim)
@@ -421,7 +419,7 @@ async def test_start_moves_to_the_registered_address_first(world):
     async with world.browser() as browser:
         response = await browser.get("/auth/start", headers={"Host": "localhost:8765", "Origin": SITE})
         assert response.status_code == 303
-        assert response.headers["location"] == SITE + "/auth/start"
+        assert response.headers["location"] == SITE + "/auth/start?moved=1"
         assert "set-cookie" not in response.headers
 
 
@@ -476,3 +474,189 @@ async def test_an_address_that_may_have_changed_hands_is_refused(world):
         assert world.store.person_for_email("asha@co.com") is not None
         assert (await search(browser))[0] == 401
         refused(world, await sign_in(world, later), later)
+
+
+HTTPS = "https://context.example"
+
+
+def set_cookies(response, name):
+    return [c.lower() for c in response.headers.get_list("set-cookie") if c.startswith(name + "=")]
+
+
+def age(world, source="slack", days=30):
+    """As if the source was last read that long ago."""
+    with world.store._transaction() as db:
+        db.execute("UPDATE principals SET observed_at = observed_at - ? WHERE source = ?",
+                   (days * 86400, source))
+
+
+@pytest.mark.anyio
+async def test_a_stale_account_record_signs_nobody_in(world):
+    """Another fresh account of the person does not vouch for an address it does not have."""
+    world.store.apply(SyncBatch("github", datetime.now(UTC), principals=[
+        Principal("github:user:a", "github", "user", "a", "asha@personal.com", True)]))
+    world.store.link_person(world.person(), "github:user:a")
+    async with world.browser() as browser, world.browser() as later:
+        await sign_in(world, browser)
+        assert (await search(browser))[0] == 200
+        age(world)
+        assert (await search(browser))[0] == 401
+        refused(world, await sign_in(world, later), later)
+
+
+@pytest.mark.anyio
+async def test_a_hand_added_record_alone_signs_nobody_in(world):
+    person = world.store.add_person("Carol", "carol@co.com")
+    async with world.browser() as browser:
+        refused(world, await sign_in(world, browser, "carol@co.com"), browser)
+        # nor when a source account under another address is linked to it
+        world.store.link_person(person, "slack:user:ben")
+        refused(world, await sign_in(world, browser, "carol@co.com"), browser)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("email", [" asha@co.com", "asha@co.com ", "asha@co.com\n", "\u3000asha@co.com",
+                                   "\x1fasha@co.com", "\xa0asha@co.com", "as ha@co.com",
+                                   "asha\u200b@co.com"], ids=ascii)
+async def test_email_with_space_or_control_characters_is_refused(world, email):
+    async with world.browser() as browser:
+        refused(world, await sign_in(world, browser, email), browser)
+
+
+@pytest.mark.anyio
+async def test_a_proxy_that_rewrites_host_gets_an_explanation_not_a_loop(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, public_url=HTTPS)
+    async with world.browser() as browser:          # every request arrives as Host: 127.0.0.1:8765
+        first = await get(browser, "/auth/start")
+        assert first.status_code == 303
+        second = await get(browser, first.headers["location"].removeprefix(HTTPS).split("?")[0], moved="1")
+        assert second.status_code == 421 and "location" not in second.headers
+        assert "Host" in second.text and HTTPS in second.text
+
+
+@pytest.mark.anyio
+async def test_a_flood_of_starts_does_not_stop_anyone_signing_in(world, monkeypatch):
+    monkeypatch.setattr(web_oidc, "MOST_USED", 5)
+    async with world.browser() as browser, world.browser() as attacker:
+        back = world.idp.authorize(await begin(browser))
+        for _ in range(50):
+            attacker.cookies.clear()
+            await begin(attacker)
+        assert (await get(browser, "/auth/callback", **back)).status_code == 303
+
+
+@pytest.mark.anyio
+async def test_the_attempt_cookie_cannot_be_altered(world):
+    async with world.browser() as browser:
+        back = world.idp.authorize(await begin(browser))
+        body, _, mac = browser.cookies["indexer_oidc"].partition(".")
+        data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        data[-1] += 3600
+        browser.cookies.clear()
+        browser.cookies.set("indexer_oidc", b64(json.dumps(data).encode()) + "." + mac, path="/auth/callback")
+        refused(world, await get(browser, "/auth/callback", **back), browser)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first_try", ["succeeds", "fails"])
+async def test_an_attempt_works_once(world, first_try):
+    async with world.browser() as browser:
+        url = await begin(browser)
+        binding = browser.cookies["indexer_oidc"]
+        one, two = world.idp.authorize(url), world.idp.authorize(url)   # two good codes for one attempt
+        if first_try == "fails":
+            one["code"] = "junk"
+        done = await get(browser, "/auth/callback", **one)
+        assert done.status_code == (303 if first_try == "succeeds" else 403)
+        gone = set_cookies(done, "indexer_oidc")
+        assert gone and "max-age=0" in gone[0]
+        browser.cookies.clear()
+        browser.cookies.set("indexer_oidc", binding, path="/auth/callback")
+        refused(world, await get(browser, "/auth/callback", **two), browser)
+
+
+@pytest.mark.anyio
+async def test_a_wrong_state_does_not_use_up_the_attempt(world):
+    """Any web page can send a browser to the callback."""
+    async with world.browser() as browser:
+        back = world.idp.authorize(await begin(browser))
+        foreign = await get(browser, "/auth/callback", code="junk", state="junk")
+        assert foreign.status_code == 403 and not set_cookies(foreign, "indexer_oidc")
+        assert (await get(browser, "/auth/callback", **back)).status_code == 303
+
+
+@pytest.mark.anyio
+async def test_used_attempts_are_capped(world, monkeypatch):
+    monkeypatch.setattr(web_oidc, "MOST_USED", 2)
+    oidc = web_oidc.Oidc(world.config, SITE)
+    for _ in range(4):
+        url, binding = await oidc.start()
+        assert await oidc.finish(binding, world.idp.authorize(url)) == "asha@co.com"
+    assert len(oidc._used) == 2
+
+
+@pytest.mark.anyio
+async def test_a_repeated_parameter_is_refused(world):
+    async with world.browser() as browser:
+        back = world.idp.authorize(await begin(browser))
+        refused(world, await get(browser, "/auth/callback", code=back["code"],
+                                 state=[back["state"], back["state"]]), browser)
+
+
+@pytest.mark.anyio
+async def test_a_domain_that_only_lowercases_to_an_allowed_one_is_refused(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, web_oidc_domains=frozenset({"ok.com"}))
+    email = "asha@o\u212a.com"          # the Kelvin sign, which lowercases to k
+    world.accounts["slack:user:asha"] = email
+    world.sync()
+    assert world.store.person_for_email(email)
+    async with world.browser() as browser:
+        refused(world, await sign_in(world, browser, email), browser)
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_error_logs_only_its_type(world, monkeypatch, caplog):
+    def broken(email):
+        raise RuntimeError("code=quoted-secret")
+
+    monkeypatch.setattr(world.store, "person_to_sign_in", broken)
+    async with world.browser() as browser:
+        refused(world, await sign_in(world, browser), browser)
+    assert "RuntimeError" in caplog.text and "quoted-secret" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["company", "token"])
+async def test_a_new_sign_in_ends_the_previous_session(world, how):
+    _, token = world.tokens.issue(world.person(), "browser")
+    async with world.browser() as browser, world.browser() as thief:
+        await sign_in(world, browser)
+        old = browser.cookies["indexer_session"]
+        if how == "company":
+            back = world.idp.authorize(await begin(browser), "ben@co.com")
+            browser.cookies.delete("indexer_session")   # Strict: not sent on the way back from the provider
+            assert (await get(browser, "/auth/callback", **back)).status_code == 303
+        else:
+            assert (await browser.post("/api/login", json={"token": token})).status_code == 200
+        thief.cookies.set("indexer_session", old)
+        assert (await thief.get("/api/session")).status_code == 401
+        assert (await browser.get("/api/session")).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_https_cookies_are_host_bound(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, public_url=HTTPS)
+    async with world.browser(HTTPS) as browser:
+        host = {"Host": "context.example"}
+        browser.headers.update(host)
+        start = await get(browser, "/auth/start")
+        done = await get(browser, "/auth/callback", **world.idp.authorize(start.headers["location"]))
+        assert done.status_code == 303
+        for response, name in ((start, "__Host-indexer_oidc"), (done, "__Host-indexer_session"),
+                               (done, "__Host-indexer_last"), (done, "__Host-indexer_oidc")):
+            [cookie] = set_cookies(response, name)
+            assert "; secure" in cookie and "; path=/;" in cookie + ";" and "domain=" not in cookie
+        assert (await browser.get("/api/session")).status_code == 200
+        out = await browser.post("/api/logout", json={})
+        assert set_cookies(out, "__Host-indexer_session") and set_cookies(out, "__Host-indexer_last")
+        assert (await browser.get("/api/session")).status_code == 401

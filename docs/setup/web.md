@@ -30,7 +30,7 @@ The LLM can request only search and source reads under the signed-in token. The 
 
 With OpenID Connect each person signs in as themselves, with no token to paste. **It has only been tested against a fake provider written for our tests, never against Google or Okta.** Try it with one account before telling people about it.
 
-1. Set `public_url` to the `https://` address people use.
+1. Set `public_url` to the `https://` address people use. A proxy in front must pass the `Host` header on unchanged, or sign-in stops with a page saying so. nginx needs `proxy_set_header Host $http_host;`, as by default it sends the server's own address. Caddy passes it on already.
 2. Register a web application with your provider, with the redirect URI `<public_url>/auth/callback` (exactly).
    - **Google:** in Google Cloud Console, set the OAuth consent screen to Internal, then create an OAuth client ID of type "Web application". The issuer is `https://accounts.google.com`.
    - **Okta:** create an app integration, "OIDC - OpenID Connect", "Web Application", with the Authorization Code grant, and assign the people who may use it. The issuer is `https://YOUR-ORG.okta.com`, or a custom authorization server's such as `https://YOUR-ORG.okta.com/oauth2/default`. Copy it exactly.
@@ -48,8 +48,8 @@ web_token_sign_in = true             # false: company sign-in only, in the brows
 
 Restart the server. The server doesn't start if the variable is empty.
 
-**Who gets in.** The provider must say the email is verified, and that email must belong to exactly one person in `indexer people list`. With Google, the account's Workspace domain (the `hd` claim) and its email domain must both be in `web_oidc_domains`, so personal Google accounts are refused. An email that a deactivated account, or two accounts of one source, have held is refused too, because it may have passed to someone else. That person can still use a token. An `indexer people link` can't change this.
+**Who gets in.** The provider must say the email is verified, and that email must belong to exactly one person in `indexer people list`. A source (GitHub, Linear or Slack) must have listed an active account with that verified email within `max_age_members_minutes`. A person you added with `indexer people`, or whose sources don't show that address, can't sign in this way and uses a token. So does everyone while syncing has been failing for longer than that limit. With Google, the account's Workspace domain (the `hd` claim) and its email domain must both be in `web_oidc_domains`, so personal Google accounts are refused. An email that a deactivated account, or two accounts of one source, have held is refused too, because it may have passed to someone else. That person can still use a token. An `indexer people link` can't change this.
 
 **What they see.** Their own access as the sources last reported it, and no more. Without `web_oidc_private`, only content open to all members. This is checked on every request, so deactivation or unlinking applies as soon as it is synced or done.
 
-**Sessions** last 12 hours and end when the server restarts. Sign out ends the session here, not at the provider, so the sign-in link may let the same person straight back in; on a shared computer, sign out of the provider too. Removing someone at the provider alone doesn't end a session already open: remove them in the sources too, or restart the server. `indexer audit` shows successful and refused sign-ins.
+**Sessions** last 12 hours and end when the server restarts. Signing in again in the same browser ends the earlier session. Sign out ends the session here, not at the provider, so the sign-in link may let the same person straight back in; on a shared computer, sign out of the provider too. Removing someone at the provider alone doesn't end a session already open: remove them in the sources too, or restart the server. `indexer audit` shows successful and refused sign-ins.

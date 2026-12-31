@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from urllib.parse import quote_plus, urlencode, urlsplit
 
 import httpx
@@ -26,8 +26,8 @@ from .config import Config, ConfigError, Secret, safe_web_address
 
 PATH = "/auth/callback"
 ATTEMPT_SECONDS = 10 * 60
-# Anyone who can open the page can start an attempt, so only so many are held. The oldest goes first.
-MOST_ATTEMPTS = 10_000
+# How many used attempts are remembered. Past this the oldest is forgotten, never a new sign-in refused.
+MOST_USED = 10_000
 _DISCOVERY_SECONDS = 60 * 60
 _CLOCK_SKEW = 60
 _TOKEN_AGE = 10 * 60
@@ -37,13 +37,13 @@ TRANSPORT: httpx.AsyncBaseTransport | None = None      # tests put a fake provid
 class Refused(Exception):
     """Why a sign-in was refused. The text is fixed, so it is safe to log: nothing of the request."""
 
+    def __init__(self, why: str, keep_attempt: bool = False) -> None:
+        super().__init__(why)
+        self.keep_attempt = keep_attempt    # the reply was not this attempt's: leave it waiting
 
-@dataclass(frozen=True)
-class _Attempt:
-    state: str
-    nonce: str
-    verifier: str
-    expires: float
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
 class Oidc:
@@ -60,38 +60,55 @@ class Oidc:
         self._domains = frozenset(domain.lower() for domain in config.web_oidc_domains)
         self._google = urlsplit(self._issuer).hostname == "accounts.google.com"
         self.redirect_uri = public + PATH
-        self._attempts: dict[str, _Attempt] = {}
+        # Attempts are not held here but in each browser's cookie, signed so that it cannot be changed.
+        # So however many anyone starts, nobody else's attempt is pushed out.
+        self._key = secrets.token_bytes(32)
+        self._used: dict[str, float] = {}      # the state of each used attempt, and when it expires anyway
         self._lock = threading.Lock()
         self._found: tuple[float, dict] | None = None
 
     async def start(self) -> tuple[str, str]:
         """Where to send the browser, and the value its pre-sign-in cookie must hold on the way back."""
         endpoint = (await self._discovery())["authorization_endpoint"]
-        attempt = _Attempt(secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(48),
-                           time.monotonic() + ATTEMPT_SECONDS)
-        binding = secrets.token_urlsafe(32)
-        with self._lock:
-            now = time.monotonic()
-            for key in [key for key, held in self._attempts.items() if held.expires <= now]:
-                del self._attempts[key]
-            while len(self._attempts) >= MOST_ATTEMPTS:
-                del self._attempts[next(iter(self._attempts))]
-            self._attempts[binding] = attempt
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(attempt.verifier.encode()).digest())
+        state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(48)
+        body = _b64(json.dumps([state, nonce, verifier, time.monotonic() + ATTEMPT_SECONDS]).encode())
         query = urlencode({
             "response_type": "code", "client_id": self._client_id, "redirect_uri": self.redirect_uri,
-            "scope": "openid email", "state": attempt.state, "nonce": attempt.nonce,
-            "code_challenge": challenge.rstrip(b"=").decode(), "code_challenge_method": "S256"})
-        return endpoint + ("&" if "?" in endpoint else "?") + query, binding
+            "scope": "openid email", "state": state, "nonce": nonce,
+            "code_challenge_method": "S256",
+            "code_challenge": _b64(hashlib.sha256(verifier.encode()).digest())})
+        return endpoint + ("&" if "?" in endpoint else "?") + query, f"{body}.{self._sign(body)}"
+
+    def _sign(self, body: str) -> str:
+        return _b64(hmac.digest(self._key, body.encode("utf-8", "replace"), "sha256"))
+
+    def _take(self, binding: str, state: str) -> tuple[str, str]:
+        """The nonce and verifier of this browser's attempt, which `state` answers and which is now used."""
+        body, _, mac = binding.partition(".")
+        if not hmac.compare_digest(mac.encode("utf-8", "replace"), self._sign(body).encode()):
+            raise Refused("no sign-in was in progress in this browser")
+        padded = body + "=" * (-len(body) % 4)
+        expected, nonce, verifier, expires = json.loads(base64.urlsafe_b64decode(padded))
+        now = time.monotonic()
+        if expires <= now:
+            raise Refused("the sign-in took too long")
+        # Checked before the attempt is used up: any web page can send a browser to the callback.
+        if not secrets.compare_digest(state.encode("utf-8", "replace"), expected.encode()):
+            raise Refused("wrong state", keep_attempt=True)
+        with self._lock:
+            for old in [old for old, until in self._used.items() if until <= now]:
+                del self._used[old]
+            if expected in self._used:
+                raise Refused("this sign-in was already used")
+            while len(self._used) >= MOST_USED:
+                del self._used[next(iter(self._used))]
+            self._used[expected] = expires
+        return nonce, verifier
 
     async def finish(self, binding: str | None, query: Mapping[str, str]) -> str:
-        """The verified email, or Refused. The attempt is used up whatever happens."""
-        with self._lock:
-            attempt = self._attempts.pop(binding or "", None)
-        if attempt is None or attempt.expires <= time.monotonic():
-            raise Refused("no sign-in was in progress in this browser")
-        if not secrets.compare_digest(query.get("state", "").encode(), attempt.state.encode()):
-            raise Refused("wrong state")
+        """The verified email, or Refused."""
+        nonce, verifier = self._take(binding or "", query.get("state", ""))
         if "error" in query:
             raise Refused("the provider returned an error")
         if query.get("iss", self._issuer) != self._issuer:
@@ -100,8 +117,8 @@ class Oidc:
         if not code:
             raise Refused("no code")
         found = await self._discovery()
-        reply = await self._exchange(found, code, attempt.verifier)
-        claims = self._claims(reply.get("id_token"), attempt.nonce)
+        reply = await self._exchange(found, code, verifier)
+        claims = self._claims(reply.get("id_token"), nonce)
         if "email" not in claims or "email_verified" not in claims:
             # Okta, for one, leaves these out of the ID token and answers them here.
             claims = claims | await self._userinfo(found, reply.get("access_token"), claims["sub"])
@@ -205,7 +222,9 @@ class Oidc:
         email = claims.get("email")
         if claims.get("email_verified") is not True:
             raise Refused("the email is not verified")
-        if not isinstance(email, str) or len(email) > 320 or email.count("@") != 1:
+        # The store trims addresses when it compares them. A provider's is matched as it stands or not at all.
+        if (not isinstance(email, str) or len(email) > 320 or email.count("@") != 1
+                or any(char.isspace() or not char.isprintable() for char in email)):
             raise Refused("no usable email")
         domain = email.rpartition("@")[2]
         if self._domains and not (domain.isascii() and domain.lower() in self._domains):
