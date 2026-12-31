@@ -167,7 +167,8 @@ async def ask(
             shown.append(fitted)
         return shown
 
-    async def run_tool(name: str, work: Callable[[Session], object]) -> tuple[object, str | None]:
+    async def run_tool(
+            name: str, asked: dict, work: Callable[[Session], object]) -> tuple[object, str | None]:
         """The result, or why the tool refused these arguments. Every other failure ends the Ask."""
         active = current()
         remaining = deadline - time.monotonic()
@@ -186,7 +187,7 @@ async def ask(
         try:
             async with asyncio.timeout(remaining):
                 return await anyio.to_thread.run_sync(
-                    lambda: runner.run(name, active, guarded), abandon_on_cancel=True
+                    lambda: runner.run(name, active, guarded, asked), abandon_on_cancel=True
                 ), None
         except TimeoutError:
             raise ToolFailure("The answer service took too long. Try again later.") from None
@@ -202,7 +203,7 @@ async def ask(
             if (queries := _queries(args.get("queries"))) is None:
                 return {"error": BAD_SEARCH}, True
             result, refusal = await run_tool(
-                name, lambda caller: tools.search_context(caller, queries, limit=12)
+                name, {"queries": queries}, lambda caller: tools.search_context(caller, queries, limit=12)
             )
             if refusal:
                 return {"error": refusal}, True
@@ -216,7 +217,8 @@ async def ask(
                 return {"error": BAD_READ}, True
             thread = str(args.get("thread")).lower() == "true"
             result, refusal = await run_tool(
-                name, lambda caller: tools.read_source(caller, ref.strip(), thread=thread)
+                name, {"ref": ref.strip()},
+                lambda caller: tools.read_source(caller, ref.strip(), thread=thread)
             )
             if refusal:
                 return {"error": refusal}, True

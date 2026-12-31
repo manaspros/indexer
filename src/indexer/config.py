@@ -77,6 +77,9 @@ class Config:
     github_include: frozenset[str] = frozenset()    # owners or owner/repo; empty means all the token sees
     github_api: str = "https://api.github.com"
     slack_direct_messages: bool = False
+    audit_log: bool = True                      # who searched and read what, see audit.py
+    audit_days: int = 90                        # records older than this are deleted
+    audit_queries: bool = True                  # false leaves out the text of queries and questions
     sources: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -144,7 +147,8 @@ class Config:
 
     def _validate(self) -> None:
         for name in ("port", "calls_per_minute", "content_minutes", "access_minutes",
-                     "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth"):
+                     "max_age_restricted_minutes", "max_age_members_minutes", "rerank_depth",
+                     "audit_days"):
             if getattr(self, name) < 1:
                 raise ConfigError(f"{name} must be at least 1")
         if self.long_passages < 0:

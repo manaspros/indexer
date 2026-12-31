@@ -10,7 +10,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
@@ -25,6 +25,7 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 from starlette.applications import Starlette
 
+from .audit import Audit
 from .auth import AgentTokens
 from .config import LOOPBACK, Config, ConfigError
 from .ontology import Glossary
@@ -112,38 +113,24 @@ class ContextRunner:
 
     def __init__(self, config: Config) -> None:
         self.limit = RateLimit(config.calls_per_minute)
+        self.audit = Audit(config)
 
-    def run(self, name: str, caller: Session | None, work: Callable[[Session], T]) -> T:
+    def run(self, name: str, caller: Session | None, work: Callable[[Session], T],
+            asked: Mapping[str, Any] | None = None) -> T:
+        """`asked` is what the call asked for, for the audit log."""
         started = time.monotonic()
         if caller is None:
+            self.audit.refused(name)
             raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
                               "the server for a new one.")
         if wait := self.limit.wait(caller.agent_id):
+            self._record(name, caller, asked, None, "refused")
             raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
-        outcome = "ok"
-        try:
-            return work(caller)
-        except ToolFailure:
-            outcome = "refused"
-            raise
-        except Exception as error:
-            outcome = type(error).__name__
-            raise ToolFailure("The server could not complete this call. Try again.") from None
-        finally:
-            log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
-                     caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
-
-    async def run_async(self, name: str, caller: Session | None, work: Callable[[Session], T]) -> T:
-        started = time.monotonic()
-        if caller is None:
-            raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
-                              "the server for a new one.")
-        if wait := self.limit.wait(caller.agent_id):
-            raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
-        outcome = "ok"
+        outcome, result = "cancelled", None
         try:
             result = work(caller)
-            return await result if inspect.isawaitable(result) else result
+            outcome = "ok"
+            return result
         except ToolFailure:
             outcome = "refused"
             raise
@@ -153,6 +140,40 @@ class ContextRunner:
         finally:
             log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
                      caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
+            self._record(name, caller, asked, result, outcome)
+
+    async def run_async(self, name: str, caller: Session | None, work: Callable[[Session], T],
+                        asked: Mapping[str, Any] | None = None) -> T:
+        started = time.monotonic()
+        if caller is None:
+            self.audit.refused(name)
+            raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
+                              "the server for a new one.")
+        if wait := self.limit.wait(caller.agent_id):
+            self._record(name, caller, asked, None, "refused")
+            raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
+        outcome, result = "cancelled", None
+        try:
+            result = work(caller)
+            if inspect.isawaitable(result):
+                result = await result
+            outcome = "ok"
+            return result
+        except ToolFailure:
+            outcome = "refused"
+            raise
+        except Exception as error:
+            outcome = type(error).__name__
+            raise ToolFailure("The server could not complete this call. Try again.") from None
+        finally:
+            log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
+                     caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
+            self._record(name, caller, asked, result, outcome)
+
+    def _record(self, name: str, caller: Session, asked: Mapping[str, Any] | None, result: object,
+                outcome: str) -> None:
+        self.audit.record(name, caller.agent_id, caller.caller.person_id, asked, result,
+                          outcome if outcome in ("ok", "refused") else "error")
 
 
 def token_session(tokens: AgentTokens, token: Callable[[], str | None],
@@ -179,9 +200,9 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
     read_only = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
                                 open_world_hint=False)
 
-    def run(name: str, work: Callable[[Session], T]) -> T:
+    def run(name: str, work: Callable[[Session], T], **asked: Any) -> T:
         try:
-            return runner.run(name, session(), work)
+            return runner.run(name, session(), work, asked)
         except ToolFailure as failure:
             raise ToolError(str(failure)) from None
 
@@ -204,7 +225,8 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
         offset: Annotated[int, Field(ge=0, le=1000, description="next_offset from the last reply")] = 0,
     ) -> SearchAnswer:
         return run("search_context", lambda who: tools.search_context(
-            who, queries, exact, sources, kinds, after, before, within, reason, limit, offset))
+            who, queries, exact, sources, kinds, after, before, within, reason, limit, offset),
+                   queries=queries, exact=exact)
 
     @server.tool(description=READ, annotations=read_only)
     def read_source(
@@ -214,16 +236,16 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
         thread: Annotated[bool, Field(
             description="Read the whole thread. Lines are then numbered across the thread")] = False,
     ) -> SourceAnswer:
-        return run("read_source", lambda who: tools.read_source(who, ref, offset, lines, thread))
+        return run("read_source", lambda who: tools.read_source(who, ref, offset, lines, thread), ref=ref)
 
     if config.extra_tools:
         @server.tool(description=ENTITY, annotations=read_only)
         def get_entity(entity: Entity) -> EntityAnswer:
-            return run("get_entity", lambda who: tools.get_entity(who, entity))
+            return run("get_entity", lambda who: tools.get_entity(who, entity), entity=entity)
 
         @server.tool(description=HISTORY, annotations=read_only)
         def get_history(entity: Entity, limit: Annotated[int, Field(ge=1, le=200)] = 50) -> HistoryAnswer:
-            return run("get_history", lambda who: tools.get_history(who, entity, limit))
+            return run("get_history", lambda who: tools.get_history(who, entity, limit), entity=entity)
 
     return server
 
@@ -231,12 +253,13 @@ def build_server(config: Config, store: Store, searcher: Searcher, session: Sess
 class _Verifier:
     """Accepts only tokens this server issued. Their stored hash is bound to this server's id."""
 
-    def __init__(self, tokens: AgentTokens) -> None:
-        self._tokens = tokens
+    def __init__(self, tokens: AgentTokens, audit: Audit) -> None:
+        self._tokens, self._audit = tokens, audit
 
     async def verify_token(self, token: str) -> AccessToken | None:
         agent = self._tokens.verify(token)
         if agent is None:
+            self._audit.refused("sign_in")
             return None
         return AccessToken(token=token, client_id=agent.id, scopes=[], subject=agent.person_id,
                            expires_at=int(agent.expires_at.timestamp()))
@@ -261,7 +284,8 @@ def http_app(config: Config, store: Store, searcher: Searcher, tokens: AgentToke
     runner = ContextRunner(config)
     server = build_server(config, store, searcher, token_session(tokens, current_token), runner=runner,
                           show_text=show_text,
-                          glossary=glossary, token_verifier=_Verifier(tokens), auth=auth)
+                          glossary=glossary, token_verifier=_Verifier(tokens, runner.audit),
+                          auth=auth)
     netloc = urlsplit(public).netloc
     local = [f"{host}:{config.port}" for host in ("127.0.0.1", "localhost", "[::1]")]
     app = server.streamable_http_app(
