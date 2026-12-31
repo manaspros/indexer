@@ -73,7 +73,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     with closing(build(config)) as app:
         store = app.store
         if args.email and store.person_for_email(args.email) is None:
-            store.add_person(args.name or args.email, args.email)
+            _add_person(store, args.name or args.email, args.email)
             print(f"Added {args.email}.")
     AgentTokens(config.db_path, config.server_id)
     print(f"Settings and index are in {config.home}\nNext: indexer connect github   (or linear, slack)")
@@ -389,6 +389,13 @@ def cmd_containers(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_person(store: Any, name: str, email: str) -> str:
+    try:
+        return store.add_person(name, email)
+    except ValueError as refused:
+        raise ConfigError(str(refused)) from None
+
+
 def cmd_people(args: argparse.Namespace) -> int:
     with closing(build(Config.load(args.home))) as app:
         store = app.store
@@ -397,7 +404,7 @@ def cmd_people(args: argparse.Namespace) -> int:
                 accounts = ", ".join(sorted(person.principals)) or "no accounts linked"
                 print(f"{person.id}  {person.name}  {accounts}")
         elif args.action == "add":
-            print(store.add_person(args.name, args.email))
+            print(_add_person(store, args.name, args.email))
         else:
             person_id = _person(store, args.person)
             change = store.link_person if args.action == "link" else store.unlink_person
@@ -416,7 +423,7 @@ def _person(store: Any, name: str) -> str:
         return found
     if any(person.id == name for person in store.people()):
         return name
-    raise ConfigError(f"Nobody here has the email or id {name}. See `indexer people list`.")
+    raise ConfigError(f"No single person has the email or id {name}. Use the id from `indexer people list`.")
 
 
 def cmd_agent(args: argparse.Namespace) -> int:

@@ -4,7 +4,7 @@ Run the server on one machine and give each person's agent its own token. The to
 
 ## On the server
 
-First follow steps 1 and 2 of the [quick start](../../README.md#quick-start) to connect and sync your sources. Then:
+First follow steps 1 and 2 of the [getting started guide](getting-started.md) to connect and sync your sources. Then:
 
 ```sh
 uv run indexer people add "Asha Rao" asha@company.com

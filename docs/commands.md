@@ -5,7 +5,7 @@
 | `indexer demo` | Shows two people getting different answers, with invented data. Needs no accounts, and leaves nothing behind |
 | `indexer init` | Creates the settings and an empty index in `~/.indexer` (change it with `--home` or `INDEXER_HOME`). Refuses a folder that other users of the machine can open |
 | `indexer connect SOURCE` | Adds a source, after trying its token |
-| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay |
+| `indexer disconnect SOURCE` | Deletes everything stored from a source, and its token. Agents and other settings stay, as do account ids needed to keep accounts right. Someone added with `people add` who already matched an account there is removed with it if they have no account elsewhere, so add them again |
 | `indexer import-slack PATH` | Loads a Slack export, to avoid a slow first import |
 | `indexer sync [SOURCE] [--full]` | Syncs now. `--full` also looks for deletions that were missed |
 | `indexer status [--json]` | Last syncs, failures, unfinished imports, and what is hidden and why. `sweep` is the search for missed deletions: hourly for Linear, daily for the rest. `tidy` merges small parts of the search index, hourly and after a first import. It changes no result, only speed |

@@ -75,12 +75,16 @@ def person_for_email(db: sqlite3.Connection, email: str) -> str | None:
     """The one person whose active account holds this verified email, or None if that is not certain."""
     normal = _normal(email)
     rows = db.execute(
-        "SELECT pp.person_id, p.email FROM email_holders h JOIN principals p ON p.id = h.principal_id"
+        "SELECT pp.person_id, p.email, p.source"
+        " FROM email_holders h JOIN principals p ON p.id = h.principal_id"
         " JOIN person_principals pp ON pp.principal_id = p.id"
         " WHERE h.email = ? AND p.active AND p.email_verified",
         (normal,),
     )
-    people = {person_id for person_id, current in rows if _normal(current) == normal}
+    matches = [(person_id, source) for person_id, current, source in rows if _normal(current) == normal]
+    people = {person_id for person_id, _ in matches}
+    if all(source == LOCAL_SOURCE for _, source in matches) and _unsafe(db, normal):
+        return None     # only our own record still has it: the address may be someone else's by now
     return people.pop() if len(people) == 1 else None
 
 
@@ -97,6 +101,12 @@ def add_person(db: sqlite3.Connection, name: str, email: str) -> str:
         "SELECT id, email FROM principals WHERE source = ?", (LOCAL_SOURCE,)
     ).fetchall():
         if _normal(known) == _normal(email):
+            if _unsafe(db, _normal(email)):
+                raise ValueError(
+                    f"{email} was on a deactivated or shared account, so it may be someone else's now."
+                    " For someone already in `indexer people list`, use their id."
+                    " For someone new, sync their account first and use the id it gets."
+                )
             return person_of(db, principal_id) or ""
     principal_id = f"{LOCAL_SOURCE}:user:{uuid.uuid4().hex}"
     db.execute(
@@ -232,10 +242,17 @@ def _joined_by(db: sqlite3.Connection, email: str, already_joined: set[str]) -> 
         id for id, _, kind, current, ok, _ in holders if kind == "user" and ok and _normal(current) == email
     }
     verified -= {id for (id,) in db.execute("SELECT principal_id FROM admin_separated")}
-    remembered = db.execute("SELECT 1 FROM blocked_emails WHERE hash = ?", (_hash(db, email),)).fetchone()
-    if remembered or _is_blocked(email, holders):
+    if _unsafe(db, email, holders):
         return verified & already_joined
     return verified
+
+
+def _unsafe(db: sqlite3.Connection, email: str | None, holders: list[_Holder] | None = None) -> bool:
+    """The address may have changed hands, going by what the sources show now or showed before."""
+    if email is None:
+        return False
+    remembered = db.execute("SELECT 1 FROM blocked_emails WHERE hash = ?", (_hash(db, email),)).fetchone()
+    return bool(remembered) or _is_blocked(email, _holders(db, email) if holders is None else holders)
 
 
 def _holders(db: sqlite3.Connection, email: str) -> list[_Holder]:

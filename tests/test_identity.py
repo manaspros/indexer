@@ -221,3 +221,30 @@ def test_adding_a_person_twice_changes_nothing_even_if_the_email_is_ambiguous(db
     again = identity.add_person(db, "Asha", "asha@co.com")
     assert identity.principals_of(db, first) == identity.principals_of(db, again)
     assert together(db, "slack:1", "linear:1")
+
+
+def test_a_hand_added_person_is_not_handed_to_the_next_holder_of_their_email(db):
+    person = identity.add_person(db, "Sam", "sam@x.com")
+    put(db, "slack:old", "sam@x.com")
+    assert identity.person_of(db, "slack:old") == person
+    put(db, "slack:old", "sam@x.com", active=False)
+    assert identity.person_for_email(db, "sam@x.com") is None
+    with pytest.raises(ValueError, match="deactivated or shared"):
+        identity.add_person(db, "Sam New", "sam@x.com")
+
+
+def test_a_hand_added_person_is_still_found_while_a_source_account_vouches_for_them(db):
+    person = identity.add_person(db, "Sam", "sam@x.com")
+    put(db, "github:1", "sam@x.com")
+    put(db, "slack:old", "sam@x.com", active=False)
+    assert identity.person_for_email(db, "sam@x.com") == person
+
+
+def test_the_refusal_is_remembered_after_the_source_is_forgotten(db):
+    identity.add_person(db, "Sam", "sam@x.com")
+    put(db, "slack:old", "sam@x.com", active=False)
+    identity.forget(db, "slack", {"slack:old"})       # the store forgets before it deletes
+    db.execute("DELETE FROM principals WHERE id = 'slack:old'")
+    assert identity.person_for_email(db, "sam@x.com") is None
+    with pytest.raises(ValueError, match="deactivated or shared"):
+        identity.add_person(db, "Sam New", "sam@x.com")

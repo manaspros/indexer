@@ -600,3 +600,14 @@ def test_connecting_while_slack_limits_us_does_not_blame_the_token(ready, capsys
     printed = capsys.readouterr()
     assert "limiting requests" in printed.err and "UTC" in printed.err
     assert "did not accept" not in printed.err and SECRET not in printed.out + printed.err
+
+
+def test_a_refused_person_says_why(ready, monkeypatch, capsys):
+    def refuse(name, email):
+        raise ValueError(f"{email} was on a deactivated or shared account")
+
+    monkeypatch.setattr(ready.store, "add_person", refuse)
+    assert ready("people", "add", "Sam", "sam@example.com") == 1
+    assert "deactivated or shared" in capsys.readouterr().err
+    assert ready("init", "--email", "sam@example.com") == 1
+    assert "deactivated or shared" in capsys.readouterr().err
