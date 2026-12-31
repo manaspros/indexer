@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from server_fakes import FakeSearcher, item
+from server_fakes import FakeSearcher, item, link
 from test_web_hardening import fake_provider, request, setup_web  # noqa: F401
 
 from indexer.server import http_app
@@ -206,22 +206,94 @@ async def test_without_markers_every_source_is_listed_but_not_called_cited(setup
     assert "cited" not in body and [c["label"] for c in body["citations"]] == [1, 2]
 
 
+def _message(store, body="retry storm ZEBRA", **kwargs):
+    store.all["slack:msg:1"] = item("slack:msg:1", "slack:channel:payments", body, **kwargs)
+
+
+def _root_deleted(store):
+    del store.all["slack:msg:root"]
+
+
+def _edited(store):
+    _message(store, "retry storm redacted", thread_id="slack:msg:root")
+
+
+def _superseder_hidden(store):
+    store.readers["slack:channel:other"].discard("asha")
+
+
 @pytest.mark.anyio
-async def test_a_citation_is_described_as_it_reads_now(setup_web, monkeypatch):
+@pytest.mark.parametrize("call", ["search_context", "read_source"])
+@pytest.mark.parametrize("change, secret", [
+    (_root_deleted, "ROOTTITLE"), (_edited, "ZEBRA"), (_superseder_hidden, "slack:msg:newer")])
+async def test_what_changed_at_the_source_is_never_sent_again(setup_web, monkeypatch, call, change, secret):
     _, store, _, _ = setup_web
-    store.all["slack:msg:1"] = item("slack:msg:1", "slack:channel:payments", "retry storm",
-                                    title="Acme deal")
+    store.readers["slack:channel:other"] = {"asha"}
+    store.all["slack:msg:root"] = item("slack:msg:root", "slack:channel:payments", "root", title="ROOTTITLE")
+    _message(store, thread_id="slack:msg:root")
+    store.all["slack:msg:newer"] = item("slack:msg:newer", "slack:channel:other", "newer")
+    store.link_list.append(link("slack:msg:newer", "supersedes", "slack:msg:1"))
+    arguments = {"queries": ["storm"]} if call == "search_context" else {"ref": "slack:msg:1"}
+
+    def happens(number):
+        if number == 2:         # while the model is thinking about what it was just sent
+            change(store)
+
+    response, sent = await run_ask(setup_web, monkeypatch, [
+        turn(tool(arguments, call)), turn(tool({"queries": ["zzz"]}, call_id="c2")), say("done [1]")],
+        happens)
+    assert secret in json.dumps(sent[1])
+    assert len(sent) == 2
+    assert response.json() == {"answer": NOT_FOUND, "citations": []}
+
+
+@pytest.mark.anyio
+async def test_text_that_changes_as_it_is_found_is_never_sent_again(setup_web, monkeypatch):
+    _, store, _, _ = setup_web
+    _message(store)
+    real = ContextTools.search_context
+
+    def search_then_edit(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        _message(store, "retry storm redacted")
+        return result
+
+    monkeypatch.setattr(ContextTools, "search_context", search_then_edit)
+    response, sent = await run_ask(setup_web, monkeypatch, [turn(tool({"queries": ["retry"]})), say("x")])
+    assert len(sent) == 1
+    assert response.json() == {"answer": NOT_FOUND, "citations": []}
+
+
+@pytest.mark.anyio
+async def test_an_answer_is_not_returned_from_text_that_has_since_changed(setup_web, monkeypatch):
+    _, store, _, _ = setup_web
+    _message(store, title="Acme deal")
 
     def rename(number):
         if number == 2:
-            store.all["slack:msg:1"] = item("slack:msg:1", "slack:channel:payments", "retry storm",
-                                            title="Renamed")
+            _message(store, title="Renamed")
 
     response, _ = await run_ask(
         setup_web, monkeypatch, [turn(tool({"queries": ["retry"]})), say("Yes [1].")], rename
     )
-    assert response.json()["citations"][0]["title"] == "Renamed"
-    assert "Acme deal" not in response.text
+    assert response.json() == {"answer": NOT_FOUND, "citations": []}
+
+
+@pytest.mark.anyio
+async def test_a_lone_surrogate_in_an_anthropic_argument_goes_back_to_the_model(setup_web, monkeypatch):
+    setup_web[0].web_llm_provider = "anthropic"
+    use = {"type": "tool_use", "id": "t1", "name": "search_context", "input": {"queries": ["\ud800"]}}
+    final = {"content": [{"type": "text", "text": "Done."}]}
+
+    def encodes(number):        # as the real client would have to
+        json.dumps(calls[-1][1]["json"], ensure_ascii=False).encode()
+
+    _, _, tokens, app = setup_web
+    cookie = await signed_in(app, tokens)
+    calls = fake_provider(monkeypatch, [{"content": [use]}, final], encodes)
+    response = await request(app, "POST", "/api/ask", cookie=cookie, body={"question": "retry?"})
+    assert response.status_code == 200 and len(calls) == 2, response.text
+    assert calls[1][1]["json"]["messages"][-1]["content"][0]["is_error"] is True
 
 
 @pytest.mark.anyio

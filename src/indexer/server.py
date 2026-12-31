@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
+import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -124,7 +125,7 @@ class ContextRunner:
             raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
                               "the server for a new one.")
         if wait := self.limit.wait(caller.agent_id):
-            self._record(name, caller, asked, None, "refused")
+            self.audit.limited(name, caller.agent_id, caller.caller.person_id, asked)
             raise ToolFailure(f"Too many calls. Try again in {wait} seconds.")
         outcome, result = "cancelled", None
         try:
@@ -146,7 +147,7 @@ class ContextRunner:
                         asked: Mapping[str, Any] | None = None) -> T:
         started = time.monotonic()
         if caller is None:
-            self.audit.refused(name)
+            await anyio.to_thread.run_sync(self.audit.refused, name)
             raise ToolFailure("This agent's token is missing, expired or revoked. Ask the person who runs "
                               "the server for a new one.")
         if wait := self.limit.wait(caller.agent_id):
@@ -168,7 +169,8 @@ class ContextRunner:
         finally:
             log.info("%s agent=%s person=%s outcome=%s ms=%d", name, caller.agent_id,
                      caller.caller.person_id, outcome, (time.monotonic() - started) * 1000)
-            self._record(name, caller, asked, result, outcome)
+            with anyio.CancelScope(shield=True):     # a cancelled call is recorded too
+                await anyio.to_thread.run_sync(self._record, name, caller, asked, result, outcome)
 
     def _record(self, name: str, caller: Session, asked: Mapping[str, Any] | None, result: object,
                 outcome: str) -> None:
@@ -259,7 +261,7 @@ class _Verifier:
     async def verify_token(self, token: str) -> AccessToken | None:
         agent = self._tokens.verify(token)
         if agent is None:
-            self._audit.refused("sign_in")
+            await anyio.to_thread.run_sync(self._audit.refused, "sign_in")
             return None
         return AccessToken(token=token, client_id=agent.id, scopes=[], subject=agent.person_id,
                            expires_at=int(agent.expires_at.timestamp()))

@@ -61,6 +61,15 @@ def web(app, *requests):
     return anyio.run(main)
 
 
+def stale(app, path, body, cookie="no-such-session"):
+    async def main():
+        transport = httpx.ASGITransport(app=app)
+        headers = ORIGIN | ({"Cookie": f"indexer_session={cookie}"} if cookie else {})
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.post(path, headers=headers, json=body)
+    return anyio.run(main)
+
+
 def written(config):
     """Every byte of the audit file."""
     return (config.home / "audit.db").read_bytes()
@@ -131,8 +140,8 @@ def test_http_calls_and_refused_tokens_are_recorded(config, store, tokens):
 def test_the_browser_page_is_recorded(config, store, tokens):
     app = http_app(config, store, FakeSearcher(store), tokens)
     agent, token = tokens.issue("asha", "web")
-    web(app, ("/api/login", {"token": "idx_bad_browser_token"}),
-        ("/api/search", {"queries": ["nobody"]}))
+    web(app, ("/api/login", {"token": "idx_bad_browser_token"}))
+    stale(app, "/api/search", {"queries": ["nobody"]})
     web_responses = web(app, ("/api/login", {"token": token}))
     cookie = web_responses[0].cookies["indexer_session"]
 
@@ -285,6 +294,94 @@ def test_refused_sign_ins_cannot_fill_the_disk(config):
     for _ in range(500):
         log.refused("sign_in")
     assert len(audit.read(config)) == audit.REFUSALS_A_MINUTE
+
+
+@pytest.mark.parametrize("path, tool", [("/api/ask", "ask"), ("/api/search", "search_context")])
+def test_an_ended_browser_session_is_recorded_and_no_session_is_not(config, store, tokens, path, tool):
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    assert stale(app, path, {}, cookie=None).status_code == 401
+    assert audit.read(config) == []
+    assert stale(app, path, {}).status_code == 401
+    assert [(r["tool"], r["outcome"]) for r in audit.read(config)] == [(tool, "refused")]
+
+
+def test_web_refusals_cannot_hide_refused_sign_ins(config):
+    log = audit.Audit(config)
+    for _ in range(500):
+        log.refused("ask")
+    log.refused("sign_in")
+    records = audit.read(config)
+    assert len(records) == audit.REFUSALS_A_MINUTE + 1 and records[-1]["tool"] == "sign_in"
+
+
+def test_calls_over_the_rate_limit_cannot_fill_the_disk(config, store, tokens):
+    config.calls_per_minute = 1
+    _, token = tokens.issue("asha", "a")
+    mcp(config, store, tokens, token, *[READ] * (audit.REFUSALS_A_MINUTE + 20))
+    assert len(audit.read(config)) == 1 + audit.REFUSALS_A_MINUTE
+
+
+def test_many_writers_at_once_lose_nothing(config, caplog):
+    log = audit.Audit(config)
+
+    def write():
+        for _ in range(50):
+            log.record("search_context", "agent", "person", {"queries": ["x"]}, None, "ok")
+
+    writers = [threading.Thread(target=write) for _ in range(32)]
+    for writer in writers:
+        writer.start()
+    for writer in writers:
+        writer.join()
+    assert len(audit.read(config)) == 32 * 50 and not caplog.records
+
+
+def test_the_event_loop_does_not_wait_for_a_write(config, store, tokens, monkeypatch):
+    app = http_app(config, store, FakeSearcher(store), tokens)
+    _, token = tokens.issue("asha", "web")
+    cookie = web(app, ("/api/login", {"token": token}))[0].cookies["indexer_session"]
+    writers, real = [], audit._open
+
+    def spy(config):
+        writers.append(threading.get_ident())
+        return real(config)
+
+    monkeypatch.setattr(audit, "_open", spy)
+
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://testserver") as client:
+            await client.post("/api/login", headers=ORIGIN, json={"token": "idx_bad"})
+            for path in ("/api/search", "/api/ask"):
+                await client.post(path, headers=ORIGIN | {"Cookie": "indexer_session=old"}, json={})
+            client.cookies.set("indexer_session", cookie)
+            await client.post("/api/ask", headers=ORIGIN, json={"question": "what storm?"})
+        return threading.get_ident()
+
+    loop = anyio.run(main)
+    assert len(writers) == 4 and loop not in writers
+
+
+def test_without_query_text_only_a_ref_that_was_returned_is_kept(config, store, tokens):
+    config.audit_queries = False
+    _, token = tokens.issue("asha", "a")
+    mcp(config, store, tokens, token, ("read_source", {"ref": "a quoted private sentence"}), READ)
+    unknown, read = audit.read(config)
+    assert unknown["asked"] is None and read["asked"] == {"ref": "slack:msg:1"}
+    assert b"private sentence" not in written(config)
+
+
+@pytest.mark.parametrize("before", ["a%20", "Bearer%20", "line\\n", "token", "%3D"])
+def test_a_key_right_after_other_text_is_blanked(config, before):
+    key = "ghp_" + "Z9" * 18
+    audit.Audit(config).record("search_context", "a", "p", {"queries": [before + key]}, None, "ok")
+    assert audit.read(config)[0]["asked"]["queries"] == [before + "[removed]"]
+
+
+@pytest.mark.parametrize("key", ["AIza" + "Sy3_-" * 7, "gsk_" + "aB3" * 17])
+def test_google_and_groq_keys_are_blanked(config, key):
+    audit.Audit(config).record("search_context", "a", "p", {"queries": [f"why {key}"]}, None, "ok")
+    assert audit.read(config)[0]["asked"]["queries"] == ["why [removed]"]
 
 
 def test_settings(tmp_path):
