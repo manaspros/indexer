@@ -41,3 +41,31 @@ CPU time at 100% was 141 ms p50 and 219 ms p95, or 78 and 141 ms mapped.
 ## Exact phrases are bounded
 
 A query reads the text of at most 5,000 chunks to verify phrases, best-scoring first. Before this bound, the stopword phrase took 29 s at 10% of containers (93,067 chunks checked). If the bound stops the search early, `Hits.complete` is False: the count is a minimum, and a match ranked lower may be missing.
+
+# Faster reading of the segment list, at 10,000 documents
+
+Measured 2026-12-31 on the same laptop, against commit `12c5ed7`. Search now reads the list of readable segments a column at a time, and chunking only translates a body that holds one of its two private marks. Hits are identical: 4,000 searches (several readers, phrases, filters, and the ranking pipeline without dense search or reranking) and the chunks of all 10,000 documents matched the old code exactly.
+
+## Search
+
+EnterpriseRAG-Bench documents in 1,000 containers, as `experiments/scaling` builds them, before upkeep. Times come from `experiments/scaling/worker.py`'s `cell`, held to 8 processors, old and new run alternately three times; medians. Other work used 13 to 32% of the processor. The throwaway scripts that drove this are not in the repository.
+
+| Containers readable | Searches at once | p95 before, ms | p95 after, ms | Per second, before and after |
+|---|---|---|---|---|
+| 0.1% | 1 | 2.6 | 2.1 | 573, 580 |
+| 0.1% | 20 | 38 | 41 | 705, 661 |
+| 10% | 1 | 13 | 13 | 98, 102 |
+| 10% | 20 | 101 | 95 | 246, 259 |
+| 100% | 1 | 40 | 37 | 32, 36 |
+| 100% | 8 | 146 | 110 | 73, 97 |
+| 100% | 20 | 353 | 271 | 71, 91 |
+
+The gain is for broad searches. For narrow ones there is no clear difference. Chunking the 10,000 documents took 4.0 s before and 1.0 s after; a whole load was not timed.
+
+## The write-ahead log grows more under nonstop searching
+
+While another process wrote 150 batches, four threads searching with no pause let the log reach 36 to 43 MB, against 19 to 23 MB before (two runs each). With one thread, or a 50 ms pause between searches, it was 4 to 6 MB both ways. The likely reason, not verified: the log can only restart when no search holds a snapshot, and searches that wait less on Python overlap more. It is not bounded in either version while searches never pause; the store empties it 30 s after a write once it gets a gap.
+
+## Tried and dropped: keeping the search connection open
+
+It made single searches up to three times faster. But the idle connection keeps the database file mapped, and Windows cannot shrink a mapped file: with a server searching on 6 threads, `disconnect` from another process shrank it in 4 of 12 tries, against 10 of 12 before. Unmapping after each search left little of the gain (its effect on shrinking was not tested), and keeping several connections mapped made concurrent search much slower.
